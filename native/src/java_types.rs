@@ -26,6 +26,7 @@ bind_java_type! {
             height: jdouble
         ),
         pub fn set_viewport_dst(width: jint, height: jint),
+        pub fn set_buffer_scale(scale: jint),
         pub fn attach_shm_buffer(
             ptr: jlong,
             width: jint,

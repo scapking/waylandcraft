@@ -1727,6 +1727,13 @@ fn update_surface_data<'local>(
             jsurface.set_viewport_dst(env, dst.w, dst.h).unwrap();
         }
 
+        // 缺陷 3（v1.5.5）：透出 wl_surface.set_buffer_scale（物理 px/逻辑 px）。
+        // attach 推给 Java 的 width/height 是 buffer 物理尺寸，而 pointer motion/
+        // enter 注入的是 surface **逻辑**坐标；无 viewporter 的整数 scale 应用
+        // （Chrome HiDPI 形态）命中链必须除以本值——WindowAimMap/WLCSurface
+        // .inputScale()。viewporter 在场时 Java 侧 inputScale 以 dst 为准。
+        jsurface.set_buffer_scale(env, attr.buffer_scale.max(1)).unwrap();
+
         jsurface.clear_damage(env).unwrap();
         for damage in &attr.damage {
             match damage {

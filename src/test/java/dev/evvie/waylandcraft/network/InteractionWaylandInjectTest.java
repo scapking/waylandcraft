@@ -5,37 +5,51 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import org.junit.jupiter.api.Test;
 
+import dev.evvie.waylandcraft.WindowAimMap;
 import dev.evvie.waylandcraft.network.SharedWindowInteractionPayload.InteractionType;
 
 /**
  * ⑨ v1.4.9 观看端交互 WAYLAND 注入分支纯函数测试（批 3：远端能做本地能做的一切）。
- * 语义锚点：
- * - surfaceCoord：viewer 像素（origin+fb偏移口径）→ root-surface 相对坐标
- *   （payload − fbOff + geomOff − rootSub）；四个偏移全 0 时恒等（绝大多数窗口）；
+ * 语义锚点（v1.5.5 缺陷 3 收敛后）：
+ * - 注入换算统一走 WindowAimMap.fromImage（payload 帧 B=图像像素，相对图像
+ *   左上角）：rel = (q − fbOff − rootSub)/scale。旧 surfaceCoord 的 +geomOff
+ *   是帧混用（payload 本不含 geometry 偏移，补一次=算两遍），已删除；
  * - glfwKeyToScancode：GLFW keycode → scancode（bridge 键盘链路参数），未知键兜底原值；
  * - KEY_REPEAT(6)：新交互类型 id 可解析，既有 id 不变（协议兼容红线）。
  */
 class InteractionWaylandInjectTest {
-	
+
 	@Test
 	void zeroOffsetsIsIdentity() {
-		assertEquals(120.0, SharedWindowClientHandler.surfaceCoord(120, 0, 0, 0), 1e-9,
-			"无 CSD/无偏移窗口：viewer 像素坐标直接可用");
+		assertEquals(120.0, WindowAimMap.fromImage(120, 0, 0, 1), 1e-9,
+			"无 CSD/无偏移窗口（scale=1）：viewer 像素坐标直接可用");
 	}
-	
+
 	@Test
-	void offsetCompositionMatchesLocalMath() {
-		// payload = geometryLocal + fbOff；surface = geometryLocal + geomOff − rootSub
-		// 例：geometryLocal=100, fbOff=8, geomOff=12, rootSub=0 → payload=108 → surface=112
-		assertEquals(112.0, SharedWindowClientHandler.surfaceCoord(108, 8, 12, 0), 1e-9);
+	void imageFrameDropsFbOffsetWithoutAddingGeometry() {
+		// 帧 B：q=108、fbOff=8 → root 相对 = 100；geometry 偏移**不参与**
+		//（旧 surfaceCoord(108, 8, 12, 0)=112 把 geomOff=12 多算了一遍——
+		//  CSD 窗口 owner 注入偏 12~26px 的直接来源）
+		assertEquals(100.0, WindowAimMap.fromImage(108, 8, 0, 1), 1e-9);
 		// root surface 自身有 subpos（罕见但合法）→ 再减
-		assertEquals(110.5, SharedWindowClientHandler.surfaceCoord(108, 8, 12, 1.5), 1e-9);
+		assertEquals(98.5, WindowAimMap.fromImage(108, 8, 1.5, 1), 1e-9);
 	}
-	
+
 	@Test
-	void negativeGeometryOffsetHandled() {
-		// CSD 阴影窗口：geometry.x 常为负（阴影区）
-		assertEquals(88.0, SharedWindowClientHandler.surfaceCoord(100, 0, -12, 0), 1e-9);
+	void localAndViewerFramesAgree() {
+		// 同一物理点：帧 A 平面坐标 g（本地）经 geometryToImage 换成帧 B（观众）
+		// → 两条换算逐值相等（共享纯函数的等价性红线）
+		double g = 100, geomOff = 12, fbOff = 8, sub = 2, scale = 1.5;
+		double local = WindowAimMap.fromGeometry(g, geomOff, sub, scale);
+		double viewer = WindowAimMap.fromImage(WindowAimMap.geometryToImage(g, geomOff, fbOff), fbOff, sub, scale);
+		assertEquals(local, viewer, 1e-9);
+	}
+
+	@Test
+	void negativeSubposHandled() {
+		// CSD 场景的等价形态：子面 location 可为负（surface 伸到 root 原点左/上）。
+		// 换算保持纯减法语义：rel = q − fbOff − subpos，subpos=−12 → 反向加 12。
+		assertEquals(112.0, WindowAimMap.fromImage(100, 0, -12, 1), 1e-9);
 	}
 	
 	@Test

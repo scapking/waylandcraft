@@ -125,8 +125,12 @@ public class WaylandHudRenderer {
 		WaylandCraft w = WaylandCraft.instance;
 		if(w == null) return;
 		// B3v2：常画——判定与 GuiMixin.crosshairExtractCancel 的取消条件共用同一个
-		// useSmallCrosshair（取消大准星 ⇔ 画小准星，HIDE/自定义 sprite 两边同时放行原版语义）。
-		if(!WaylandCraft.useSmallCrosshair(w.cursorShape)) return;
+		// useSmallCrosshair（取消大准星 ⇔ 画小准星，HIDE/grab 期 sprite 两边同时
+		// 放行原版语义）。B3v3（v1.5.5）：默认全取消——悬停窗口的应用自有光标
+		// （POINTER/TEXT 等）不再放行大准星；仅独占 grab 活动且有 sprite 映射时
+		// 让位 changeCrosshairSprite 顶替通道。
+		boolean grabSprite = w.pointerGrabs != null && w.pointerGrabs.isExclusiveGrabActive();
+		if(!WaylandCraft.useSmallCrosshair(w.cursorShape, grabSprite)) return;
 		// 与原版 extractCrosshair 的绘制时机同步（该方法被整体取消后这些门由这里复刻）：
 		// F1/加载屏门在调用点（Gui.extractRenderState 的 hideGui 分支 / CROSSHAIR 元素层
 		// wrap）之外，元素根本不会被调起，无需复刻；其余三处在方法体内，须复刻。

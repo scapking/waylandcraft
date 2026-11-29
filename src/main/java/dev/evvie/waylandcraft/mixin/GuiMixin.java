@@ -53,8 +53,14 @@ public class GuiMixin {
 		// 在 WaylandHudRenderer.extractSmallCrosshair（挂 CROSSHAIR 元素层，天然继承
 		// 原版 F1 隐藏 HUD/加载屏门；第三人称/旁观/调试 3D 准星判定同步见该处）。
 		// 自定义光标 sprite（resize/move 等）不取消，仍走 changeCrosshairSprite 顶替。
+		// B3v3（v1.5.5 真机取证修订）：取消条件改"默认全取消"——1.5.4 只在
+		// null/DEFAULT 取消，悬停窗口得到应用自有光标（POINTER/TEXT 等）即放行
+		// 原版大准星（用户实测"还是那个大小，全程小未生效"）。现除 HIDE（完全
+		// 无准星）与 grab 拖拽活动期的 sprite 通道（MoveGrab/ResizeGrab 独占
+		// grab + shape 有 sprite 映射）外一律取消；grab 结束立即恢复小十字。
+		boolean grabSprite = w.pointerGrabs != null && w.pointerGrabs.isExclusiveGrabActive();
 		if(w.cursorShape == CursorShape.HIDE
-				|| WaylandCraft.useSmallCrosshair(w.cursorShape)) info.cancel();
+				|| WaylandCraft.useSmallCrosshair(w.cursorShape, grabSprite)) info.cancel();
 	}
 	
 	private @Nullable Identifier crosshairForCursor(@Nullable CursorShape cursor) {

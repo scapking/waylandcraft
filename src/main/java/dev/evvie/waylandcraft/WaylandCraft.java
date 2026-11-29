@@ -1419,20 +1419,36 @@ public class WaylandCraft implements ClientModInitializer {
 	 * B3 纯函数（可单测，v1.5.3 issue6）：是否把原版大准星换成 mod 自绘小准星。
 	 * 26.1.2 的 Options（javap 取证：无任何 crosshair 相关成员）没有准星缩放/可访问性
 	 * 选项，无法用"临时调选项"实现——改走 HUD 方案：由 GuiMixin.crosshairExtractCancel
-	 * 取消原版 extractCrosshair，WaylandHudRenderer 自绘 1px 小十字。
-	 * B3v2（用户裁定 2026-11-30）："全程固定最小"——去掉绑定门控（mode 参数删除），
-	 * mod 生效期间任何时候都是那个 1px 小准星，不再"一会儿大一会儿小"。
+	 * 取消原版 extractCrosshair，WaylandHudRenderer 自绘 1px×8px 小十字。
 	 * 原版可见性时机（F1 隐藏 HUD、第三人称、旁观模式、调试 3D 准星开启）由
 	 * WaylandHudRenderer.smallCrosshairVisible 按 extractCrosshair 同款判定同步——
 	 * 绘制点挂在 CROSSHAIR HUD 元素层内，F1/加载屏由原版调用门天然一致。
-	 *  - shape==HIDE：保持原版语义（共享指针锁/hideCursor 设置=完全不要准星）；
-	 *  - 自定义光标 sprite（resize/move/zoom 等窗口操作反馈）：不顶替，
-	 *    仍走 changeCrosshairSprite 的 sprite 替换通道；
-	 *  - null/DEFAULT：原版会画大准星——换成固定小准星（不论绑定状态）。
+	 *
+	 * <p><b>B3v3（v1.5.5，1.5.4 真机取证修订）："默认全取消"</b>。v1.5.4 只在
+	 * shape null/DEFAULT 时返回 true——但 processPointerMotion 每帧把
+	 * cursorShape 设为 controlCursor()，悬停共享窗口即得到应用自有光标
+	 * （POINTER/TEXT/WAIT/HELP 等）→ false → 原版大准星回来了。用户实测
+	 * "准星还是那个大小（全程小未生效）"。裁定语义是<b>全程固定 1px×8px，
+	 * 不许一会儿大一会儿小</b>。现反转默认：除两个例外，任何 shape 一律取消
+	 * 原版+常画小十字：
+	 *  - shape==HIDE：用户 hideCursor/指针锁语义 = <b>完全无准星</b>（原版仍由
+	 *    GuiMixin 的 HIDE 专用分支取消，此处返回 false 表示也不画小十字）；
+	 *  - grab 拖拽进行中（MoveGrab/ResizeGrab 独占 grab，shape 有 sprite 映射）：
+	 *    sprite 顶替通道保留（move/resize 的方向反馈），grab 结束即恢复小十字。
+	 *    没有 sprite 映射的 shape（null/DEFAULT）在 grab 期间也画小十字。
 	 */
-	public static boolean useSmallCrosshair(@Nullable CursorShape shape) {
+	public static boolean useSmallCrosshair(@Nullable CursorShape shape, boolean exclusiveGrabActive) {
 		if(shape == CursorShape.HIDE) return false;
-		return shape == null || shape == CursorShape.DEFAULT;
+		if(exclusiveGrabActive && hasCrosshairSprite(shape)) return false;
+		return true;
+	}
+
+	/**
+	 * B3v3 纯函数：该 shape 在 GuiMixin.crosshairForCursor 是否有 sprite 顶替映射
+	 * （与 mixin 侧 switch 同步：除 HIDE/DEFAULT 外全部有映射）。
+	 */
+	static boolean hasCrosshairSprite(@Nullable CursorShape shape) {
+		return shape != null && shape != CursorShape.DEFAULT && shape != CursorShape.HIDE;
 	}
 
 	private void processPointerMotion(Camera camera) {
@@ -1708,6 +1724,13 @@ public class WaylandCraft implements ClientModInitializer {
 				// hover 轮询建立；任何一次 hover 中断（切屏/树重建）都会让
 				// 随后的点击静默丢弃（用户症状"点击几乎不可用"）。重发
 				// motion_refocus 使 enter→frame→button 永远成序。
+				// 缺陷 3（v1.5.5）：verbose 下每次点击一行 aimmap（量化残余偏差）。
+				if(dev.evvie.waylandcraft.utils.WcLogging.verbose()) {
+					WLCSurface s = pointerCapture.surface;
+					WaylandCraftCommon.LOGGER.info(String.format(
+							"[wlcraft][aimmap] capture-press: surf=%dx%d(scale=%d) → px=(%.1f,%.1f)",
+							s.width(), s.height(), s.bufferScale(), pointerCapture.x, pointerCapture.y));
+				}
 				bridge.sendMotionRefocus(pointerCapture.surface, pointerCapture.x, pointerCapture.y);
 				bridge.sendButton(0x110 + button, 1);
 				pointerCapture.pressedButtons.add(button);
@@ -1769,7 +1792,17 @@ public class WaylandCraft implements ClientModInitializer {
 				// v1.4.5：按下前强制 enter（同 pointerCapture 分支的理由）——
 				// button 只在 pointer 有焦点时才发，enter 依赖上一 tick 的
 				// hover；树重建/hover 中断后的第一次点击最易整颗丢失。
+				// 缺陷 3（v1.5.5）：verbose 下每次点击一行 aimmap（hit→geo→surf→px），
+				// 供真机量化 WindowAimMap 收敛后的残余偏差。
 				if(hoveredDisplay.surface != null && hoveredDisplay.surfaceLocalRelative != null) {
+					if(dev.evvie.waylandcraft.utils.WcLogging.verbose()) {
+						WLCSurface s = hoveredDisplay.surface;
+						WaylandCraftCommon.LOGGER.info(String.format(
+								"[wlcraft][aimmap] press: geo=(%.1f,%.1f) surf=%dx%d sub=(%d,%d) k=%d → px=(%.1f,%.1f)",
+								hoveredDisplay.geometryLocal.x(), hoveredDisplay.geometryLocal.y(),
+								s.width(), s.height(), s.xSubpos, s.ySubpos, s.bufferScale(),
+								hoveredDisplay.surfaceLocalRelative.x, hoveredDisplay.surfaceLocalRelative.y));
+					}
 					bridge.sendMotionRefocus(hoveredDisplay.surface,
 							hoveredDisplay.surfaceLocalRelative.x, hoveredDisplay.surfaceLocalRelative.y);
 				}
@@ -1831,8 +1864,10 @@ public class WaylandCraft implements ClientModInitializer {
 		else {
 			// 浏览器/桌面应用未申请指针锁 → 绝对虚拟光标：鼠标移动换算成窗口内像素移动，
 			// 用 sendMotionRefocus 移动窗口内光标（应用自身光标会跟随，点击落在光标处）。
-			double w = Math.max(1, pointerCapture.surface.width());
-			double h = Math.max(1, pointerCapture.surface.height());
+			// 缺陷 3（v1.5.5）：x/y 是注入（逻辑）px，钳制边界同步用 logical 尺寸
+			// （旧 width() 是物理 px，scale≠1 时虚拟光标可游出客户端坐标域）。
+			double w = Math.max(1, pointerCapture.surface.logicalWidth());
+			double h = Math.max(1, pointerCapture.surface.logicalHeight());
 			double nx = Math.max(0, Math.min(w, pointerCapture.x + dx));
 			double ny = Math.max(0, Math.min(h, pointerCapture.y + dy));
 			if(nx != pointerCapture.x || ny != pointerCapture.y) {

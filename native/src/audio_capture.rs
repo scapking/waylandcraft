@@ -1,16 +1,30 @@
 // 多人共享音频捕获 —— "只要共享窗口的声音，不是录音的声音"
 //
 // 主路径（per-app）：窗口 → 进程 PID（Java 侧 SO_PEERCRED / X11 _NET_WM_PID 解析）
-// → 在 PipeWire 拓扑中找该 PID 的**播放流节点**（media.class 以 "Stream/Input"
-// 开头；兼容旧版 "Audio/Stream" 命名）→ 我们的 capture stream 用
+// → 在 PipeWire 拓扑中找该 PID 的**播放流节点** → 我们的 capture stream 用
 // target.object=<该节点 id> + AUTOCONNECT 直连该应用输出端口。
 // 这条路不经过设备混音/sink monitor，捕获内容 = 该应用自己的播放流。
 //
-// 等待路径（waiting，用户裁定 2026-11-30）：应用没出声（无 Stream/Input 节点）、
+// ── 播放流的 media.class 方向（v1.5.5 反转，live pw-dump 取证 2026-11-30）──
+// PipeWire 的流方向命名以**数据流**为参照：应用播放 = 数据从应用"输出"进图，
+// 即 media.class "Stream/Output/Audio"；capture（我方录音流/麦克风输入）才是
+// "Stream/Input/Audio"。用户机器（PipeWire 1.4.2，pw-dump 实时）：
+//   node 82  class=Stream/Output/Audio  node.pid=190(pipewire-pulse)
+//            application.process.binary=chrome  client.id→client 83(pid 190)
+//            —— Chrome 走 PulseAudio 代理，node/client 都拿不到应用真 pid
+//   node 85  class=Stream/Output/Audio  node.pid=None
+//            client.id→client 86(pid 195961 = 直连 pw 应用的**真 pid**)
+// 37d5e56 起曾把播放流误判为 Stream/Input（语义恰好颠倒，v1.5.4 及以前
+// per-app 候选恒 0 —— audio.log "candidates=0 [no playback stream nodes]"），
+// 1.4.x 时代听到的"窗口声"其实是 sink monitor。本文件判据以以上取证为准：
+// **播放流 := starts_with("Stream/Output")（含 "Audio"）**；"Stream/Input*"
+// 是 capture 流（我方自己的流/麦克风），排除。
+//
+// 等待路径（waiting，用户裁定 2026-11-30）：应用没出声（无 Stream/Output 节点）、
 // PID 未知、或直连失败时 → **绝不降级整机 monitor**（"不退避始终窗口，
 // 没有声音就是没有声音，不要录音的声音"——推翻 v1.3.0 起的 monitor-fallback
 // 默认行为）。进入 mode="waiting"：无 PCM、无捕获流，会话保持存活；watchdog
-// 每 ~1s 重扫拓扑（exact → 进程树 → 应用名 三级，见 find_app_stream_tiered），
+// 每 ~1s 重扫拓扑（exact → client → tree → name 四级，见 find_app_stream_tiered），
 // 该窗口进程树一出现播放流节点立即绑定，出声即有。monitor 捕获实现代码保留
 // （connect_monitor_fallback / watchdog_monitor，kept: unused）但所有自动路径
 // 不可达，仅显式手动通道可达（当前 Java 调用面无 /wl audio monitor 子命令）。
@@ -143,6 +157,10 @@ const MAX_RECONNECT_FAILURES: u32 = 3;
 /// waiting 态重扫拓扑的节拍（~1s：应用一出声即绑，无节点时每拍只在
 /// verbose 档落一行候选摘要，默认档静默）
 const WAIT_SCAN_MS: u64 = 1_000;
+/// per-app 绑定后"零字节"观察窗（v1.5.5）：target.object 直连对 pulse 代理的
+/// 播放流节点可能 AUTOCONNECT 空连（router 不给建 link）——超过该窗仍 0 字节
+/// 就降级尝试端口级 pw-link 强制连接（见 pwlink_rescue）。
+const PWLINK_VERIFY_MS: u64 = 3_000;
 /// 循环 timer 轮询周期（原 watchdog 线程的 500ms sleep 步长，行为一致）
 const TICK_MS: u64 = 500;
 /// start 后等待 registry 初始同步（core.done）的上限；超时用现有拓扑尽力开始
@@ -199,8 +217,19 @@ pub struct AudioCaptureState {
     /// waiting 每轮候选扫描摘要（默认档也透出到状态 JSON/Java getStatusSummary：
     /// 目标 pid/comm、候选节点数与前几条、命中级别/不命中原因）
     pub last_scan: Option<String>,
-    /// 最近一次 per-app 绑定所用的匹配级别（exact/tree/name，诊断用）
+    /// 最近一次 per-app 绑定所用的匹配级别（exact/client/tree/name，诊断用）
     pub bind_level: Option<String>,
+    /// 最近一次绑定成功的时刻（pw-link 零字节观察窗基准）
+    pub bound_at: Instant,
+    /// pw-link 降级救援：已对哪个目标节点尝试过（防同节点反复 CLI）
+    pub pwlink_tried_node: u32,
+    /// pw-link 已执行、等待"出字节"验证（验证通过 → link_method=pw-link）
+    pub pwlink_pending_verify: bool,
+    /// 本次绑定时的 capture_events 基线（重连后旧字节不算本轮数据）
+    pub bind_events: u64,
+    /// 实际生效的连接方式：None=target.object AUTOCONNECT；Some("pw-link")=
+    /// 端口级 pw-link 救援后出字节（INFO `level=… link=pw-link`，状态 JSON 透出）
+    pub link_method: Option<String>,
     /// watchdog 依据：最后一次 process 回调拿到 >0 字节的时刻 / 下次检查时刻
     pub last_data_at: Instant,
     pub next_check_at: Instant,
@@ -254,6 +283,11 @@ impl AudioCaptureState {
             waiting_since: None,
             last_scan: None,
             bind_level: None,
+            bound_at: now,
+            pwlink_tried_node: 0,
+            pwlink_pending_verify: false,
+            bind_events: 0,
+            link_method: None,
             last_data_at: now,
             next_check_at: now + Duration::from_millis(STALL_MS),
             check_backoff: Duration::from_millis(CHECK_THROTTLE_MS),
@@ -360,11 +394,40 @@ fn dup_fd(fd: &OwnedFd) -> Result<OwnedFd, String> {
 
 // ── 拓扑（owner 线程常驻 registry 实时维护） ──────────────────────
 
-/// PipeWire 节点拓扑快照
+/// PipeWire 拓扑快照（registry global 事件实时维护，owner 线程独占）。
+///
+/// v1.5.5 起除 Node 外还收录两类 global 的 **props**（不建 proxy，纯 id 表）：
+/// - Client（id → pid）：Node 的 `client.id` 指向它。直连 pw 的应用（pw-dump
+///   证据 node 85）node props 没有 node.pid，真 pid 在 client 86 的
+///   `application.process.id`——client 级匹配的数据源。pulse 代理应用的
+///   client pid = pipewire-pulse（证据 node 82 → client 83 pid=190），
+///   client 级自然落空、由 name 级接住（Chrome: binary=chrome ↔ comm=chrome）。
+/// - Port（id → (node id, 是否输出端)）：pw-link 降级的端口枚举源（证据：
+///   pw-dump 的 port props 有 node.id 与 port.direction）。
 #[derive(Default, Clone)]
 struct PwTopology {
-    /// node_id -> (media_class, app_pid, node_name, app_process_name)
-    pub nodes: HashMap<u32, (String, u32, String, String)>,
+    /// node_id -> (media_class, app_pid, node_name, app_process_name, client_id)
+    pub nodes: HashMap<u32, (String, u32, String, String, u32)>,
+    /// client global id -> application.process.id（0=未收录到 pid）
+    pub clients: HashMap<u32, u32>,
+    /// port global id -> (owner node global id, is_output_port)
+    pub ports: HashMap<u32, (u32, bool)>,
+}
+
+/// 从一组 registry props 里读 u32（读不到/解析失败 → 0）。
+fn prop_u32(props: Option<&pw::spa::utils::dict::DictRef>, key: &str) -> u32 {
+    props
+        .and_then(|p| p.get(key))
+        .and_then(|s| s.parse::<u32>().ok())
+        .unwrap_or(0)
+}
+
+/// port global props → 是否"输出端口"（port.direction == "out"）。
+fn port_is_output(props: Option<&pw::spa::utils::dict::DictRef>) -> bool {
+    props
+        .and_then(|p| p.get("port.direction"))
+        .map(|d| d == "out")
+        .unwrap_or(false)
 }
 
 /// 该节点的 props 值得我们 bind 成 Node proxy 去取全量 info（含 app pid）。
@@ -513,9 +576,15 @@ fn session_setup(
     //  - Registry 必须具名保活到循环结束（Drop 会 pw_proxy_destroy；监听器
     //    挂早 = 0 个 global，即旧版"找不到默认 sink"真根因）。
     //  - PipeWire ≥1.0 registry global props **不含 application.process.id**
-    //    （实测 1.4.2），必须 bind Node proxy 从 info 事件补 pid
-    //    （PulseAudio 应用的 node 由 pipewire-pulse 进程创建，client pid
-    //    不是目标应用的，不能用 client.id 代替）。
+    //    （实测 1.4.2），必须 bind Node proxy 从 info 事件补 pid。
+    //  - Node 的 `client.id`（registry props 有，pw-dump 同源）指向 Client
+    //    global；Client props 带 application.process.id（pw-dump 取证：直连
+    //    pw 应用 node 85 → client 86 pid=195961=真 pid）。故这里同时收录
+    //    Client id→pid 表供 client 级匹配用。注意：pulse 代理应用的 client
+    //    pid = pipewire-pulse（node 82 → client 83 pid=190），client 级落空
+    //    属预期，由 name 级（binary↔comm）接住 Chrome。
+    //  - Port global（id→node.id+direction）供 pw-link 降级枚举端口，
+    //    只记 props、不建 proxy。
     //  - proxy+listener 保活在 topo_rc.bound；global_remove 时剔除。
     // ⑦新模型：registry 常驻整个会话——watchdog 不再另起一条 pw 连接枚举。
     let registry = Rc::new(core.get_registry().map_err(|e| format!("registry: {}", e))?);
@@ -526,15 +595,33 @@ fn session_setup(
     let reg_listener = registry
         .add_listener_local()
         .global(move |global| {
-            let (media_class, name, proc_name, pid_from_global) = match global.type_ {
+            // Client / Port：只记 props 进表，不 bind proxy。
+            match global.type_ {
+                pw::types::ObjectType::Client => {
+                    let pid = prop_u32(global.props, "application.process.id");
+                    if pid != 0 {
+                        topo_c.borrow_mut().topo.clients.insert(global.id, pid);
+                    }
+                    return;
+                }
+                pw::types::ObjectType::Port => {
+                    let node_id = prop_u32(global.props, "node.id");
+                    if node_id != 0 {
+                        topo_c
+                            .borrow_mut()
+                            .topo
+                            .ports
+                            .insert(global.id, (node_id, port_is_output(global.props)));
+                    }
+                    return;
+                }
+                _ => {}
+            }
+            let (media_class, name, proc_name, pid_from_global, client_id) = match global.type_ {
                 pw::types::ObjectType::Node => {
                     match global.props.and_then(|p| p.get("media.class")) {
                         Some(mc) => {
-                            let app_pid = global
-                                .props
-                                .and_then(|p| p.get("application.process.id"))
-                                .and_then(|s| s.parse::<u32>().ok())
-                                .unwrap_or(0);
+                            let app_pid = prop_u32(global.props, "application.process.id");
                             let name = global
                                 .props
                                 .and_then(|p| p.get("node.name"))
@@ -546,7 +633,8 @@ fn session_setup(
                                 .or_else(|| global.props.and_then(|p| p.get("application.name")))
                                 .unwrap_or("")
                                 .to_string();
-                            (mc.to_string(), name, proc_name, app_pid)
+                            let client_id = prop_u32(global.props, "client.id");
+                            (mc.to_string(), name, proc_name, app_pid, client_id)
                         }
                         None => return,
                     }
@@ -556,7 +644,7 @@ fn session_setup(
             let node_id = global.id;
             {
                 let mut t = topo_c.borrow_mut();
-                t.topo.nodes.insert(node_id, (media_class.clone(), pid_from_global, name, proc_name));
+                t.topo.nodes.insert(node_id, (media_class.clone(), pid_from_global, name, proc_name, client_id));
                 if pid_from_global != 0 || !node_worth_binding(&media_class) {
                     return;
                 }
@@ -585,11 +673,14 @@ fn session_setup(
             }
         })
         .global_remove(move |id| {
-            // 节点消失：拓扑立即剔除 + 本线程 drop Node proxy/listener。
+            // 对象消失：拓扑立即剔除 + 本线程 drop Node proxy/listener。
             // （旧 watchdog 靠"500ms 枚举一次"发现节点消失，这里事件驱动，
             //  判据更快且不再触碰第二条 pw 连接。）
+            // nodes/clients/ports 共用 global id 空间，三张表都试删。
             let mut t = topo_c_remove.borrow_mut();
             t.topo.nodes.remove(&id);
+            t.topo.clients.remove(&id);
+            t.topo.ports.remove(&id);
             t.bound.remove(&id);
         })
         .register();
@@ -635,6 +726,8 @@ fn release_pw_objects(sess_rc: &Rc<RefCell<Session>>, topo_rc: &Rc<RefCell<TopoS
     let mut t = topo_rc.borrow_mut();
     t.bound.clear();
     t.topo.nodes.clear();
+    t.topo.clients.clear();
+    t.topo.ports.clear();
 }
 
 /// 消费命令队列（eventfd io 回调 / 循环线程内）。
@@ -721,7 +814,7 @@ fn try_begin_start(sess_rc: &Rc<RefCell<Session>>, topo_rc: &Rc<RefCell<TopoStat
     audio_log!("[audio] stage 1/4: registry 同步完成 — {} nodes", topo.nodes.len());
 
     audio_log!(
-        "[audio] stage 2/4: 按 pid={} 匹配应用播放流节点（exact→tree→name 三级）...",
+        "[audio] stage 2/4: 按 pid={} 匹配应用播放流节点（exact→client→tree→name 四级）...",
         pid
     );
     let matched = find_app_stream_tiered(&topo, pid, crate::utils::read_proc_ppid, crate::utils::read_proc_comm);
@@ -740,7 +833,7 @@ fn try_begin_start(sess_rc: &Rc<RefCell<Session>>, topo_rc: &Rc<RefCell<TopoStat
             );
             if m.level == MatchLevel::Name {
                 // 名字兜底是降级证据（PPid 链断裂/跨 uid 才用得上）——单独留痕
-                audio_log!("[audio] stage 2/4: 注意——exact/tree 均落空，按应用名兜底命中（降级证据）");
+                audio_log!("[audio] stage 2/4: 注意——exact/client/tree 均落空，按应用名兜底命中（降级证据）");
             }
             audio_log!("[audio] stage 3/4: 创建 capture stream（直连应用输出端口）...");
             match connect_capture(sess_rc, CaptureMode::PerApp, *node_id, node_name, None) {
@@ -1031,6 +1124,14 @@ fn connect_capture(
             s.sink_name = target_name.to_string();
         }
         let now = Instant::now();
+        // 每次（重）绑定重置 pw-link 观察窗与救援标记（pwlink 状态是"本轮
+        // 绑定的诊断"，换节点/重连即作废重来）。capture_events 是会话累计值，
+        // 记基线以判断"**本轮**绑定后是否 0 字节"。
+        s.bound_at = now;
+        s.pwlink_tried_node = 0;
+        s.pwlink_pending_verify = false;
+        s.bind_events = s.capture_events;
+        s.link_method = None;
         s.last_data_at = now;
         s.next_check_at = now + Duration::from_millis(STALL_MS);
         s.check_backoff = Duration::from_millis(CHECK_THROTTLE_MS);
@@ -1060,6 +1161,9 @@ fn enter_waiting(sess_rc: &Rc<RefCell<Session>>, reason: String) {
             s.waiting_since = Some(Instant::now());
         }
         s.bind_level = None;
+        s.pwlink_tried_node = 0;
+        s.pwlink_pending_verify = false;
+        s.link_method = None;
         s.reconnect_failures = 0;
         s.silence_logged = false;
         let now = Instant::now();
@@ -1094,16 +1198,18 @@ fn build_scan_summary(
     comm: Option<&str>,
     matched: Option<&TieredMatch>,
 ) -> String {
-    let mut cands: Vec<(&u32, &(String, u32, String, String))> = topo
+    let mut cands: Vec<(&u32, &(String, u32, String, String, u32))> = topo
         .nodes
         .iter()
-        .filter(|(_, (mc, _, _, _))| is_playback_stream_class(mc))
+        .filter(|(_, (mc, _, _, _, _))| is_playback_stream_class(mc))
         .collect();
     cands.sort_by_key(|(id, _)| **id);
     let head: Vec<String> = cands
         .iter()
         .take(6)
-        .map(|(id, (mc, npid, name, _))| format!("{}(pid={},{}:{})", id, npid, name, mc))
+        .map(|(id, (mc, npid, name, _, client_id))| {
+            format!("{}(pid={},client={},{}:{})", id, npid, client_id, name, mc)
+        })
         .collect();
     match matched {
         Some(m) => format!(
@@ -1121,7 +1227,7 @@ fn build_scan_summary(
             } else if cands.is_empty() {
                 "no playback stream nodes".to_string()
             } else {
-                "no exact/tree/name match".to_string()
+                "no exact/client/tree/name match".to_string()
             };
             format!(
                 "pid={} comm={} candidates={} hit=none [{}] head=[{}]",
@@ -1159,15 +1265,16 @@ fn log_scan_verbose(
     let mut cands: Vec<&u32> = topo
         .nodes
         .iter()
-        .filter(|(_, (mc, _, _, _))| is_playback_stream_class(mc))
+        .filter(|(_, (mc, _, _, _, _))| is_playback_stream_class(mc))
         .map(|(id, _)| id)
         .collect();
     cands.sort();
     for id in cands {
-        let (mc, npid, name, pn) = &topo.nodes[id];
+        let (mc, npid, name, pn, client_id) = &topo.nodes[id];
+        // client= 透出 client.id（pw-dump 可对照），client 级匹配排查用
         audio_log_v!(
-            "[audio] scan[{}]: candidate id={} class={} app.pid={} app.binary={} name={}",
-            tag, id, mc, npid, pn, name
+            "[audio] scan[{}]: candidate id={} class={} app.pid={} client={} app.binary={} name={}",
+            tag, id, mc, npid, client_id, pn, name
         );
     }
     match matched {
@@ -1418,7 +1525,7 @@ pub fn get_audio_capture_status() -> String {
         concat!(
             r#"{{"active":{},"stage":"{}","mode":"{}","pid":{},"#,
             r#""target_node":{},"target_name":"{}","fallback_reason":{},"#,
-            r#""last_scan":{},"bind_level":{},"#,
+            r#""last_scan":{},"bind_level":{},"link_method":{},"#,
             r#""sink_node":{},"sink_name":"{}","stream_node":{},"linked":{},"#,
             r#""capture_events":{},"total_bytes":{},"pcm_overflow_drops":{},"#,
             r#""reconnects":{},"#,
@@ -1439,6 +1546,10 @@ pub fn get_audio_capture_status() -> String {
             None => "null".to_string(),
         },
         match &s.bind_level {
+            Some(l) => format!("\"{}\"", l),
+            None => "null".to_string(),
+        },
+        match &s.link_method {
             Some(l) => format!("\"{}\"", l),
             None => "null".to_string(),
         },
@@ -1638,7 +1749,7 @@ fn watchdog_tick(sess_rc: &Rc<RefCell<Session>>, topo_rc: &Rc<RefCell<TopoState>
     }
 }
 
-/// waiting 态每拍：三级匹配重扫（exact→tree→name），一出现播放流节点即绑定。
+/// waiting 态每拍：四级匹配重扫（exact→client→tree→name），一出现播放流节点即绑定。
 /// 无节点时保持静默（默认档零日志；verbose 档每轮一条候选摘要）。
 fn watchdog_waiting(
     sess_rc: &Rc<RefCell<Session>>,
@@ -1659,7 +1770,7 @@ fn watchdog_waiting(
             let summary = build_scan_summary(topo, snap.pid, comm.as_deref(), Some(&m));
             log_scan_verbose(topo, snap.pid, comm.as_deref(), Some(&m), "waiting");
             if m.level == MatchLevel::Name {
-                audio_log!("[audio] waiting: exact/tree 均落空，按应用名兜底绑定（降级证据）node={}", m.node.0);
+                audio_log!("[audio] waiting: exact/client/tree 均落空，按应用名兜底绑定（降级证据）node={}", m.node.0);
             }
             let (node_id, node_name, _) = &m.node;
             match connect_capture(sess_rc, CaptureMode::PerApp, *node_id, node_name, None) {
@@ -1689,6 +1800,9 @@ fn watchdog_perapp(
     topo: &PwTopology,
     snap: WatchdogSnapshot,
 ) {
+    // pw-link 救援（v1.5.5）：直连 ~3s 零字节 → 端口级 pw-link；出字节 →
+    // 记账 link=pw-link。先于常规重验（重验换节点也会重置救援状态）。
+    pwlink_rescue(sess_rc, topo, snap.target_node);
     match find_app_stream_node(topo, snap.pid) {
         Some((node_id, node_name, _)) if node_id != snap.target_node => {
             audio_log!(
@@ -1893,15 +2007,34 @@ fn enumerate_topology(collect_ms: u64) -> Result<PwTopology, String> {
     let _listener = registry
         .add_listener_local()
         .global(move |global| {
-            let (media_class, name, proc_name, pid_from_global) = match global.type_ {
+            // 与 session_setup 同款：Client/Port 只记 props 表（会话与测试
+            // 走同一 PwTopology 形状，live 用例才能对拍）。
+            match global.type_ {
+                pw::types::ObjectType::Client => {
+                    let pid = prop_u32(global.props, "application.process.id");
+                    if pid != 0 {
+                        topo_ref.borrow_mut().topo.clients.insert(global.id, pid);
+                    }
+                    return;
+                }
+                pw::types::ObjectType::Port => {
+                    let node_id = prop_u32(global.props, "node.id");
+                    if node_id != 0 {
+                        topo_ref
+                            .borrow_mut()
+                            .topo
+                            .ports
+                            .insert(global.id, (node_id, port_is_output(global.props)));
+                    }
+                    return;
+                }
+                _ => {}
+            }
+            let (media_class, name, proc_name, pid_from_global, client_id) = match global.type_ {
                 pw::types::ObjectType::Node => {
                     match global.props.and_then(|p| p.get("media.class")) {
                         Some(mc) => {
-                            let app_pid = global
-                                .props
-                                .and_then(|p| p.get("application.process.id"))
-                                .and_then(|s| s.parse::<u32>().ok())
-                                .unwrap_or(0);
+                            let app_pid = prop_u32(global.props, "application.process.id");
                             let name = global
                                 .props
                                 .and_then(|p| p.get("node.name"))
@@ -1913,7 +2046,8 @@ fn enumerate_topology(collect_ms: u64) -> Result<PwTopology, String> {
                                 .or_else(|| global.props.and_then(|p| p.get("application.name")))
                                 .unwrap_or("")
                                 .to_string();
-                            (mc.to_string(), name, proc_name, app_pid)
+                            let client_id = prop_u32(global.props, "client.id");
+                            (mc.to_string(), name, proc_name, app_pid, client_id)
                         }
                         None => return,
                     }
@@ -1923,7 +2057,7 @@ fn enumerate_topology(collect_ms: u64) -> Result<PwTopology, String> {
             let node_id = global.id;
             {
                 let mut t = topo_ref.borrow_mut();
-                t.topo.nodes.insert(node_id, (media_class.clone(), pid_from_global, name, proc_name));
+                t.topo.nodes.insert(node_id, (media_class.clone(), pid_from_global, name, proc_name, client_id));
                 if pid_from_global != 0 || !node_worth_binding(&media_class) {
                     return;
                 }
@@ -1981,31 +2115,46 @@ fn enumerate_topology(collect_ms: u64) -> Result<PwTopology, String> {
 
 /// 判断一个 media.class 是否是**应用音频播放流**（要捕获的目标）。
 ///
-/// - 现代命名：`Stream/Input/Audio`（PipeWire 视角：应用把音频"输入"给 daemon）。
-///   用 starts_with("Stream/Input") 命中方向，但必须再要求含 "Audio"，
-///   以排除同前缀的 `Stream/Input/Video`、`Stream/Input/Midi`（它们不是音频，
-///   直连会拿到非 PCM 负载）。
-/// - 旧版命名：`Audio/Stream`（无方向前缀）——按任务要求用 contains 兼容，
-///   但要排除 `Stream/Output*`（那是 capture 流/设备侧输出，不是播放流）。
-/// 设备节点（Audio/Sink、Audio/Source）不算。
+/// **v1.5.5 方向反转（live pw-dump 取证 2026-11-30，PipeWire 1.4.2）**：
+/// PipeWire 流类名按"数据流向图"命名——应用播放是把 PCM **输出**进图，
+/// media.class = `Stream/Output/Audio`（pw-dump：node 82/85 两个应用播放流
+/// 均为 Stream/Output/Audio）；`Stream/Input/Audio` 是 **capture 流**
+/// （我方 wc-audio-capture、以及应用的麦克风输入），捕获目标是它的消费端，
+/// 绝不能当播放流绑。此前版本把两者弄反，导致 per-app 候选恒 0。
+///
+/// - 播放流：`starts_with("Stream/Output")` 且含 "Audio"（排除同前缀的
+///   `Stream/Output/Video`、`Stream/Output/Midi`——非 PCM 负载，直连必错）。
+/// - 旧版命名 `Audio/Stream`（无方向前缀）继续按播放流兼容，但排除
+///   `Stream/Input*` 前缀变体（那是 capture）。
+/// - 设备节点（Audio/Sink、Audio/Source）与 `Stream/Input*` 不算。
 fn is_playback_stream_class(media_class: &str) -> bool {
     let is_audio = media_class.contains("Audio");
     if !is_audio {
         return false;
     }
-    media_class.starts_with("Stream/Input")
-        || (media_class.contains("Audio/Stream") && !media_class.starts_with("Stream/Output"))
+    if media_class.starts_with("Stream/Input") {
+        return false; // capture 流（我方流/麦克风）——绝不作播放目标
+    }
+    media_class.starts_with("Stream/Output") || media_class.contains("Audio/Stream")
 }
 
-/// 播放流匹配的证据级别（v1.5.4 恢复 v1.4.9 的精确优先，见
-/// find_app_stream_tiered 文档）。透出到日志/状态 JSON（bind_level）。
+/// 播放流匹配的证据级别（v1.5.4 恢复 v1.4.9 的精确优先 + v1.5.5 增补
+/// client 级，见 find_app_stream_tiered 文档）。透出到日志/状态 JSON（bind_level）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum MatchLevel {
     /// 节点 application.process.id == 窗口 pid（v1.4.9 唯一判据，实测能用）
     Exact,
+    /// 节点无自身 pid 时，其 client.id 指向的 Client props
+    /// application.process.id == 窗口 pid。live pw-dump 证据（2026-11-30）：
+    /// 直连 PipeWire 的应用（node 85 node.pid=None）真 pid 只在 client 86
+    /// 的 props 里——不收录 client 表这类应用永远只能靠 name 兜底。
+    /// 强度仅次于 exact（client props 是 daemon 记录的连接者 pid，确定性高）。
+    Client,
     /// /proc PPid 链祖先/后代关系（多进程浏览器子进程出声的补充通道）
     Tree,
-    /// /proc comm == application.process.binary（最后兜底，降级证据）
+    /// /proc comm == application.process.binary（最后兜底，降级证据。
+    /// PulseAudio 代理应用如 Chrome：node/client 都只有 pipewire-pulse 的
+    /// pid 190，靠 binary=chrome ↔ comm=chrome 命中）
     Name,
 }
 
@@ -2013,6 +2162,7 @@ impl MatchLevel {
     fn as_str(self) -> &'static str {
         match self {
             MatchLevel::Exact => "exact",
+            MatchLevel::Client => "client",
             MatchLevel::Tree => "tree",
             MatchLevel::Name => "name",
         }
@@ -2027,24 +2177,28 @@ struct TieredMatch {
 }
 
 /// 按 PID 匹配该应用的播放流节点，返回 (node_id, node_name, media_class)。
-/// 三级判定的薄包装（级别信息丢弃）——boot/watchdog 用带级别的
+/// 四级判定的薄包装（级别信息丢弃）——boot/watchdog 用带级别的
 /// find_app_stream_tiered，本函数保留给只要节点的调用点。
 fn find_app_stream_node(topo: &PwTopology, pid: u32) -> Option<(u32, String, String)> {
     find_app_stream_tiered(topo, pid, crate::utils::read_proc_ppid, crate::utils::read_proc_comm)
         .map(|m| m.node)
 }
 
-/// **v1.5.4 三级匹配（用户裁定 2026-11-30，回归修正）**：v1.5.3 把"进程树"
-/// 提为第一级、精确 pid 相等只是树的子集——结果子进程节点（更新的 id）
-/// 抢过主进程精确命中，v1.4.8/1.4.9 实测能用的 per-app 直连反而坏了。
-/// 现在恢复 v1.4.9（0ffaa73/7c0ba57）语义为**第一级且优先**：
+/// **v1.5.5 四级匹配（用户裁定 2026-11-30 + 真机取证修订）**：
+/// v1.5.4 的三级建立在"播放流=Stream/Input"的错误判据上（候选恒 0，见文件头
+/// pw-dump 取证），且缺少 client 层——直连 PipeWire 的应用 node props 没有
+/// 自身 pid（pw-dump node 85 node.pid=None），真 pid 只在 client props 里。
+/// 证据强度降序（同级内取 id 最大 = PipeWire node id 单调递增 = 最新一条流）：
 /// 1. **exact**：`node_pid == target_pid`（7c0ba57 原语义，永不覆盖）；
-/// 2. **tree**（第二级，仅 exact 零候选）：/proc PPid 链互为祖先/后代
+/// 2. **client**（仅 exact 零候选）：node 的 `client.id` 指向的 Client props
+///    `application.process.id == target_pid`。daemon 记录的连接进程，确定性
+///    只次于节点自带 pid；
+/// 3. **tree**（仅前两级零候选）：/proc PPid 链互为祖先/后代
 ///    （深度上限 16；绝不横向扩链，见 utils::pid_tree_related）；
-/// 3. **name**（第三级，仅 exact/tree 零候选）：comm ↔
+/// 4. **name**（末级兜底，仅前三级零候选）：comm ↔
 ///    application.process.binary/name 大小写归一相等——降级证据，调用方
-///    必须 verbose 留痕。
-/// 同级内取 **id 最大**（PipeWire node id 单调递增 = 最新一条流）。
+///    必须 verbose 留痕。PulseAudio 代理应用（Chrome→pipewire-pulse pid 190
+///    遮蔽真 pid）即靠本级命中。
 fn find_app_stream_tiered<P, C>(
     topo: &PwTopology,
     pid: u32,
@@ -2062,27 +2216,36 @@ where
     let target_comm = comm_of(pid).map(|c| c.trim().to_lowercase());
 
     let mut exact_best: Option<(u32, String, String)> = None;
+    let mut client_best: Option<(u32, String, String)> = None;
     let mut tree_best: Option<(u32, String, String)> = None;
     let mut name_best: Option<(u32, String, String)> = None;
-    for (id, (media_class, node_pid, name, proc_name)) in &topo.nodes {
+    for (id, (media_class, node_pid, name, proc_name, client_id)) in &topo.nodes {
         if !is_playback_stream_class(media_class) {
             continue;
         }
-        // 第 1 级：精确 pid 相等（v1.4.9 判据）——命中即入 exact，不再看树/名
+        // 第 1 级：精确 pid 相等（v1.4.9 判据）——命中即入 exact，不再看其它级
         if *node_pid == pid {
             if exact_best.as_ref().is_none_or(|(bid, _, _)| *bid < *id) {
                 exact_best = Some((*id, name.clone(), media_class.clone()));
             }
             continue;
         }
-        // 第 2 级：进程树（不含相等——上一分支已收）
+        // 第 2 级：client 解析（node 无自身 pid 或 pid 是代理进程的，查它的
+        // client 是谁建的连接）。client_id==0/表里没有 → 本级不参与。
+        if *client_id != 0 && topo.clients.get(client_id).copied() == Some(pid) {
+            if client_best.as_ref().is_none_or(|(bid, _, _)| *bid < *id) {
+                client_best = Some((*id, name.clone(), media_class.clone()));
+            }
+            continue;
+        }
+        // 第 3 级：进程树（不含相等——第 1 级已收）
         if *node_pid != 0 && crate::utils::pid_tree_related(*node_pid, pid, &parent_of) {
             if tree_best.as_ref().is_none_or(|(bid, _, _)| *bid < *id) {
                 tree_best = Some((*id, name.clone(), media_class.clone()));
             }
             continue;
         }
-        // 第 3 级：应用名（大小写归一；空名不参与）
+        // 第 4 级：应用名（大小写归一；空名不参与）
         if let Some(tc) = &target_comm {
             if !proc_name.is_empty() && proc_name.to_lowercase() == *tc {
                 if name_best.as_ref().is_none_or(|(bid, _, _)| *bid < *id) {
@@ -2091,14 +2254,172 @@ where
             }
         }
     }
-    // 证据强度排序：exact > tree > name；级别越低绝不覆盖越高的命中
+    // 证据强度排序：exact > client > tree > name；级别越低绝不覆盖越高的命中
     exact_best
         .map(|node| TieredMatch { level: MatchLevel::Exact, node })
+        .or_else(|| client_best.map(|node| TieredMatch { level: MatchLevel::Client, node }))
         .or_else(|| tree_best.map(|node| TieredMatch { level: MatchLevel::Tree, node }))
         .or_else(|| name_best.map(|node| TieredMatch { level: MatchLevel::Name, node }))
 }
 
-/// waiting 态每拍的纯决策（可单测）：pid 未知 / 三级全落空 → Stay（继续等，
+/// pw-link 降级用端口配对（纯函数，可单测）：目标播放节点的**输出端口**
+/// × 我方 capture 节点的**输入端口**。
+///
+/// PipeWire 里播放流（Stream/Output）把 PCM 从它的 output port 推向下游；
+/// 我方 capture stream（Stream/Input）从它的 input port 拉。target.object
+/// 直连失效（pulse 代理节点常见空连）时，`pw-link <out_port> <in_port>`
+/// 强制建立同一条边（v0.8.4 即此路径，本机验证可行）。
+/// 同级取 id 最小（端口枚举序稳定；多声部取第一对即可先通）。
+fn find_port_pair(topo: &PwTopology, target_node: u32, our_node: u32) -> Option<(u32, u32)> {
+    if target_node == 0 || our_node == 0 {
+        return None;
+    }
+    let mut out_port: Option<u32> = None;
+    let mut in_port: Option<u32> = None;
+    for (port_id, (node_id, is_output)) in &topo.ports {
+        if *node_id == target_node && *is_output {
+            out_port = Some(match out_port {
+                Some(best) => best.min(*port_id),
+                None => *port_id,
+            });
+        } else if *node_id == our_node && !*is_output {
+            in_port = Some(match in_port {
+                Some(best) => best.min(*port_id),
+                None => *port_id,
+            });
+        }
+    }
+    match (out_port, in_port) {
+        (Some(o), Some(i)) => Some((o, i)),
+        _ => None,
+    }
+}
+
+/// pw-link 语义决策（纯函数，可单测）：本轮 per-app watchdog 对 pw-link
+/// 救援状态机做什么。`events_since_bind` = capture_events − bind 时基线，
+/// 判"**本轮绑定后**零字节"。端口枚举/CLI 由调用方执行（需拓扑与进程）。
+#[derive(Debug, PartialEq, Eq)]
+enum PwlinkStep {
+    /// 观察窗未到 / 本轮已有数据 / 该节点已试过且仍未出字节——不动作
+    Idle,
+    /// 到窗仍零字节：应对 target 节点做端口级 pw-link
+    Trigger,
+    /// 已执行 pw-link 且本轮开始出字节：记 link_method=pw-link（成功 INFO）
+    Verified,
+}
+
+fn pwlink_step(
+    pending_verify: bool,
+    tried_node: u32,
+    target_node: u32,
+    bound_ago_ms: u64,
+    events_since_bind: u64,
+) -> PwlinkStep {
+    if pending_verify {
+        // CLI 已打过：出字节 → 成功记账；没出 → 停在 tried（同一节点不再
+        // 重复打 CLI；换节点/重连会重置 pwlink 状态）。
+        return if events_since_bind > 0 { PwlinkStep::Verified } else { PwlinkStep::Idle };
+    }
+    if events_since_bind > 0 {
+        // 直连本来就通——不需要救援
+        return PwlinkStep::Idle;
+    }
+    if tried_node == target_node || bound_ago_ms < PWLINK_VERIFY_MS {
+        return PwlinkStep::Idle;
+    }
+    PwlinkStep::Trigger
+}
+
+/// owner 线程执行的端口级强连（v0.8.4 已在本机验证可行的路径）：
+/// `pw-link <target 输出端口 id> <我方输入端口 id>`。CLI 短暂阻塞主循环
+/// （pw-link 只做一次 registry 往返，毫秒级），只在 pw-link 救援窗口触发、
+/// 每目标节点至多一次——不在每拍热路径。
+fn pw_cli_link(out_port: u32, in_port: u32) -> Result<(), String> {
+    let out = std::process::Command::new("pw-link")
+        .arg(out_port.to_string())
+        .arg(in_port.to_string())
+        .output()
+        .map_err(|e| format!("pw-link 不可执行（pipewire-utils 未装？）: {}", e))?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        return Err(format!("pw-link failed: {}", stderr.trim()));
+    }
+    Ok(())
+}
+
+/// pw-link 救援轮（per-app watchdog 每拍先跑）：
+/// - Verified：本轮绑定经 CLI 后出字节 → INFO `level=… link=pw-link`，
+///   link_method 记账（状态 JSON 透出）。
+/// - Trigger：target.object 直连 ~3s 零字节 → 枚举端口（registry Port 表，
+///   不建 proxy）执行 pw-link；成功置 pending_verify，等下一轮看字节。
+///   端口还没出现在表里（daemon 时序）→ 不消耗尝试额度，下轮重试。
+/// 返回 false = 本轮 per-app 状态已被救援逻辑终结（验证成功路径记账完毕，
+/// 继续走常规重验无冲突——这里恒继续，保留返回值仅为语义清晰）。
+fn pwlink_rescue(sess_rc: &Rc<RefCell<Session>>, topo: &PwTopology, target_node: u32) {
+    let (step, pending, tried, stream_node, bind_level) = with_shared(sess_rc, |s| {
+        let bound_ago_ms = s.bound_at.elapsed().as_millis() as u64;
+        let events_since_bind = s.capture_events.saturating_sub(s.bind_events);
+        (
+            pwlink_step(s.pwlink_pending_verify, s.pwlink_tried_node, s.target_node, bound_ago_ms, events_since_bind),
+            s.pwlink_pending_verify,
+            s.pwlink_tried_node,
+            s.stream_node,
+            s.bind_level.clone(),
+        )
+    });
+
+    match step {
+        PwlinkStep::Idle => {
+            if pending {
+                audio_log_v!("[audio] pw-link 观察中：node {} CLI 后仍无字节（等重验/换节点）", tried);
+            }
+        }
+        PwlinkStep::Verified => {
+            with_shared(sess_rc, |s| {
+                s.pwlink_pending_verify = false;
+                s.link_method = Some("pw-link".to_string());
+            });
+            // 分级=里程碑（救援成功，会话级一次）：保留。
+            audio_log!(
+                "[audio] pw-link 救援生效：target={} link=pw-link level={}（target.object 直连空连，端口级强连后出字节）",
+                target_node,
+                bind_level.as_deref().unwrap_or("?"),
+            );
+        }
+        PwlinkStep::Trigger => {
+            let Some((out_port, in_port)) = find_port_pair(topo, target_node, stream_node) else {
+                // 端口未收录（Port global 晚于 Node 到达/被过滤）：不消耗额度
+                audio_log_v!(
+                    "[audio] pw-link 等待端口枚举：target={} our_stream={} ports_in_topo={}",
+                    target_node, stream_node, topo.ports.len()
+                );
+                return;
+            };
+            match pw_cli_link(out_port, in_port) {
+                Ok(()) => {
+                    with_shared(sess_rc, |s| {
+                        s.pwlink_tried_node = s.target_node;
+                        s.pwlink_pending_verify = true;
+                    });
+                    // 分级=里程碑（救援动作，每节点一次）：保留。
+                    audio_log!(
+                        "[audio] pw-link 救援执行：pw-link {} {}（target {} 直连 {}ms 零字节）",
+                        out_port, in_port, target_node, PWLINK_VERIFY_MS
+                    );
+                }
+                Err(e) => {
+                    with_shared(sess_rc, |s| {
+                        s.pwlink_tried_node = s.target_node; // CLI 失败也不每拍重试
+                        s.last_error = Some(format!("pw-link: {}", e));
+                    });
+                    audio_log!("[audio] pw-link 救援失败: {}（保持现状，重验轮照常）", e);
+                }
+            }
+        }
+    }
+}
+
+/// waiting 态每拍的纯决策（可单测）：pid 未知 / 四级全落空 → Stay（继续等，
 /// 无流无 PCM 零日志）；任一命中 → Bind（owner 线程随即 connect_capture）。
 #[derive(Debug, PartialEq, Eq)]
 enum WaitingEvent {
@@ -2128,8 +2449,8 @@ fn find_default_sink(topo: &PwTopology) -> Result<(u32, String), String> {
     let mut sinks: Vec<(u32, String)> = topo
         .nodes
         .iter()
-        .filter(|(_, (media_class, _, _, _))| media_class == "Audio/Sink")
-        .map(|(id, (_, _, name, _))| (*id, name.clone()))
+        .filter(|(_, (media_class, _, _, _, _))| media_class == "Audio/Sink")
+        .map(|(id, (_, _, name, _, _))| (*id, name.clone()))
         .collect();
 
     // 精确 "Audio/Sink" 匹配不到时，兜底用 contains（某些版本可能带后缀）
@@ -2137,8 +2458,8 @@ fn find_default_sink(topo: &PwTopology) -> Result<(u32, String), String> {
         sinks = topo
             .nodes
             .iter()
-            .filter(|(_, (media_class, _, _, _))| media_class.contains("Audio/Sink"))
-            .map(|(id, (_, _, name, _))| (*id, name.clone()))
+            .filter(|(_, (media_class, _, _, _, _))| media_class.contains("Audio/Sink"))
+            .map(|(id, (_, _, name, _, _))| (*id, name.clone()))
             .collect();
     }
     sinks.sort();
@@ -2167,14 +2488,39 @@ mod tests {
     }
 
     /// 带 application.process.binary（四元组第 4 位）的拓扑构造。
-    /// proc_names 按 entries 顺序对齐；缺省空串。
+    /// proc_names 按 entries 顺序对齐；缺省空串。client_id 缺省 0。
     fn topo_np(entries: &[(u32, &str, u32, &str)], proc_names: &[&str]) -> PwTopology {
+        topo_c(entries, proc_names, &[], &[])
+    }
+
+    /// 完整拓扑构造：nodes 五元组的 client_id 由 clients 提供
+    /// （clients[i] = entries[i] 的 client.id，缺省 0），外加
+    /// client id→pid 表与 ports 表 (port_id → (node_id, is_output))。
+    fn topo_c(
+        entries: &[(u32, &str, u32, &str)],
+        proc_names: &[&str],
+        clients: &[(u32, (u32, u32))], // node_id → (client_id, client pid)
+        ports: &[(u32, (u32, bool))],  // port_id → (node_id, is_output)
+    ) -> PwTopology {
         let mut nodes = HashMap::new();
+        let mut clients_map = HashMap::new();
         for (i, (id, mc, pid, name)) in entries.iter().enumerate() {
             let pn = proc_names.get(i).copied().unwrap_or("");
-            nodes.insert(*id, (mc.to_string(), *pid, name.to_string(), pn.to_string()));
+            let (client_id, client_pid) = clients
+                .iter()
+                .find(|(nid, _)| nid == id)
+                .map(|(_, v)| *v)
+                .unwrap_or((0, 0));
+            nodes.insert(*id, (mc.to_string(), *pid, name.to_string(), pn.to_string(), client_id));
+            if client_id != 0 {
+                clients_map.insert(client_id, client_pid);
+            }
         }
-        PwTopology { nodes }
+        PwTopology {
+            nodes,
+            clients: clients_map,
+            ports: ports.iter().copied().collect(),
+        }
     }
 
     /// 假 PPid 映射（A1 进程树单测专用，不触 /proc）。
@@ -2189,20 +2535,30 @@ mod tests {
         find_app_stream_tiered(topo, pid, |_| None, |_| None).map(|m| m.node)
     }
 
-    /// 带级别的三级匹配（默认无树/名线索）。
+    /// 带级别的四级匹配（默认无 client/树/名线索）。
     fn find_app_tiered(topo: &PwTopology, pid: u32) -> Option<TieredMatch> {
         find_app_stream_tiered(topo, pid, |_| None, |_| None)
     }
 
+    /// v1.5.5 判据反转（**live pw-dump 取证 2026-11-30，PipeWire 1.4.2**）：
+    /// 应用播放流 = `Stream/Output/Audio`（用户机器 node 82 Chrome[pulse 代理]
+    /// 与 node 85[直连 pw 应用] 实测都是 Stream/Output/Audio）；
+    /// `Stream/Input/Audio` 是 capture 流（我方 wc-audio-capture 自身、麦克风），
+    /// 必须排除。旧红线 `assert!(!is_playback_stream_class("Stream/Output/Audio"))`
+    /// 正是 37d5e56 以来 per-app 候选恒 0 的元凶——audio.log
+    /// "candidates=0 [no playback stream nodes]" 的直接原因。
     #[test]
     fn playback_class_modern_and_legacy() {
-        assert!(is_playback_stream_class("Stream/Input/Audio"));
-        assert!(is_playback_stream_class("Stream/Input/Audio/1")); // 带后缀变体
-        assert!(is_playback_stream_class("Audio/Stream")); // 旧版命名
-        // 反向排除：capture 流 / 设备 / 视频
-        assert!(!is_playback_stream_class("Stream/Output/Audio"));
+        assert!(is_playback_stream_class("Stream/Output/Audio"));
+        assert!(is_playback_stream_class("Stream/Output/Audio/1")); // 带后缀变体
+        assert!(is_playback_stream_class("Audio/Stream")); // 旧版命名（无方向前缀）
+        // 反向排除：capture 流（我方流）/ 设备 / 非音频流
+        assert!(!is_playback_stream_class("Stream/Input/Audio"));
+        assert!(!is_playback_stream_class("Stream/Input/Audio/1"));
         assert!(!is_playback_stream_class("Audio/Sink"));
         assert!(!is_playback_stream_class("Audio/Source"));
+        assert!(!is_playback_stream_class("Stream/Output/Video"));
+        assert!(!is_playback_stream_class("Stream/Output/Midi"));
         assert!(!is_playback_stream_class("Stream/Input/Video"));
         assert!(!is_playback_stream_class("Stream/Input/Midi"));
     }
@@ -2211,9 +2567,9 @@ mod tests {
     fn per_app_picks_newest_node_of_same_pid() {
         // PipeWire node id 单调递增 → 最大 id = 应用最新打开的播放流
         let t = topo(&[
-            (60, "Stream/Input/Audio", 1000, "papay-output.60"),
-            (75, "Stream/Input/Audio", 1000, "papay-output.75"),
-            (66, "Stream/Input/Audio", 1000, "papay-output.66"),
+            (60, "Stream/Output/Audio", 1000, "papay-output.60"),
+            (75, "Stream/Output/Audio", 1000, "papay-output.75"),
+            (66, "Stream/Output/Audio", 1000, "papay-output.66"),
         ]);
         let (id, name, _mc) = find_app_exact(&t, 1000).expect("match");
         assert_eq!(id, 75);
@@ -2223,10 +2579,10 @@ mod tests {
     #[test]
     fn per_app_ignores_other_pid_capture_and_devices() {
         let t = topo(&[
-            (10, "Stream/Input/Audio", 2000, "other-app"),        // 别的进程
-            (11, "Stream/Output/Audio", 1000, "our-capture"),     // 我们自己的 capture 流
+            (10, "Stream/Output/Audio", 2000, "other-app"),        // 别的进程
+            (11, "Stream/Input/Audio", 1000, "our-capture"),     // 我们自己的 capture 流
             (12, "Audio/Sink", 0, "alsa_output"),                 // 设备
-            (13, "Stream/Input/Audio", 1000, "target-app"),       // 目标
+            (13, "Stream/Output/Audio", 1000, "target-app"),       // 目标
         ]);
         let (id, _, _) = find_app_exact(&t, 1000).expect("match");
         assert_eq!(id, 13);
@@ -2240,13 +2596,13 @@ mod tests {
 
     #[test]
     fn pid_zero_never_matches() {
-        let t = topo(&[(30, "Stream/Input/Audio", 0, "weird")]);
+        let t = topo(&[(30, "Stream/Output/Audio", 0, "weird")]);
         assert!(find_app_exact(&t, 0).is_none());
     }
 
     #[test]
     fn no_match_returns_none() {
-        let t = topo(&[(10, "Stream/Input/Audio", 2000, "other"), (12, "Audio/Sink", 0, "s")]);
+        let t = topo(&[(10, "Stream/Output/Audio", 2000, "other"), (12, "Audio/Sink", 0, "s")]);
         assert!(find_app_exact(&t, 1000).is_none());
     }
 
@@ -2259,8 +2615,8 @@ mod tests {
         // 窗口声坏。v1.5.4 恢复 7c0ba57 语义：exact 命中永不覆盖，选 50。
         let map = [(101u32, 100u32)];
         let t = topo(&[
-            (50, "Stream/Input/Audio", 100, "main-stream"),
-            (90, "Stream/Input/Audio", 101, "renderer-stream-newer"),
+            (50, "Stream/Output/Audio", 100, "main-stream"),
+            (90, "Stream/Output/Audio", 101, "renderer-stream-newer"),
         ]);
         let m = find_app_stream_tiered(&t, 100, fake_parents(&map), |_| None).expect("match");
         assert_eq!(m.level, MatchLevel::Exact);
@@ -2271,9 +2627,9 @@ mod tests {
     fn exact_tier_picks_max_id_among_exact() {
         // 同级取最新（id 最大）：多条精确 pid 的流
         let t = topo(&[
-            (60, "Stream/Input/Audio", 1000, "a.60"),
-            (75, "Stream/Input/Audio", 1000, "a.75"),
-            (66, "Stream/Input/Audio", 1000, "a.66"),
+            (60, "Stream/Output/Audio", 1000, "a.60"),
+            (75, "Stream/Output/Audio", 1000, "a.75"),
+            (66, "Stream/Output/Audio", 1000, "a.66"),
         ]);
         let m = find_app_tiered(&t, 1000).expect("match");
         assert_eq!(m.level, MatchLevel::Exact);
@@ -2286,16 +2642,16 @@ mod tests {
         // 无精确节点时树级兜上，同树内取最新（id 最大）。
         let map = [(101u32, 100u32), (102, 101), (100, 99)];
         let t = topo(&[
-            (50, "Stream/Input/Audio", 101, "chrome-out.50"),
-            (62, "Stream/Input/Audio", 102, "chrome-out.62"),
-            (61, "Stream/Input/Audio", 102, "chrome-out.61"),
-            (40, "Stream/Input/Audio", 99, "session-out.40"), // 祖先也命中
+            (50, "Stream/Output/Audio", 101, "chrome-out.50"),
+            (62, "Stream/Output/Audio", 102, "chrome-out.62"),
+            (61, "Stream/Output/Audio", 102, "chrome-out.61"),
+            (40, "Stream/Output/Audio", 99, "session-out.40"), // 祖先也命中
         ]);
         let m = find_app_stream_tiered(&t, 100, fake_parents(&map), |_| None).expect("树命中");
         assert_eq!(m.level, MatchLevel::Tree);
         assert_eq!(m.node.0, 62);
         // 祖先节点同样命中（target 上溯链包含 99）
-        let t2 = topo(&[(40, "Stream/Input/Audio", 99, "session-out.40")]);
+        let t2 = topo(&[(40, "Stream/Output/Audio", 99, "session-out.40")]);
         assert_eq!(
             find_app_stream_tiered(&t2, 100, fake_parents(&map), |_| None).map(|m| m.level),
             Some(MatchLevel::Tree)
@@ -2306,7 +2662,7 @@ mod tests {
     fn tree_match_does_not_leak_to_sibling_process() {
         // 无关进程 500 与目标 100 同挂 systemd(900) 之下：不得互相命中
         let map = [(101u32, 100u32), (100, 900u32), (501, 500u32), (500, 900)];
-        let t = topo(&[(70, "Stream/Input/Audio", 501, "firefox-renderer")]);
+        let t = topo(&[(70, "Stream/Output/Audio", 501, "firefox-renderer")]);
         assert!(find_app_stream_tiered(&t, 100, fake_parents(&map), |_| None).is_none());
     }
 
@@ -2317,8 +2673,8 @@ mod tests {
         let map = [(101u32, 100u32)];
         let t = topo_np(
             &[
-                (55, "Stream/Input/Audio", 101, "app-stream-old"),
-                (80, "Stream/Input/Audio", 777, "app-stream-new"),
+                (55, "Stream/Output/Audio", 101, "app-stream-old"),
+                (80, "Stream/Output/Audio", 777, "app-stream-new"),
             ],
             &["chrome", "chrome"],
         );
@@ -2329,10 +2685,12 @@ mod tests {
 
     #[test]
     fn name_fallback_matches_case_insensitively() {
-        // PPid 链不可读（跨 uid/容器）且无精确/树候选时，按 comm↔
-        // application.process.binary 兜底——级别必须是 Name（调用方留痕降级证据）
+        // PPid 链不可读（跨 uid/容器）且无精确/client/树候选时，按 comm↔
+        // application.process.binary 兜底——级别必须是 Name（调用方留痕降级证据）。
+        // Chrome(pulse 代理) 实测形态：node pid=190、client 83→190 都不是真
+        // pid 196793，只有 binary=chrome ↔ comm=chrome 接得住（pw-dump 2026-11-30）。
         let t = topo_np(
-            &[(60, "Stream/Input/Audio", 777, "chrome-stream.60")],
+            &[(60, "Stream/Output/Audio", 777, "chrome-stream.60")],
             &["Chrome"],
         );
         let m = find_app_stream_tiered(
@@ -2353,8 +2711,8 @@ mod tests {
         let t = topo_np(
             &[
                 (60, "Audio/Sink", 777, "alsa-sink"),          // 设备：不参与
-                (61, "Stream/Output/Audio", 777, "cap"),        // capture 流：不参与
-                (62, "Stream/Input/Audio", 777, "empty-name"),  // proc_name 空：不参与
+                (61, "Stream/Input/Audio", 777, "cap"),        // capture 流：不参与
+                (62, "Stream/Output/Audio", 777, "empty-name"),  // proc_name 空：不参与
             ],
             &["chrome", "chrome", ""],
         );
@@ -2364,6 +2722,170 @@ mod tests {
         .is_none());
     }
 
+    // ── client 级（v1.5.5，pw-dump 取证：node 85 → client 86 → 真 pid）─────
+
+    #[test]
+    fn client_tier_hits_direct_pw_app_via_client_pid() {
+        // 直连 PipeWire 的应用：node props 没有 application.process.id
+        // （node.pid=None），真 pid 只在 client props 里——client 级必须接住
+        let t = topo_c(
+            &[(85, "Stream/Output/Audio", 0, "direct-app.85")],
+            &[""],
+            &[(85u32, (86u32, 195961u32))],
+            &[],
+        );
+        let m = find_app_stream_tiered(&t, 195961, |_| None, |_| None).expect("client 级命中");
+        assert_eq!(m.level, MatchLevel::Client);
+        assert_eq!(m.node.0, 85);
+    }
+
+    #[test]
+    fn exact_wins_over_client_and_client_wins_over_tree_and_name() {
+        // 三节点竞争：exact(50) / client(60) / name(70，更新 id)——
+        // 证据强度必须 exact > client > name，同级取 id 最大
+        let t = topo_c(
+            &[
+                (50, "Stream/Output/Audio", 100, "exact.50"),
+                (60, "Stream/Output/Audio", 0, "via-client.60"),
+                (70, "Stream/Output/Audio", 777, "byname.70"),
+            ],
+            &["", "", "target"],
+            &[(60u32, (61u32, 100u32))], // client 61 props pid=100=target
+            &[],
+        );
+        let m = find_app_stream_tiered(&t, 100, |_| None, |p| {
+            if p == 100 { Some("target".to_string()) } else { None }
+        })
+        .expect("match");
+        assert_eq!(m.level, MatchLevel::Exact);
+        assert_eq!(m.node.0, 50);
+
+        // exact 缺席 → client 赢过更新的 name 节点
+        let t2 = topo_c(
+            &[
+                (60, "Stream/Output/Audio", 0, "via-client.60"),
+                (70, "Stream/Output/Audio", 777, "byname.70"),
+            ],
+            &["", "target"],
+            &[(60u32, (61u32, 100u32))],
+            &[],
+        );
+        let m2 = find_app_stream_tiered(&t2, 100, |_| None, |p| {
+            if p == 100 { Some("target".to_string()) } else { None }
+        })
+        .expect("match");
+        assert_eq!(m2.level, MatchLevel::Client);
+        assert_eq!(m2.node.0, 60);
+    }
+
+    #[test]
+    fn client_tier_picks_max_id_among_client_matches() {
+        // 同 pid 多条 client 解析命中：同级取最新（id 最大）
+        let t = topo_c(
+            &[
+                (80, "Stream/Output/Audio", 0, "a.80"),
+                (92, "Stream/Output/Audio", 0, "a.92"),
+                (85, "Stream/Output/Audio", 0, "a.85"),
+            ],
+            &[],
+            &[
+                (80u32, (81u32, 500u32)),
+                (92u32, (93u32, 500u32)),
+                (85u32, (86u32, 500u32)),
+            ],
+            &[],
+        );
+        let m = find_app_stream_tiered(&t, 500, |_| None, |_| None).expect("match");
+        assert_eq!(m.level, MatchLevel::Client);
+        assert_eq!(m.node.0, 92);
+    }
+
+    #[test]
+    fn pulse_proxy_node_falls_to_name_tier_when_client_pid_is_proxy() {
+        // Chrome 证据形态：node 82 pid=190、client 83 pid=190（pipewire-pulse
+        // 代理）——client 级拿不到 196793，必须由 name 级（binary=chrome）接住
+        let t = topo_c(
+            &[(82, "Stream/Output/Audio", 190, "Google Chrome")],
+            &["chrome"],
+            &[(82u32, (83u32, 190u32))],
+            &[],
+        );
+        let m = find_app_stream_tiered(&t, 196793, |_| None, |p| {
+            if p == 196793 { Some("chrome".to_string()) } else { None }
+        })
+        .expect("name 级兜住 pulse 代理应用");
+        assert_eq!(m.level, MatchLevel::Name);
+        assert_eq!(m.node.0, 82);
+    }
+
+    #[test]
+    fn unknown_client_id_never_hits_client_tier() {
+        // client.id 有值但表里没有（Client global 晚到/pid 未透出）→
+        // 不误命中；该节点只能走 tree/name 级
+        let t = topo_c(
+            &[(90, "Stream/Output/Audio", 0, "mystery.90")],
+            &[],
+            &[(90u32, (91u32, 0u32))], // client 91 无 pid 记录
+            &[],
+        );
+        assert!(find_app_stream_tiered(&t, 100, |_| None, |_| None).is_none());
+    }
+
+    // ── pw-link 降级救援（v1.5.5，绑定验证零字节 → 端口级强连）────────────
+
+    #[test]
+    fn port_pair_finds_target_output_and_our_input() {
+        // 目标播放节点 85 的 output 端口 (96,97)、我方 capture 节点 100 的
+        // input 端口 (101,102)；其它节点/方向的端口不参与
+        let t = topo_c(
+            &[],
+            &[],
+            &[],
+            &[
+                (97u32, (85u32, true)),   // target out
+                (96u32, (85u32, true)),   // target out（更小 id 优先）
+                (98u32, (85u32, false)),  // target in（播放流无 input 端口，不参与）
+                (101u32, (100u32, false)), // our capture in
+                (102u32, (100u32, false)), // our capture in
+                (103u32, (100u32, true)),  // our monitor out（不参与）
+                (110u32, (70u32, true)),   // 别的节点（不参与）
+            ],
+        );
+        assert_eq!(find_port_pair(&t, 85, 100), Some((96, 101)));
+        // 目标/我方任一端口未收录 → None（救援轮稍后重试，不消耗额度）
+        assert_eq!(find_port_pair(&t, 85, 0), None);
+        assert_eq!(find_port_pair(&t, 85, 999), None);
+    }
+
+    #[test]
+    fn pwlink_step_state_machine() {
+        // 观察窗未到 → Idle；到窗零字节 → Trigger
+        assert_eq!(pwlink_step(false, 0, 85, 2_999, 0), PwlinkStep::Idle);
+        assert_eq!(pwlink_step(false, 0, 85, 3_000, 0), PwlinkStep::Trigger);
+        // 本轮已有字节（直连本来就通）→ 永不救援
+        assert_eq!(pwlink_step(false, 0, 85, 10_000, 1), PwlinkStep::Idle);
+        // CLI 已对当前节点打过：没出字节不再重复打；出了字节 → Verified
+        assert_eq!(pwlink_step(false, 85, 85, 10_000, 0), PwlinkStep::Idle);
+        assert_eq!(pwlink_step(true, 85, 85, 10_000, 0), PwlinkStep::Idle);
+        assert_eq!(pwlink_step(true, 85, 85, 6_000, 3), PwlinkStep::Verified);
+        // 换目标节点（重连后 pwlink 状态重置为 0/tried=旧节点）→ 重新计窗
+        assert_eq!(pwlink_step(false, 85, 90, 3_000, 0), PwlinkStep::Trigger);
+    }
+
+    #[test]
+    fn scan_summary_head_shows_client_id_for_pw_dump_crosscheck() {
+        // 候选表带 client=（对照 pw-dump 排查 client 级为何命中/落空）
+        let t = topo_c(
+            &[(82, "Stream/Output/Audio", 190, "Google Chrome")],
+            &["chrome"],
+            &[(82u32, (83u32, 190u32))],
+            &[],
+        );
+        let s = build_scan_summary(&t, 196793, Some("chrome"), None);
+        assert!(s.contains("candidates=1"), "Stream/Output 节点必须进候选: {s}");
+        assert!(s.contains("client=83"), "{s}");
+    }
+
     // ── waiting 状态机（用户裁定 2026-11-30：不退避整机录音）────────────
 
     #[test]
@@ -2371,7 +2893,7 @@ mod tests {
         // 长期无节点：每拍都 Stay（无流、无 PCM、会话存活），绝不产生 Bind/monitor
         let t = topo(&[
             (12, "Audio/Sink", 0, "alsa_output"),      // 设备不是播放流
-            (11, "Stream/Output/Audio", 1000, "cap"),  // capture 流不是目标
+            (11, "Stream/Input/Audio", 1000, "cap"),  // capture 流不是目标
         ]);
         for round in 0..30 {
             assert_eq!(
@@ -2386,7 +2908,7 @@ mod tests {
     #[test]
     fn waiting_stays_when_pid_zero() {
         // pid=0（窗口进程未知）：即便拓扑里有别人的播放流也绝不绑、绝不 monitor
-        let t = topo(&[(30, "Stream/Input/Audio", 777, "someone"), (12, "Audio/Sink", 0, "s")]);
+        let t = topo(&[(30, "Stream/Output/Audio", 777, "someone"), (12, "Audio/Sink", 0, "s")]);
         assert_eq!(waiting_scan_once(&t, 0, |_| None, |_| Some("x".to_string())), WaitingEvent::Stay);
     }
 
@@ -2395,7 +2917,7 @@ mod tests {
         // 第一拍无节点 → Stay；应用出声（节点出现）→ 下一拍 Bind(level=Exact)
         let empty = topo(&[]);
         assert_eq!(waiting_scan_once(&empty, 1000, |_| None, |_| None), WaitingEvent::Stay);
-        let appeared = topo(&[(80, "Stream/Input/Audio", 1000, "app.80")]);
+        let appeared = topo(&[(80, "Stream/Output/Audio", 1000, "app.80")]);
         match waiting_scan_once(&appeared, 1000, |_| None, |_| None) {
             WaitingEvent::Bind(m) => {
                 assert_eq!(m.level, MatchLevel::Exact);
@@ -2409,7 +2931,7 @@ mod tests {
     fn waiting_binds_via_tree_child_renderer() {
         // 多进程浏览器：窗口主进程无流、renderer 子进程有流 → 树级绑定
         let map = [(101u32, 100u32)];
-        let t = topo(&[(70, "Stream/Input/Audio", 101, "chrome-renderer.70")]);
+        let t = topo(&[(70, "Stream/Output/Audio", 101, "chrome-renderer.70")]);
         match waiting_scan_once(&t, 100, fake_parents(&map), |_| None) {
             WaitingEvent::Bind(m) => assert_eq!(m.level, MatchLevel::Tree),
             WaitingEvent::Stay => panic!("树内节点出现必须绑定"),
@@ -2431,17 +2953,17 @@ mod tests {
     fn scan_summary_reports_candidates_and_conclusion() {
         let t = topo(&[
             (12, "Audio/Sink", 0, "alsa_output"),
-            (30, "Stream/Input/Audio", 777, "other.30"),
-            (31, "Stream/Input/Audio", 778, "other.31"),
+            (30, "Stream/Output/Audio", 777, "other.30"),
+            (31, "Stream/Output/Audio", 778, "other.31"),
         ]);
         let s = build_scan_summary(&t, 1000, Some("chrome"), None);
         assert!(s.contains("pid=1000"), "{s}");
         assert!(s.contains("comm=chrome"), "{s}");
         assert!(s.contains("candidates=2"), "只数播放流: {s}");
         assert!(s.contains("hit=none"), "{s}");
-        assert!(s.contains("no exact/tree/name match"), "{s}");
+        assert!(s.contains("no exact/client/tree/name match"), "{s}");
         // 命中时级别透出
-        let m = find_app_tiered(&topo(&[(40, "Stream/Input/Audio", 1000, "hit.40")]), 1000).unwrap();
+        let m = find_app_tiered(&topo(&[(40, "Stream/Output/Audio", 1000, "hit.40")]), 1000).unwrap();
         let s2 = build_scan_summary(&t, 1000, Some("chrome"), Some(&m));
         assert!(s2.contains("hit level=exact") && s2.contains("node=40"), "{s2}");
         // pid=0 的可读原因
@@ -2618,7 +3140,7 @@ mod repro_tests {
         let pid = child.id();
         eprintln!("paplay pid={pid}");
 
-        // 等 PipeWire 出现该 pid 的 Stream/Input 节点（最多 5s）
+        // 等 PipeWire 出现该 pid 的 Stream/Output/Audio 播放流节点（最多 5s）
         let deadline = std::time::Instant::now() + Duration::from_secs(5);
         let mut found = None;
         while std::time::Instant::now() < deadline {
@@ -2629,7 +3151,7 @@ mod repro_tests {
             }
             std::thread::sleep(Duration::from_millis(400));
         }
-        let (node_id, node_name, class) = found.expect("paplay 的 Stream/Input 节点未出现");
+        let (node_id, node_name, class) = found.expect("paplay 的 Stream/Output 播放流节点未出现");
         eprintln!("app node: id={node_id} class={class} name={node_name}");
 
         // per-app 捕获
@@ -2954,7 +3476,7 @@ mod repro_tests {
     }
 
     /// 环境复现：在与 Minecraft 相同的桌面会话环境跑真实拓扑枚举，
-    /// 打印全部节点（重点：所有 Stream/Input 播放流节点，验证 per-app
+    /// 打印全部节点（重点：所有 Stream/Output 播放流节点，验证 per-app
     /// 匹配逻辑面对真实 PipeWire 数据的行为）。
     /// CI（无 pipewire 守护）跳过；本机开发环境手动验证。
     #[test]
@@ -2962,29 +3484,82 @@ mod repro_tests {
     fn enumerate_topology_live() {
         let topo = enumerate_topology(3000).expect("topology enum failed");
         eprintln!("nodes={}", topo.nodes.len());
-        for (id, (mc, pid, name, proc)) in &topo.nodes {
-            eprintln!("  id={id} class={mc} pid={pid} name={name} proc={proc}");
+        for (id, (mc, pid, name, proc, client)) in &topo.nodes {
+            eprintln!("  id={id} class={mc} pid={pid} client={client} name={name} proc={proc}");
         }
-        eprintln!("--- Stream/Input（播放流）节点 ---");
-        let inputs: Vec<&u32> = topo
+        eprintln!("--- Stream/Output（播放流）节点 ---");
+        let outputs: Vec<&u32> = topo
             .nodes
             .iter()
-            .filter(|(_, (mc, _, _, _))| mc.starts_with("Stream/Input"))
+            .filter(|(_, (mc, _, _, _, _))| mc.starts_with("Stream/Output"))
             .map(|(id, _)| id)
             .collect();
-        for id in &inputs {
-            let (mc, pid, name, proc) = &topo.nodes[id];
-            eprintln!("  PLAYBACK id={id} class={mc} pid={pid} name={name} proc={proc}");
+        for id in &outputs {
+            let (mc, pid, name, proc, client) = &topo.nodes[id];
+            eprintln!("  PLAYBACK id={id} class={mc} pid={pid} client={client} name={name} proc={proc}");
         }
         eprintln!("--- is_playback_stream_class 命中集 ---");
-        for (id, (mc, pid, name, _)) in &topo.nodes {
+        for (id, (mc, pid, name, _, client)) in &topo.nodes {
             if is_playback_stream_class(mc) {
-                eprintln!("  MATCH id={id} class={mc} pid={pid} name={name}");
+                eprintln!("  MATCH id={id} class={mc} pid={pid} client={client} name={name}");
             }
         }
+        eprintln!("--- clients (id→pid) ---");
+        for (cid, pid) in &topo.clients {
+            eprintln!("  client {} pid={}", cid, pid);
+        }
+        eprintln!("ports={}", topo.ports.len());
         let sink = find_default_sink(&topo);
         eprintln!("sink={sink:?}");
         assert!(!topo.nodes.is_empty(), "enumerate returned 0 nodes while pipewire running");
         assert!(sink.is_ok(), "no Audio/Sink while pipewire running: {:?}", sink);
+    }
+
+    /// v1.5.5 取证复跑（真机/本机 PipeWire，ignored）：验证反转后的判据
+    /// 在**活拓扑**上看得见应用播放流——用户机器 pw-dump（2026-11-30）里
+    /// node 82（Stream/Output/Audio, client→pipewire-pulse 190, binary=chrome）
+    /// 与 node 85（Stream/Output/Audio, client→真 pid）这类节点必须进入候选
+    /// （37d5e56～v1.5.4 期间候选恒 0 的反证）。本机无播放应用时降级为
+    /// "无 Stream/Output/Audio 节点则跳过"，不误报。
+    /// 跑法：cargo test -- --ignored --test-threads=1 playback_candidates_visible_live
+    #[test]
+    #[ignore = "需要运行中的 PipeWire 守护（有应用在出声时才有意义）"]
+    fn playback_candidates_visible_live() {
+        let topo = enumerate_topology(3000).expect("topology enum failed");
+        let out_nodes: Vec<&u32> = topo
+            .nodes
+            .iter()
+            .filter(|(_, (mc, _, _, _, _))| mc.starts_with("Stream/Output"))
+            .map(|(id, _)| id)
+            .collect();
+        if out_nodes.is_empty() {
+            eprintln!("SKIP: 活拓扑没有 Stream/Output 节点（无应用在出声）");
+            return;
+        }
+        let audio_out: Vec<&&u32> = out_nodes
+            .iter()
+            .filter(|id| topo.nodes[*id].0.contains("Audio"))
+            .collect();
+        for id in &audio_out {
+            assert!(
+                is_playback_stream_class(&topo.nodes[id].0),
+                "Stream/Output/Audio* 节点必须进候选（取证依据：pw-dump node 82/85 类）"
+            );
+        }
+        if audio_out.is_empty() {
+            eprintln!("NOTE: Stream/Output 里无 Audio 类（可能是视频流在跑）");
+        }
+        // client 表与 node.client.id 对拍（node 85 场景的数据源）
+        for id in &out_nodes {
+            let (mc, _pid, name, _, client_id) = &topo.nodes[id];
+            eprintln!("  candidate id={id} class={mc} client={client_id} name={name}");
+            if *client_id != 0 {
+                eprintln!("    client {client_id} → pid {:?}", topo.clients.get(client_id));
+            }
+        }
+        assert!(
+            !topo.clients.is_empty(),
+            "registry 应收录 Client global（client 级匹配的数据源）"
+        );
     }
 }

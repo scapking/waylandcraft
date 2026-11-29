@@ -48,6 +48,18 @@ public class WLCSurface {
 	// X and Y offsets relative to parent coords
 	protected int xoff = 0;
 	protected int yoff = 0;
+
+	/**
+	 * wl_surface.set_buffer_scale 最新值（缺陷 3，v1.5.5——native
+	 * update_surface_data 从 SurfaceAttributes.buffer_scale 透出）。
+	 * attach 推来的 width/height 是**物理** buffer px；wl_pointer 注入坐标期望
+	 * **逻辑** surface px。整数 scale 应用（无 viewporter）命中链须除以本值，
+	 * 见 WindowAimMap / inputScale()。
+	 */
+	private int bufferScale = 1;
+
+	/** viewporter 生效标记（src/dst 任一推送过）：dst 已是逻辑尺寸，不再叠加 bufferScale。 */
+	private boolean viewportApplied = false;
 	
 	// Total calculated offsets
 	public int xSubpos = 0;
@@ -135,10 +147,17 @@ public class WLCSurface {
 		this.width = this.height = 0;
 	}
 	
+	// Set wl_surface.set_buffer_scale (physical px per logical px)
+	// JNI callback (bind_java_type: set_buffer_scale). 缺陷 3（v1.5.5）。
+	protected void setBufferScale(int scale) {
+		this.bufferScale = Math.max(1, scale);
+	}
+
 	// Set viewport source dimensions
 	// Crops the surface to the specified rectangle.
 	protected void setViewportSrc(double x, double y, double width, double height) {
 		this.sourceView = new ViewportSource(x, y, width, height);
+		this.viewportApplied = true;
 		this.width = (int) width;
 		this.height = (int) height;
 	}
@@ -146,6 +165,7 @@ public class WLCSurface {
 	// Set viewport destination dimensions
 	// Overrides this surfaces width & height values.
 	protected void setViewportDst(int width, int height) {
+		this.viewportApplied = true;
 		this.width = width;
 		this.height = height;
 	}
@@ -189,6 +209,34 @@ public class WLCSurface {
 	
 	public int height() {
 		return height;
+	}
+
+	/**
+	 * 注入坐标换算因子（缺陷 3，见 WindowAimMap 类注释）：
+	 * <ul>
+	 *   <li>viewporter 应用（fractional scale 等）：dst 已是逻辑尺寸、width 已覆盖
+	 *     → 1.0，命中值可直接注入；</li>
+	 *   <li>无 viewporter 且 set_buffer_scale=k：width 是物理 px → k，
+	 *     注入前须除以；</li>
+	 *   <li>scale=1（常态）：与 v1.5.4 逐值一致。</li>
+	 * </ul>
+	 */
+	public double inputScale() {
+		return viewportApplied ? 1.0 : bufferScale;
+	}
+
+	/** 最近一次 set_buffer_scale 原始值（aimmap 诊断日志用）。 */
+	public int bufferScale() {
+		return bufferScale;
+	}
+
+	/** width() 的逻辑 px 口径（命中边界/inputRegion 判据用，缺陷 3）。 */
+	public double logicalWidth() {
+		return width / inputScale();
+	}
+
+	public double logicalHeight() {
+		return height / inputScale();
 	}
 	
 	public ViewportSource getViewportSource() {

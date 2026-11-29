@@ -61,35 +61,63 @@ class WaylandCraftHoverDedupTest {
 		assertTrue(WaylandCraft.hoverRepeatSendNeeded(1, Long.MIN_VALUE, true, 1_000, 0, HB));
 	}
 
-	// ===== B3（issue6）：小准星替换判定；B3v2（用户裁定 2026-11-30）：全程固定最小 =====
-	// v1.5.3 真值表按绑定门控（mode）判定；B3v2 推翻之——useSmallCrosshair 不再接收
-	// mode，"原版会画大准星"的任一状态（含未绑定）都换成小准星。原三组用例逐条按
-	// 新语义改写（断言场景不减：绑定维度被删除是语义本身的变化，非偷偷丢用例）。
+	// ===== B3（issue6）：小准星替换判定；B3v3（v1.5.5 真机取证修订）：默认全取消 =====
+	// 场景演进：v1.5.3 按绑定门控（mode）判定 → B3v2 删 mode "全程固定最小" →
+	// 1.5.4 真机暴露 B3v2 的实现漏洞：useSmallCrosshair 只在 null/DEFAULT 返回
+	// true，而 processPointerMotion 每帧把 cursorShape 设为 controlCursor()
+	// （悬停窗口 = 应用自有光标 POINTER/TEXT/WAIT/HELP…）→ false → 原版大准星
+	// 回来（用户："还是那个大小，全程小未生效"）。B3v3 语义：**默认全取消+常画
+	// 小十字**，仅两个例外——①HIDE（完全无准星）②独占 grab 活动期且该 shape
+	// 有 sprite 映射（MoveGrab/ResizeGrab 的方向反馈走 changeCrosshairSprite 顶
+	// 替通道；grab 结束立即恢复小十字）。原三组用例逐条改写，场景不减。
 
 	@Test
-	@DisplayName("B3v2 未绑定（原 NONE 场景）：同样顶替——全程固定最小，不再'一会儿大一会儿小'")
+	@DisplayName("B3v3 无 grab：任何 shape（含应用自有光标）都换小十字——缺陷 2 的钉桩")
 	void unboundAlsoUsesSmallCrosshair() {
-		assertTrue(WaylandCraft.useSmallCrosshair(null));
-		assertTrue(WaylandCraft.useSmallCrosshair(CursorShape.DEFAULT));
-		// 原第三断言（mode=null 防御分支）：函数已无 mode 参数，null 输入由首断言覆盖
-		assertTrue(WaylandCraft.useSmallCrosshair(null));
+		assertTrue(WaylandCraft.useSmallCrosshair(null, false));
+		assertTrue(WaylandCraft.useSmallCrosshair(CursorShape.DEFAULT, false));
+		// 1.5.4 缺陷场景（kb.log：仅 pointer_focus 心跳、无 BUTTON_DROP——链路活着、
+		// 准星判定错）：悬停窗口 cursorShape=POINTER 必须仍走小十字
+		assertTrue(WaylandCraft.useSmallCrosshair(CursorShape.POINTER, false));
+		assertTrue(WaylandCraft.useSmallCrosshair(CursorShape.TEXT, false));
+		assertTrue(WaylandCraft.useSmallCrosshair(CursorShape.WAIT, false));
+		assertTrue(WaylandCraft.useSmallCrosshair(CursorShape.ALL_RESIZE, false));
 	}
 
 	@Test
-	@DisplayName("原版会画大准星（shape null/DEFAULT）：换小准星（绑定与否结果一致）")
+	@DisplayName("原版会画大准星（shape null/DEFAULT）：换小准星（grab 与否结果一致）")
 	void replacesVanillaCrosshairRegardlessOfBinding() {
-		assertTrue(WaylandCraft.useSmallCrosshair(null));
-		assertTrue(WaylandCraft.useSmallCrosshair(CursorShape.DEFAULT));
-		// 原第三断言（HARD_CAPTURE+null）：mode 参数已删，null-shape 恒为 true 即其等价类
-		assertTrue(WaylandCraft.useSmallCrosshair(null));
+		assertTrue(WaylandCraft.useSmallCrosshair(null, false));
+		assertTrue(WaylandCraft.useSmallCrosshair(CursorShape.DEFAULT, false));
+		// grab 活动但 shape 没有 sprite 映射（null/DEFAULT）：小十字照常
+		assertTrue(WaylandCraft.useSmallCrosshair(null, true));
+		assertTrue(WaylandCraft.useSmallCrosshair(CursorShape.DEFAULT, true));
 	}
 
 	@Test
-	@DisplayName("HIDE 语义保持（完全无准星）；自定义光标 sprite（resize/move 等）不被顶替")
-	void hideAndCustomShapesKeepExistingBehavior() {
-		assertFalse(WaylandCraft.useSmallCrosshair(CursorShape.HIDE));
-		assertFalse(WaylandCraft.useSmallCrosshair(CursorShape.ALL_RESIZE));
-		assertFalse(WaylandCraft.useSmallCrosshair(CursorShape.EW_RESIZE));
-		assertFalse(WaylandCraft.useSmallCrosshair(CursorShape.POINTER));
+	@DisplayName("两个例外：HIDE=完全无准星（任何状态）；仅 grab-active 才走 sprite")
+	void hideAndGrabSpriteChannelsKeepExistingBehavior() {
+		// ① HIDE：hideCursor/指针锁语义——原版由 GuiMixin HIDE 分支取消，
+		//    小十字也不画 → 完全无准星
+		assertFalse(WaylandCraft.useSmallCrosshair(CursorShape.HIDE, false));
+		assertFalse(WaylandCraft.useSmallCrosshair(CursorShape.HIDE, true));
+		// ② 独占 grab（MoveGrab 置 ALL_RESIZE / ResizeGrab 期 client resize 光标）
+		//    活动 + shape 有 sprite 映射 → 让位 changeCrosshairSprite 顶替通道
+		assertFalse(WaylandCraft.useSmallCrosshair(CursorShape.ALL_RESIZE, true));
+		assertFalse(WaylandCraft.useSmallCrosshair(CursorShape.EW_RESIZE, true));
+		assertFalse(WaylandCraft.useSmallCrosshair(CursorShape.POINTER, true));
+		// grab 一结束（isExclusiveGrabActive()==false）立即恢复小十字（首组用例）
+	}
+
+	@Test
+	@DisplayName("sprite 映射表与 GuiMixin.crosshairForCursor 同步：除 HIDE/DEFAULT 全有")
+	void hasCrosshairSpriteMatchesMixinMapping() {
+		assertFalse(WaylandCraft.hasCrosshairSprite(null));
+		assertFalse(WaylandCraft.hasCrosshairSprite(CursorShape.HIDE));
+		assertFalse(WaylandCraft.hasCrosshairSprite(CursorShape.DEFAULT));
+		for(CursorShape shape : CursorShape.values()) {
+			if(shape == CursorShape.HIDE || shape == CursorShape.DEFAULT) continue;
+			assertTrue(WaylandCraft.hasCrosshairSprite(shape), shape + " 应有 sprite 映射");
+		}
 	}
 }

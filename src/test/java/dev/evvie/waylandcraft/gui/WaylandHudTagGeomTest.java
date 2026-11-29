@@ -74,6 +74,9 @@ class WaylandHudTagGeomTest {
 	}
 
 	// ===== B3v2（用户裁定 2026-11-30）：常画门——原版 extractCrosshair 可见性时机复刻 =====
+	// B3v3（v1.5.5）：本组用例（firstPerson/旁观/调试 3D 门）语义不变、场景不删——
+	// 修订的是 useSmallCrosshair 的取消条件（默认全取消，仅 HIDE 与 grab-active
+	// 的 sprite 通道例外，真值表见 WaylandCraftHoverDedupTest）。
 
 	@Test
 	@DisplayName("B3v2 常规第一人称：画（全程固定最小，判定里已无绑定维度）")

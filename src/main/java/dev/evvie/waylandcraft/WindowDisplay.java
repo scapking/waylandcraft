@@ -204,13 +204,24 @@ public class WindowDisplay {
 		if(walk == null) walk = window.getSurfaceTree();
 
 		for(WLCSurface surface = walk; surface != null; surface = surface.getPrevChild()) {
-			Vec3 rel = localCoords.subtract(surface.xSubpos, surface.ySubpos, 0);
+			// 缺陷 3（v1.5.5）：换算收敛到共享纯函数 WindowAimMap（本地与观众
+			// 同一口径）——(geometryLocal + geomOff − subpos)/inputScale：
+			// 整数 buffer_scale 应用的 width 是物理 px，客户端 motion 坐标是逻辑
+			// px，不除 scale 即"命中点与画面所指有偏差"的乘性来源；viewporter
+			// （fractional scale）应用 inputScale=1，与 v1.5.4 逐值一致。
+			double scale = surface.inputScale();
+			Vec3 rel = new Vec3(
+					WindowAimMap.fromGeometry(geometryLocal.x(), window.geometry.x(), surface.xSubpos, scale),
+					WindowAimMap.fromGeometry(geometryLocal.y(), window.geometry.y(), surface.ySubpos, scale),
+					localCoords.z());
 
-			int width = surface.width();
-			int height = surface.height();
+			// 命中边界用**逻辑**尺寸（物理 width()/k）——旧代码拿物理尺寸当逻辑
+			// 边界，scale≠1 时命中域被放大 k 倍。
+			double width = surface.logicalWidth();
+			double height = surface.logicalHeight();
 
 			// 同理兜底：surface 尚无 buffer（首帧前/暴毙）时用窗口几何尺寸判命中，
-			// 不再静默拒绝一切点击。
+			// 不再静默拒绝一切点击（geometry 本就是逻辑 px）。
 			if(width <= 0 || height <= 0) {
 				var wg = window.geometry;
 				if(wg != null && wg.width() > 0 && wg.height() > 0) {
@@ -219,11 +230,12 @@ public class WindowDisplay {
 				}
 			}
 
-			if(rel.x < 0 || rel.y < 0 || rel.x > width || rel.y > height) {
+			if(!WindowAimMap.within(rel.x, width) || !WindowAimMap.within(rel.y, height)) {
 				continue;
 			}
 
-			// 输入区域检查仅在 native 句柄有效时有意义（句柄 0 恒 false 会掐死整窗）
+			// 输入区域检查仅在 native 句柄有效时有意义（句柄 0 恒 false 会掐死整窗）；
+			// region 与 rel 同为逻辑 px 口径（缺陷 3 修复后一致）。
 			boolean inRegion = !surface.isAlive()
 					|| WaylandCraft.instance.bridge.inputRegionContains(surface, rel.x, rel.y);
 			if(inRegion) {

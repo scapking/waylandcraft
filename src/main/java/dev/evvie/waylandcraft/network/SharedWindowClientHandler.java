@@ -10,6 +10,7 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import dev.evvie.waylandcraft.WaylandCraft;
+import dev.evvie.waylandcraft.WindowAimMap;
 import dev.evvie.waylandcraft.render.SharedWindowDisplay;
 import dev.evvie.waylandcraft.shared.RemoteWindowRenderer;
 import dev.evvie.waylandcraft.shared.WindowPermission;
@@ -701,17 +702,14 @@ public class SharedWindowClientHandler {
 	}
 
 	/**
-	 * ⑨ 纯函数（可单测）：viewer 像素坐标（相对窗口渲染 origin + framebuffer
-	 * xoff/yoff，SharedWindowDisplay.intersect 口径）→ owner root-surface 相对
-	 * 坐标（sendMotionRefocus 期望的口径）。
-	 * 推导：本地路径 rel = geometryLocal + geometry.xy − surface.subpos，
-	 * 而 payload = geometryLocal + framebuffer.xoff/yoff
-	 * → surface = payload − fbOff + geomOff − rootSub。
-	 * 四个偏移通常全为 0（无 CSD/无子面偏移），此时恒等。
+	 * ⑨ viewer 像素 → owner 注入坐标的换算已收敛到共享纯函数
+	 * {@link dev.evvie.waylandcraft.WindowAimMap#fromImage}（缺陷 3，v1.5.5）。
+	 * 旧 surfaceCoord 的 "+geomOff" 是帧混用：SharedWindowDisplay 的 payload 是
+	 * **帧 B**（相对图像左上角；其渲染 bufOffset=−xoff，图像原点即 root surface
+	 * 左上角），本身不含 geometry 偏移——再补一次 geomOff 等于把 CSD inset 算了
+	 * 两遍（用户实测 Chrome ≈ 26px 级偏差的来源）。真值表见 WindowAimMapTest
+	 * 与 InteractionWaylandInjectTest（scale 1/1.5/2、CSD、subpos 参数化）。
 	 */
-	static double surfaceCoord(double payloadPx, double fbOff, double geomOff, double rootSub) {
-		return payloadPx - fbOff + geomOff - rootSub;
-	}
 
 	/**
 	 * 窗口所有者侧：把远程玩家对共享窗口的操作注入到真实窗口。
@@ -802,8 +800,9 @@ public class SharedWindowClientHandler {
 	 * ⑨ v1.4.9 Wayland 源：协议级注入（owner 本地操作同一 bridge 链路）。
 	 *
 	 * 关键点：
-	 * - 坐标：payload（origin 像素 + fb 偏移口径）→ root-surface 相对坐标
-	 *   （surfaceCoord 纯函数换算，四个偏移 owner 端实时取值）；
+	 * - 坐标：payload（帧 B：图像像素，相对图像左上角）→ surface 注入坐标
+	 *   （WindowAimMap.fromImage 共享纯函数，fbOff/subpos/scale owner 端实时取值；
+	 *   v1.5.5 缺陷 3 收敛，见该函数 javadoc）；
 	 * - 键盘：key 字段 = GLFW keycode → glfwGetKeyScancode → internalKeyUpdate
 	 *   （compositor xkb_state 同步，修饰键/ Caps 由远端修饰键透传维护）+ press/release/repeat；
 	 * - focusSurface 幂等（Rust "already focused" 短路），每次注入前调用——远端
@@ -823,11 +822,20 @@ public class SharedWindowClientHandler {
 		double fbOffY = toplevel.framebuffer != null ? toplevel.framebuffer.getYOff() : 0;
 		double rootSubX = surface.xSubpos;
 		double rootSubY = surface.ySubpos;
-		int winW = toplevel.geometry.width();
-		int winH = toplevel.geometry.height();
-		// P1-8 同款钳位（geometry 口径，与 viewer 发送端钳位一致）
-		double sx = surfaceCoord(clampToWindow(payload.x(), winW), fbOffX, toplevel.geometry.x(), rootSubX);
-		double sy = surfaceCoord(clampToWindow(payload.y(), winH), fbOffY, toplevel.geometry.y(), rootSubY);
+		// 缺陷 3（v1.5.5）：payload 是帧 B（图像像素，0..atlas 尺寸）——钳位基准
+		// 用 framebuffer 尺寸（viewer intersect 的同款口径），geometry 仅作 fb
+		// 未就绪时的兜底；换算走与本地共用的 WindowAimMap.fromImage（不再叠加
+		// geometry 偏移），整数 buffer_scale 应用除以 inputScale。
+		int imgW = toplevel.framebuffer != null ? toplevel.framebuffer.getWidth() : toplevel.geometry.width();
+		int imgH = toplevel.framebuffer != null ? toplevel.framebuffer.getHeight() : toplevel.geometry.height();
+		double scale = surface.inputScale();
+		double sx = WindowAimMap.fromImage(clampToWindow(payload.x(), imgW), fbOffX, rootSubX, scale);
+		double sy = WindowAimMap.fromImage(clampToWindow(payload.y(), imgH), fbOffY, rootSubY, scale);
+		if(dev.evvie.waylandcraft.utils.WcLogging.verbose()) {
+			LOGGER.info(String.format(
+					"[wlcraft][aimmap] owner-inject: q=(%.1f,%.1f) fbOff=(%.0f,%.0f) sub=(%.0f,%.0f) k=%.3f → px=(%.1f,%.1f)",
+					payload.x(), payload.y(), fbOffX, fbOffY, rootSubX, rootSubY, scale, sx, sy));
+		}
 
 		switch(payload.interactionType()) {
 			case MOUSE_MOVE -> {
