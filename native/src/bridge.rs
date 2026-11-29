@@ -1107,6 +1107,31 @@ bind_java_type! {
             sig = (instance: jlong) -> void,
             fn = audio_capture_stop,
         },
+
+        // A3 剪贴板共享桥（v1.5.2 issue4）：轮询应用新复制文本 / 把宿主
+        // 文本注入焦点窗口。实现与线程纪律见 ddm.rs 顶部注释块；Java
+        // 声明与本表条目**同 commit** 对齐（v1.4.7 JNI 污染红线——name
+        // 与 sig 逐字一致，snake→camel 的默认转换之外显式声明 name）。
+        static extern fn clipboard_poll {
+            sig = (instance: jlong) -> JString,
+            name = "clipboardPoll",
+            fn = clipboard_poll,
+        },
+        static extern fn clipboard_paste_to_focus {
+            sig = (instance: jlong, text: JString) -> jboolean,
+            name = "clipboardPasteToFocus",
+            fn = clipboard_paste_to_focus,
+        },
+
+        // A5 keymap dump 降级链（native 侧；issue9 xkbcli 缺失刷屏）：
+        // xkbcli → setxkbmap -print → XKB_DEFAULT_* RMLVO 编译兜底。
+        // Java 侧调用点（WaylandCraftSettingsManager.dumpKeymap）改走
+        // 本入口的报告见 v1.5.3 交付报告（Java 域接线）。
+        static extern fn dump_host_keymap {
+            sig = (instance: jlong) -> JString,
+            name = "dumpHostKeymap",
+            fn = dump_host_keymap,
+        },
     },
 }
 
@@ -1122,6 +1147,11 @@ enum BridgeError {
     AudioCapture(String),
     #[error("mac capture failed: {0}")]
     MacCapture(String),
+    /// v1.5.2 issue3：portal 失败原因必须透出（旧实现把所有内部错误压成常量
+    /// "portal_capture_failed"，Java 聊天回执只剩同一句话，无从定位是哪一步）。
+    /// 消息 = "portal_capture_failed: <真实原因>"（调用方截断 200 字符）。
+    #[error("portal_capture_failed: {0}")]
+    PortalCapture(String),
     #[error("Null WLC instance handle given. Function: {0}")]
     NullInstancePtr(&'static str),
     #[error("Null wayland surface handle given. Function: {0}")]
@@ -3147,9 +3177,15 @@ fn toplevel_app_id<'local>(
 
 /// 原生 wayland 窗口所属客户端进程 PID。
 ///
-/// wayland 的 xdg_toplevel 没有 X11 的 _NET_WM_PID 属性，但 compositor 可以通过
+/// wayland 的 xdg_toplevel 没有 X11 的 _NET_WM_PID，但 compositor 可以通过
 /// SO_PEERCRED（wl_client_get_credentials）拿到连 wayland socket 的客户端 PID ——
 /// 对原生 wayland 应用（Firefox 等）这就是窗口进程的 PID，是音频按进程捕获的前提。
+///
+/// **xwayland-satellite 例外（A1/v1.5.2 issue1）**：经 satellite 桥接的 X11 窗口
+/// （Chrome/VSCode 走 X11 时）也连在我们的 wayland socket 上，SO_PEERCRED 给出的
+/// 是 satellite/Xwayland 进程而不是真应用——这种 PID 交给 PipeWire 按进程匹配
+/// 必然落空（整机录音声的根因①）。此处识别并归零，Java findPidForWindow 的
+/// wayland<=0 分支自动回退 X11 _NET_WM_PID 枚举（拿到真浏览器主进程 pid）。
 fn toplevel_pid<'local>(
     _env: &mut Env<'local>,
     _class: JClass<'local>,
@@ -3165,7 +3201,24 @@ fn toplevel_pid<'local>(
     };
 
     match client.get_credentials(&wlc.state.display_handle) {
-        Ok(creds) if creds.pid > 0 => Ok(creds.pid as jint),
+        Ok(creds) if creds.pid > 0 => {
+            let pid = creds.pid as u32;
+            let sat_pid = wlc
+                .state
+                .satellite
+                .as_ref()
+                .map(|s| s.child_pid())
+                .unwrap_or(0);
+            if crate::satellite::looks_like_xserver(
+                pid,
+                sat_pid,
+                crate::utils::read_proc_comm,
+            ) {
+                // 桥接窗口：交给 Java 侧 X11 枚举拿真应用 pid
+                return Ok(0);
+            }
+            Ok(pid as jint)
+        }
         _ => Ok(0),
     }
 }
@@ -3655,12 +3708,20 @@ fn portal_capture_start<'local>(
     _instance: jlong,
 ) -> Result<JPrimitiveArray<'local, i8>, BridgeError> {
     // 1. Portal: CreateSession → SelectSources → Start (用户确认)
+    // issue3 修复③：携带真实原因（哪一步、什么错误）。portal_capture 内部
+    // 每步已落 kb.log（修复④）；此处把原因经异常消息送回 Java 聊天回执。
     let node_id = crate::portal_capture::start_portal_capture()
-        .map_err(|e| BridgeError::Null("portal_capture_failed"))?;
+        .map_err(|e| {
+            crate::status::note_error("error", &format!("[portal] capture start failed: {}", crate::utils::truncate_chars(&e, 200)));
+            BridgeError::PortalCapture(crate::utils::truncate_chars(&e, 200))
+        })?;
 
     // 2. 连接 PipeWire 读帧
     crate::portal_capture::start_pw_stream(node_id)
-        .map_err(|e| BridgeError::Null("portal_capture_failed"))?;
+        .map_err(|e| {
+            crate::status::note_error("error", &format!("[portal] pw stream failed: {}", crate::utils::truncate_chars(&e, 200)));
+            BridgeError::PortalCapture(crate::utils::truncate_chars(&e, 200))
+        })?;
 
     let result = format!("ok:{}", node_id);
     let byte_array = env.byte_array_from_slice(result.as_bytes())?;
@@ -3943,6 +4004,70 @@ fn audio_capture_stop<'local>(
 ) -> Result<(), BridgeError> {
     crate::audio_capture::stop_audio_capture();
     Ok(())
+}
+
+// ═══════════════════════════════════════════════════════
+// A3 剪贴板共享桥（嵌套应用 selection ↔ MC 宿主剪贴板，v1.5.2 issue4）
+//
+// 语义（与 ddm.rs 状态机一一对应，fd 泵全在独立线程、主循环零阻塞）：
+// - clipboardPoll：自上次调用以来**应用**复制的新文本（UTF-8）；无则 null。
+//   宿主注入的内容按代际吞掉（防 Java→native→Java 回声环）。
+// - clipboardPasteToFocus：以 text/plain;charset=utf8 + text/plain 两个
+//   mime 向当前键盘焦点 client 注入合成 selection offer——Chrome 等应用
+//   Ctrl+V 时经 wl_data_offer.receive 由写线程把文本回灌进应用管道。
+// 调用线程：与其余 dnd/keyboard JNI 一致（渲染线程）；返回 null/false
+// 而不是抛错——nativeAvailable 门与 instance==0 门由 Java wrapper 把守。
+// ═══════════════════════════════════════════════════════
+
+fn clipboard_poll<'local>(
+    env: &mut Env<'local>,
+    _class: JClass<'local>,
+    _instance: jlong,
+) -> Result<JString<'local>, BridgeError> {
+    match crate::ddm::clipboard_poll_text() {
+        Some(text) => Ok(env.new_string(text)?),
+        None => Ok(JString::null()),
+    }
+}
+
+fn clipboard_paste_to_focus<'local>(
+    env: &mut Env<'local>,
+    _class: JClass<'local>,
+    instance: jlong,
+    text: JString<'local>,
+) -> Result<jboolean, BridgeError> {
+    let instance = jptr_to_instance!(instance, "clipboardPasteToFocus")?;
+    // null/非 UTF-16 可转的入串 → false（不抛异常：注入失败不是 JNI 契约错误，
+    // Java wrapper 已挡 null，这里再挡一把空壳引用）。
+    let text = match text.try_to_string(env) {
+        Ok(t) => t,
+        Err(_) => return Ok(false),
+    };
+    Ok(instance.state.data.paste_host_text(&text))
+}
+
+// ═══════════════════════════════════════════════════════
+// A5 宿主 keymap dump 降级链（v1.5.2 issue9 日志刷屏根因的 native 面）
+// ═══════════════════════════════════════════════════════
+
+fn dump_host_keymap<'local>(
+    env: &mut Env<'local>,
+    _class: JClass<'local>,
+    instance: jlong,
+) -> Result<JString<'local>, BridgeError> {
+    let instance = jptr_to_instance!(instance, "dumpHostKeymap")?;
+    match instance.state.seat.dump_host_keymap() {
+        Some(km) => Ok(env.new_string(km)?),
+        // 全链失败：一次性 WARN（note_error 相邻去重），返回 null 由
+        // Java 侧决定继续用当前 seat keymap——不再 ERROR 栈刷屏。
+        None => {
+            crate::status::note_error(
+                "warn",
+                "[keymap] host keymap dump failed（xkbcli / setxkbmap -print / XKB_DEFAULT_* 兜底均不可用）",
+            );
+            Ok(JString::null())
+        }
+    }
 }
 
 fn get_desktop_windows<'local>(

@@ -18,6 +18,7 @@ import net.fabricmc.fabric.api.client.networking.v1.ClientPlayNetworking;
 import net.fabricmc.fabric.api.client.networking.v1.ClientPlayConnectionEvents;
 import dev.evvie.waylandcraft.network.PermissionResponsePayload;
 import net.minecraft.client.Minecraft;
+import net.minecraft.network.protocol.common.custom.CustomPacketPayload;
 import net.minecraft.world.phys.Vec3;
 
 /**
@@ -513,8 +514,8 @@ public class SharedWindowClientHandler {
 		ShareInviteResponsePayload payload = buildInviteResponse(windowHandle, requesterName,
 			decision, (byte) WindowPermission.VIEW.getLevel(), durationSeconds, System.currentTimeMillis());
 		if(payload == null) return false;
-		if(net.minecraft.client.Minecraft.getInstance().getConnection() == null) return false;
-		ClientPlayNetworking.send(payload);
+		// B1：改走统一收口（原内联 null 守卫无日志，丢弃现在留痕）
+		if(!sendIfConnected(payload, "share invite response")) return false;
 		pendingInvites.remove(requesterName.toLowerCase());
 		return true;
 	}
@@ -582,14 +583,60 @@ public class SharedWindowClientHandler {
 		}
 	}
 	
+	// ===== B1 (v1.5.3, issue8)：客户端→服务端发送统一收口 =====
+	//
+	// 断线竞态窗：DISCONNECT 事件在网络线程触发后，shareStates/音频 started 等
+	// 状态由 executor/主线程异步清理——窗口期内任何裸 ClientPlayNetworking.send
+	// 都会对空连接抛 IllegalStateException（P1-2 备注），上抛路径包括渲染线程
+	// tick（update→audioCaptureManager.tick / finishEncodedFrame execute 回调）
+	// 与命令/布局线程（register/unregister/perm）。全部发送口经 sendIfConnected
+	// 收口：null 守卫 + 丢弃留痕（静默丢弃必须落日志是历次红线），判定条件抽成
+	// 纯函数 canSendToServer 供单测。
+
+	/** B1 纯函数（可单测）：安全发送 payload 的唯一判据——当前是否处于 play 会话。 */
+	public static boolean canSendToServer(boolean hasPlayConnection) {
+		return hasPlayConnection;
+	}
+
+	// 收口可能从渲染线程/网络线程/executor/命令线程并发进入——计数用原子类，
+	// WARN 标志用 volatile（极端竞态至多双行 WARN，无正确性依赖）。
+	private static final java.util.concurrent.atomic.AtomicLong noConnectionDrops = new java.util.concurrent.atomic.AtomicLong();
+	private static volatile boolean noConnectionWarned = false;
+
+	/**
+	 * B1 统一发送口：无 play 连接时安全丢弃并计数；首个丢弃打一行 WARN，
+	 * 同 episode 后续静默计数（帧级路径不能每帧刷日志），发送成功后复位——
+	 * 每轮断线竞态至多一行 WARN。
+	 * @param what 日志用途的载荷简述（定位发送口）
+	 * @return true = 已发出
+	 */
+	public static boolean sendIfConnected(CustomPacketPayload payload, String what) {
+		if(!canSendToServer(Minecraft.getInstance().getConnection() != null)) {
+			long total = noConnectionDrops.incrementAndGet();
+			if(!noConnectionWarned) {
+				noConnectionWarned = true;
+				LOGGER.warn("No play connection (disconnect race) — dropped {} send (drop total {}); same-episode further drops counted silently", what, total);
+			}
+			return false;
+		}
+		noConnectionWarned = false;
+		ClientPlayNetworking.send(payload);
+		return true;
+	}
+
+	/** ⑥ /wl status：断线竞态窗内被守卫拦下的发送总数 */
+	public static long getNoConnectionDrops() {
+		return noConnectionDrops.get();
+	}
+
 	/**
 	 * 请求注册共享窗口
 	 * @param targetPlayer 定向共享目标玩家名（null/空 = 公开共享给所有人）
 	 */
 	public static void requestWindowRegister(long windowHandle, String windowTitle, String targetPlayer) {
 		SharedWindowRegisterPayload payload = new SharedWindowRegisterPayload(windowHandle, windowTitle, targetPlayer == null ? "" : targetPlayer);
-		ClientPlayNetworking.send(payload);
-		
+		if(!sendIfConnected(payload, "shared-window register")) return;
+
 		LOGGER.info("Requested window registration: 0x{} - {} (targeted={})",
 			Long.toHexString(windowHandle), windowTitle, targetPlayer != null && !targetPlayer.isBlank());
 	}
@@ -606,7 +653,7 @@ public class SharedWindowClientHandler {
 	 */
 	public static void requestWindowUnregister(long windowHandle) {
 		SharedWindowUnregisterPayload payload = new SharedWindowUnregisterPayload(windowHandle);
-		ClientPlayNetworking.send(payload);
+		if(!sendIfConnected(payload, "shared-window unregister")) return;
 		LOGGER.info("Requested window unregistration: 0x{}", Long.toHexString(windowHandle));
 	}
 	
@@ -622,7 +669,7 @@ public class SharedWindowClientHandler {
 			WindowPermission level, long durationSeconds) {
 		SharedWindowPermCommandPayload payload = new SharedWindowPermCommandPayload(
 			windowHandle, action, targetName, (byte) level.getLevel(), durationSeconds);
-		ClientPlayNetworking.send(payload);
+		if(!sendIfConnected(payload, "window perm command")) return;
 		LOGGER.info("Sent window perm command: action={} target={} level={} durS={} window=0x{}",
 			action, targetName, level, durationSeconds, Long.toHexString(windowHandle));
 	}
@@ -632,15 +679,15 @@ public class SharedWindowClientHandler {
 	 * P1-2：必须在 play 连接存在时发送——断线清理/重连间隙调用时
 	 * ClientPlayNetworking.send 会抛 IllegalStateException（未注册通道的包在
 	 * Fabric 0.11x 后对 null connection 直接抛错），这里以 no-op 方式安全丢弃。
+	 * B1：守卫收口进 sendIfConnected（丢弃带计数与首个 WARN，不再纯静默）。
 	 */
 	public static void sendInteraction(long windowHandle, SharedWindowInteractionPayload.InteractionType type,
 			double x, double y, int button, int key) {
-		if(Minecraft.getInstance().getConnection() == null) return;
 		UUID senderUUID = Minecraft.getInstance().player != null ? Minecraft.getInstance().player.getUUID() : null;
 		SharedWindowInteractionPayload payload = new SharedWindowInteractionPayload(
 			windowHandle, type, x, y, button, key, senderUUID
 		);
-		ClientPlayNetworking.send(payload);
+		sendIfConnected(payload, "window interaction");
 	}
 
 	/**

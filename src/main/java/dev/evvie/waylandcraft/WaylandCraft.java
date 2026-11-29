@@ -178,6 +178,22 @@ public class WaylandCraft implements ClientModInitializer {
 	/** v1.4.6：hover 全 miss 诊断行的 2s 节流时间戳。 */
 	private long lastHoverDiagMs = 0;
 
+	// B5（v1.5.3, issue5）：hover 发送幂等去重状态。processPointerMotion 每渲染帧
+	// 对命中窗口重发 sendMotionRefocus/focusSurface——kb.log 取证 enter/leave 成对
+	// 风暴（~100ms 周期，clients 2↔4↔6）。去重见 hoverRepeatSendNeeded：目标/命中位
+	// 未变的连续帧不发，仅保留 HOVER_HEARTBEAT_MS 心跳（enter 被外部打断后 ≤2s 自愈，
+	// 维持 v1.4.5/1.4.6 "点击/滚动自足"语义——press 前强制 refocus 不在去重范围）。
+	private long pointerFrameSeq = 0;
+	private static final long HOVER_HEARTBEAT_MS = 2_000;
+	private long lastHoverMotionFrame = Long.MIN_VALUE;
+	private long lastHoverMotionSendMs = 0;
+	private @Nullable WLCSurface lastHoverMotionSurface = null;
+	private double lastHoverMotionX = Double.NaN;
+	private double lastHoverMotionY = Double.NaN;
+	private long lastFocusFrame = Long.MIN_VALUE;
+	private long lastFocusSendMs = 0;
+	private @Nullable WLCToplevel lastFocusedToplevel = null;
+
 	// v0.13.4：状态日志——一个文件包含所有子系统状态（覆盖式）
 	// 写入：每 STATUS_REFRESH_INTERVAL_MS 刷一次；初始化时立即刷一次。
 	// 文件路径：<gameDir>/waylandcraft/status.log
@@ -352,9 +368,19 @@ public class WaylandCraft implements ClientModInitializer {
 		}
 		
 		// 更新共享窗口音频（poll native PCM + 发送）
+		// B1（v1.5.3, issue8）：与 windowShareManager.update 同款兜底。tick 内含
+		// 同步 JNI（poll/status）与 payload 发送，断线竞态窗/上游 native 异常时
+		// RuntimeException 不允许上抛崩掉客户端 tick——本帧失败仅记 WARN，下帧继续。
 		if(audioCaptureManager != null) {
-			audioCaptureManager.tick();
+			try {
+				audioCaptureManager.tick();
+			} catch (RuntimeException e) {
+				WaylandCraftCommon.LOGGER.warn("[waylandcraft] audioCaptureManager.tick failed: {}", e.toString());
+			}
 		}
+
+		// v1.5.3 A3：剪贴板桥（应用 ↔ 宿主），内部 500ms 节流，此处每帧调用安全
+		tickClipboardBridge();
 
 		// ⑩ 沉浸模式：PENDING 超时降级检测（vanilla 服 → local-only，视觉保留）
 		immerseManager.clientTick();
@@ -729,7 +755,20 @@ public class WaylandCraft implements ClientModInitializer {
 			}
 		}
 		if(kbFocus != null) {
-			bridge.focusSurface(kbFocus);
+			// B5（issue5）：仅 tick 的每帧调用参与去重——绑定态下 hover 路径与
+			// ensureKeyboardFocus 同帧对同一 toplevel 各发一次 focusSurface 是纯重复
+			// （lastFocusedToplevel 缓存两处共用，同帧/连续帧同目标只发一次 + 2s 心跳
+			// 兜底焦点被外部抢走）。绑定键/按键等用户事件来源不去重，必须即时生效。
+			long focusNowMs = System.currentTimeMillis();
+			boolean sendFocus = !"tick".equals(origin)
+					|| hoverRepeatSendNeeded(pointerFrameSeq, lastFocusFrame, kbFocus == lastFocusedToplevel,
+							focusNowMs, lastFocusSendMs, HOVER_HEARTBEAT_MS);
+			if(sendFocus) {
+				bridge.focusSurface(kbFocus);
+				lastFocusFrame = pointerFrameSeq;
+				lastFocusSendMs = focusNowMs;
+				lastFocusedToplevel = kbFocus;
+			}
 			// 日志降噪：tick 每帧调用，只在"焦点窗口变化"或"距上次 ≥5 秒"时打一次，
 			// 避免每秒刷 20 行淹没按键日志；onKeyPress 入口不打（高频）。
 			if(!"onKeyPress".equals(origin)) {
@@ -792,6 +831,9 @@ public class WaylandCraft implements ClientModInitializer {
 	 * 避免鼠标先解锁时玩家还按着键导致视角乱转（用户要求的游戏优化）。
 	 */
 	public void disableKeyboardCapture() {
+		// v1.5.3 A3：解绑即清剪贴板基线——重新绑定后宿主内容按全新文本对待。
+		// 放在 NONE 早退之前：断线（onClientDisconnect）等未绑定状态下的调用同样生效。
+		lastHostClipboard = null;
 		if(keyboardCaptureMode == KeyboardCaptureMode.NONE) return;
 		
 		WaylandCraftCommon.LOGGER.info("[kb-debug] disableKeyboardCapture mode={} sharedCap={}",
@@ -813,7 +855,86 @@ public class WaylandCraft implements ClientModInitializer {
 			disablePointerCapture();
 		}
 	}
-	
+
+	// ═══ v1.5.3 A3 剪贴板桥（宿主 ↔ 应用）═══
+	// native 契约（实现见 native/src/ddm.rs，wrapper 见 WaylandCraftBridge）：
+	//  - clipboardPoll()：自上次 poll 以来**应用**复制的新文本，null = 无
+	//    （宿主注入的回声已由 native 按代际吞掉）；
+	//  - clipboardPasteToFocus(text)：把宿主文本以 text/plain 注入焦点 surface，
+	//    false = 暂无焦点（native 已缓存、聚焦后自动补发，Java 无需重试）。
+	// 防回环：lastHostClipboard 记录"最近一次跨界文本"——app→host 写入后同步
+	// 更新，宿主回读到同文本不再推回；poll 返回等于基线的文本（回声）跳过写入。
+	// 绑定门：仅 keyboardCaptureMode != NONE 时把宿主文本推给应用，未绑定不打扰。
+	// 判定逻辑全部抽成 static 纯函数，由 WaylandCraftClipboardBridgeTest 覆盖。
+	static final long CLIPBOARD_POLL_INTERVAL_MS = 500;
+
+	private long lastClipboardSyncMs = 0;
+	private String lastHostClipboard = null;
+	private boolean clipboardBridgeWarned = false;
+
+	/** 节流判定（含时钟回拨保护：now < last 视为未到期）。 */
+	static boolean clipboardTickDue(long nowMs, long lastMs, long intervalMs) {
+		return nowMs >= lastMs && nowMs - lastMs >= intervalMs;
+	}
+
+	/** 应用→宿主：返回要写入 GLFW 剪贴板的文本；null = 跳过（无新内容或宿主注入回声）。 */
+	static String appClipboardToApply(String copied, String lastHostClipboard) {
+		if(copied == null || copied.isEmpty()) return null;
+		if(copied.equals(lastHostClipboard)) return null;
+		return copied;
+	}
+
+	/** 宿主→应用：返回要注入应用的文本；null = 跳过（未绑定 / 空 / 与上次一致）。 */
+	static String hostClipboardToPush(String hostText, String lastHostClipboard, boolean keyboardBound) {
+		if(!keyboardBound) return null;
+		if(hostText == null || hostText.isEmpty()) return null;
+		if(hostText.equals(lastHostClipboard)) return null;
+		return hostText;
+	}
+
+	/**
+	 * 客户端 tick 内的剪贴板双向同步，每 CLIPBOARD_POLL_INTERVAL_MS 一轮。
+	 * 顺序：先 poll→写宿主（更新基线），再回读宿主→推应用——同一轮内宿主
+	 * 已是应用新复制的文本，回读命中基线即被跳过，天然断环。
+	 * GLFW/JNI 异常只 WARN 一次（持续失败不应每 500ms 刷屏）。
+	 */
+	private void tickClipboardBridge() {
+		if(bridge == null) return;
+		long now = System.currentTimeMillis();
+		if(!clipboardTickDue(now, lastClipboardSyncMs, CLIPBOARD_POLL_INTERVAL_MS)) return;
+		lastClipboardSyncMs = now;
+
+		try {
+			Minecraft mc = Minecraft.getInstance();
+			// MC 26.x：blaze3d Window 的 GLFW 句柄访问器是 handle()（javap 已验证）
+			long window = mc != null && mc.getWindow() != null ? mc.getWindow().handle() : 0L;
+
+			// 应用 → 宿主：MC 聊天框 Ctrl+V 可直接粘贴应用复制的内容
+			String apply = appClipboardToApply(bridge.clipboardPoll(), lastHostClipboard);
+			if(apply != null && window != 0) {
+				GLFW.glfwSetClipboardString(window, apply);
+				// 基线同步更新：宿主剪贴板此刻就是 apply，阻止下面回读把它推回应用
+				lastHostClipboard = apply;
+			}
+
+			// 宿主 → 应用：仅键盘绑定中推送
+			if(window != 0) {
+				String push = hostClipboardToPush(GLFW.glfwGetClipboardString(window),
+					lastHostClipboard, keyboardCaptureMode != KeyboardCaptureMode.NONE);
+				if(push != null) {
+					// 无论投递与否（无焦点时 native 已缓存待补发）都推进基线，避免重复推
+					bridge.clipboardPasteToFocus(push);
+					lastHostClipboard = push;
+				}
+			}
+		} catch (Throwable t) {
+			if(!clipboardBridgeWarned) {
+				clipboardBridgeWarned = true;
+				WaylandCraftCommon.LOGGER.warn("[waylandcraft] clipboard bridge failed (further failures muted): {}", t.toString());
+			}
+		}
+	}
+
 	public void onClientTick(Minecraft minecraft) {
 		if(minecraft.player == null) return;
 		updateServerModCapability();
@@ -1083,6 +1204,11 @@ public class WaylandCraft implements ClientModInitializer {
 		disableKeyboardCapture();
 		hoveredDisplay = null;
 		hoveredSharedDisplay = null;
+		// B5：断线清空 hover 去重缓存——旧 toplevel/surface 包装对象随 displays.clear()
+		// 失效，缓存继续持有只会吊住死对象（内存卫生）；重连后对象全新，身份天然不匹配，
+		// 清缓存只是不留引用。
+		lastHoverMotionSurface = null;
+		lastFocusedToplevel = null;
 		itemManager.reset();
 		// 清掉仅对当前连接有效的运行期状态（隐藏集合/直显覆盖按服重建）
 		localHiddenHandles.clear();
@@ -1271,8 +1397,45 @@ public class WaylandCraft implements ClientModInitializer {
 		return bridge.getCursorShape();
 	}
 	
+	/**
+	 * B5 纯函数（可单测）：hover 的 motion/focus 每帧重发是否需要照发。
+	 * 输入全是原始值（对象身份由调用方折成 sameTarget），判定：
+	 *  - 目标变化、或帧不连续（上一帧没走过这条发送路径——screen/捕获/leave/
+	 *    grab 都会打断）→ 必须发（重新建立 enter）；
+	 *  - 目标未变且帧连续 → 稳态，降级为每 heartbeatMs 一次心跳
+	 *    （enter 若被外部打断，≤2s 自愈；较每帧重发降噪约 30–60 倍）；
+	 *  - 同帧重复调用（hover 路径 + tick 焦点路径同目标）→ 天然被 curFrame
+	 *    == lastFrame + 心跳未到挡下。
+	 * lastFrame=Long.MIN_VALUE 初始值：curFrame-1 不会误撞（seq 从 1 起）。
+	 */
+	static boolean hoverRepeatSendNeeded(long curFrame, long lastFrame, boolean sameTarget,
+			long nowMs, long lastSendMs, long heartbeatMs) {
+		if(!sameTarget) return true;
+		if(lastFrame != curFrame && lastFrame != curFrame - 1) return true;
+		return nowMs - lastSendMs >= heartbeatMs;
+	}
+
+	/**
+	 * B3 纯函数（可单测，v1.5.3 issue6）：本轮是否把原版大准星换成 mod 自绘小准星。
+	 * 26.1.2 的 Options（javap 取证：无任何 crosshair 相关成员）没有准星缩放/可访问性
+	 * 选项，无法用"临时调选项"实现——改走 HUD 方案：绑定会话（G/J）期间由
+	 * GuiMixin.crosshairExtractCancel 取消原版 extractCrosshair，WaylandHudRenderer
+	 * 自绘 1px 小十字。回退天然内建：解绑/断线（mode=NONE）条件即 false，无残留。
+	 *  - shape==HIDE：保持原版语义（共享指针锁/hideCursor 设置=完全不要准星）；
+	 *  - 自定义光标 sprite（resize/move/zoom 等窗口操作反馈）：不顶替；
+	 *  - null/DEFAULT：原版会画大准星——正是用户嫌大的那个，换成小准星。
+	 */
+	public static boolean useSmallCrosshair(KeyboardCaptureMode mode, @Nullable CursorShape shape) {
+		if(mode == null || mode == KeyboardCaptureMode.NONE) return false;
+		if(shape == CursorShape.HIDE) return false;
+		return shape == null || shape == CursorShape.DEFAULT;
+	}
+
 	private void processPointerMotion(Camera camera) {
 		this.cursorShape = null;
+		// B5：渲染帧序号（updateWorld 每帧恰好调本方法一次，同帧后续 ensureKeyboardFocus("tick")
+		// 共用该序号做"连续帧"去重判定）
+		long frame = ++pointerFrameSeq;
 		
 		// 共享窗口"游戏模式"：指针已锁定到绑定窗口，跳过 hover 检测（视角不转、鼠标全进窗口）
 		if(sharedPointerCapture != null) {
@@ -1453,8 +1616,22 @@ public class WaylandCraft implements ClientModInitializer {
 			Vec3 rel = hoveredDisplay.surfaceLocalRelative;
 			
 			if(bridge != null) this.cursorShape = controlCursor();
-			bridge.sendMotionRefocus(surface, rel.x, rel.y);
-			
+			// B5（issue5）：motion 幂等去重——同一 surface 同一命中位连续帧重发只产生
+			// 冗余 enter/motion/frame（enter/leave 风暴主因之一）。目标或命中位变化、
+			// 帧不连续（曾被 screen/捕获/outside 打断）照发；稳态降级为 2s 心跳。
+			// press/scroll 前的强制 refocus 兜底（v1.4.5/1.4.6）不在本路径，保持原样。
+			long nowMs = System.currentTimeMillis();
+			if(hoverRepeatSendNeeded(frame, lastHoverMotionFrame,
+					surface == lastHoverMotionSurface && rel.x == lastHoverMotionX && rel.y == lastHoverMotionY,
+					nowMs, lastHoverMotionSendMs, HOVER_HEARTBEAT_MS)) {
+				bridge.sendMotionRefocus(surface, rel.x, rel.y);
+				lastHoverMotionFrame = frame;
+				lastHoverMotionSendMs = nowMs;
+				lastHoverMotionSurface = surface;
+				lastHoverMotionX = rel.x;
+				lastHoverMotionY = rel.y;
+			}
+
 			// 只有 HARD_CAPTURE（J）hover 到窗口才锁鼠标；CAPTURE（G）是纯键盘绑定，
 			// 鼠标必须保持自由（hover 只负责选焦点窗口，不拦截视角）。
 			if(keyboardCaptureMode == KeyboardCaptureMode.HARD_CAPTURE) {
@@ -1469,10 +1646,20 @@ public class WaylandCraft implements ClientModInitializer {
 			// 未捕获时才尊重 focusOnHover 设置。
 			if((keyboardCaptureMode != KeyboardCaptureMode.NONE || settings.getFocusOnHover())
 					&& hoveredDisplay.target.window instanceof WLCToplevel toplevel) {
-				bridge.focusSurface(toplevel);
+				// B5：同一 toplevel 的连续 focusSurface 去重（与 ensureKeyboardFocus("tick")
+				// 共用 lastFocusedToplevel 缓存——绑定时两条每帧路径同帧对同一目标只发一次）。
+				if(hoverRepeatSendNeeded(frame, lastFocusFrame, toplevel == lastFocusedToplevel,
+						nowMs, lastFocusSendMs, HOVER_HEARTBEAT_MS)) {
+					bridge.focusSurface(toplevel);
+					lastFocusFrame = frame;
+					lastFocusSendMs = nowMs;
+					lastFocusedToplevel = toplevel;
+				}
 			}
 		}
 		else if(bridge != null) {
+			// B5：出窗发 leave。缓存无需显式失效——本帧没走 hover 发送路径，
+			// lastHoverMotionFrame 自然断号，再入窗第一帧必重发 enter（不等心跳）。
 			bridge.sendMotionOutside();
 		}
 	}

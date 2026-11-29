@@ -400,7 +400,13 @@ public class WaylandCraftBridge {
 
 		// Wayland 后端下拿到 wl_display 指针，供 native 做系统输入法穿透；
 		// X11/XWayland 后端返回 0，穿透自动禁用（graceful fallback）。
-		long waylandDisplay = GLFWNativeWayland.glfwGetWaylandDisplay();
+		// v1.5.3 平台判门：非 Wayland 平台上 glfwGetWaylandDisplay() 本身会触发
+		// GLFW API 错误 65550（PlatformError）刷 ERROR 噪声。先查 glfwGetPlatform()
+		// （javap 已验证 lwjgl-glfw 3.4.1：glfwGetPlatform() 与 GLFW_PLATFORM_WAYLAND
+		// =393219 均存在），非 Wayland 直接按 0 处理，不再调用平台专属 getter。
+		long waylandDisplay = GLFW.glfwGetPlatform() == GLFW.GLFW_PLATFORM_WAYLAND
+			? GLFWNativeWayland.glfwGetWaylandDisplay()
+			: 0;
 		WaylandCraftCommon.LOGGER.info("[waylandcraft][system_ime] Java side: eglDisplay=0x{} waylandDisplay=0x{} (0 == X11/XWayland backend)", Long.toHexString(eglDisplay), Long.toHexString(waylandDisplay));
 
 		long handle = init(GLFW.Functions.GetProcAddress, eglDisplay, waylandDisplay);
@@ -1719,5 +1725,46 @@ public class WaylandCraftBridge {
 	public byte[] audioCapturePoll() { return audioCapturePoll(this.instance); }
 	/** 停止音频捕获 */
 	public void audioCaptureStop() { audioCaptureStop(this.instance); }
-	
+
+	// ═══ v1.5.3 A3 剪贴板共享（Rust 实现见 native/src/ddm.rs）═══
+	// 与 native bind 表条目逐字对齐（v1.4.7 JNI 污染红线：注册表 name/sig
+	// 与本声明必须成对，缺声明会污染整个方法表解析）。接线（轮询节奏、
+	// 与宿主剪贴板互写、/wl 命令）由 Java 侧调用点完成。
+	// 语义：返回自上次调用以来**嵌套应用**复制的新文本（UTF-8）；
+	// null = 无新内容（含宿主注入回声，native 侧已按代际吞掉）。
+	// 调用纪律与 audioCapturePoll 同款：每帧轮询安全，无 native 时 null。
+	private static native String clipboardPoll(long instance);
+	// 把宿主文本以 text/plain + text/plain;charset=utf8 注入当前键盘焦点
+	// 窗口（应用 Ctrl+V 即可粘贴）。返回 false = 当前没有焦点窗口
+	// （内容已入合成选主缓存，下次聚焦自动补发，Java 无需重试）。
+	private static native boolean clipboardPasteToFocus(long instance, String text);
+
+	/** 轮询应用新复制的剪贴板文本；无/不可用时 null */
+	public String clipboardPoll() {
+		if(!nativeAvailable || instance == 0) return null;
+		try { return clipboardPoll(this.instance); }
+		catch(Throwable t) { return null; }
+	}
+	/** 宿主文本注入焦点窗口；成功投递返回 true */
+	public boolean clipboardPasteToFocus(String text) {
+		if(!nativeAvailable || instance == 0 || text == null) return false;
+		try { return clipboardPasteToFocus(this.instance, text); }
+		catch(Throwable t) { return false; }
+	}
+
+	// ═══ v1.5.3 A5 keymap dump 降级链（Rust 实现见 native/src/seat.rs）═══
+	// 取代 Java 侧直接 ProcessBuilder("xkbcli")（issue9：xkbcli 缺失 →
+	// IOException+ERROR 栈刷屏）。native 链：xkbcli → setxkbmap -print →
+	// XKB_DEFAULT_* RMLVO 编译兜底；全链失败返回 null（一次性 WARN 已落
+	// kb.log/status ring，调用点不得再抛栈）。返回文本可原样喂给
+	// setKeymapFromStr。
+	private static native String dumpHostKeymap(long instance);
+
+	/** 宿主 keymap（XKB 文本）；不可用时 null */
+	public String dumpHostKeymap() {
+		if(!nativeAvailable || instance == 0) return null;
+		try { return dumpHostKeymap(this.instance); }
+		catch(Throwable t) { return null; }
+	}
+
 }

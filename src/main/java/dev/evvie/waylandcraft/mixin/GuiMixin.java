@@ -45,7 +45,15 @@ public class GuiMixin {
 	
 	@Inject(method = "extractCrosshair", at = @At("HEAD"), cancellable = true)
 	public void crosshairExtractCancel(GuiGraphicsExtractor context, DeltaTracker tracker, CallbackInfo info) {
-		if(WaylandCraft.instance.cursorShape == CursorShape.HIDE) info.cancel();
+		WaylandCraft w = WaylandCraft.instance;
+		if(w == null) return;
+		// 原有语义：HIDE（共享指针锁/hideCursor）完全取消准星。
+		// B3（v1.5.3, issue6）：绑定会话（G/J）下原版将画大准星时（cursorShape 为
+		// null/DEFAULT，无自定义 sprite 顶替）同样取消，由 WaylandHudRenderer
+		// 自绘 1px 小十字替代——判定见 WaylandCraft.useSmallCrosshair（纯函数可单测）。
+		// 条件失效（解绑/断线/切自定义光标）原版路径自动恢复，不改任何持久选项。
+		if(w.cursorShape == CursorShape.HIDE
+				|| WaylandCraft.useSmallCrosshair(w.keyboardCaptureMode, w.cursorShape)) info.cancel();
 	}
 	
 	private @Nullable Identifier crosshairForCursor(@Nullable CursorShape cursor) {

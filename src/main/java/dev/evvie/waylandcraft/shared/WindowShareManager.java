@@ -16,7 +16,7 @@ import dev.evvie.waylandcraft.WaylandCraftCommon;
 import dev.evvie.waylandcraft.bridge.WLCToplevel;
 import dev.evvie.waylandcraft.network.SharedWindowClientHandler;
 import dev.evvie.waylandcraft.network.SharedWindowImagePayload;
-import net.fabricmc.fabric.api.client.networking.v1.ClientPlayNetworking;
+// B1：帧发送改走 SharedWindowClientHandler.sendIfConnected 统一收口，裸 ClientPlayNetworking 不再使用
 import dev.evvie.waylandcraft.render.SharedWindowDisplay;
 import dev.evvie.waylandcraft.utils.WcLogging;
 import net.fabricmc.fabric.api.client.networking.v1.ClientPlayConnectionEvents;
@@ -678,8 +678,13 @@ public class WindowShareManager {
 				job.viewScale, job.geometryWidth, job.geometryHeight,
 				job.senderPixelsPerBlock,
 				job.captureTs, job.frameSeq);
-		ClientPlayNetworking.send(imagePayload);
-		
+		// B1（v1.5.3, issue8）：编码完成回渲染线程收尾与断线竞态——connection 可能已
+		// 为 null 而 shareStates 还没被 DISCONNECT→handleDisconnect 清掉（本方法入口的
+		// containsKey 判定在清理前先后来后不可控；编码在途 50–200ms，窗口真实存在）。
+		// 裸 send 对空连接抛 IllegalStateException 崩渲染帧；改走统一收口：守卫+丢弃
+		// 留痕（首个 WARN+计数），本帧作废直接返回（统计不计未发出的帧）。
+		if(!SharedWindowClientHandler.sendIfConnected(imagePayload, "shared-window frame")) return;
+
 		// 更新统计
 		bytesSentThisSecond += processedData.length;
 		state.lastUpdateTime = now;

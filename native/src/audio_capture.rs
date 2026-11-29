@@ -1726,24 +1726,67 @@ fn is_playback_stream_class(media_class: &str) -> bool {
 
 /// 按 PID 匹配该应用的播放流节点，返回 (node_id, node_name, media_class)。
 ///
+/// **v1.5.3 分级匹配（issue1 根因②）**：PipeWire 播放节点的
+/// `application.process.id` 是**实际出声的进程**——Chrome/Firefox/VSCode 是
+/// renderer/utility **子进程**的 pid，与窗口主进程 pid（SO_PEERCRED /
+/// _NET_WM_PID 拿到的）不相等，旧的精确匹配对多进程浏览器必然落空 →
+/// 整机 monitor fallback。现在两级：
+/// 1. **进程树**（主）：节点 pid == target，或沿 /proc PPid 链互为祖先/后代
+///    （深度上限 16；绝不横向扩链，同 systemd 下的无关应用不误伤，见
+///    utils::pid_tree_related）。
+/// 2. **应用名**（兜底）：/proc/<target>/comm 与节点
+///    application.process.binary / application.name 相等（大小写归一）——
+///    PPid 链断裂（容器/ptrace 改父）或跨 uid 读不到 /proc 时的最后手段。
+///
 /// 一个进程可能先后开过多条播放流（暂停/重开），节点 id 是 PipeWire 会话内
-/// 单调递增的 serial —— 取 **id 最大** 的一个即"最新一条"。
-/// 纯函数（不打日志），便于静态单测。
+/// 单调递增的 serial —— 同一级内取 **id 最大** 的一个即"最新一条"；
+/// 进程树命中优先于应用名命中。
 fn find_app_stream_node(topo: &PwTopology, pid: u32) -> Option<(u32, String, String)> {
+    find_app_stream_node_with(topo, pid, crate::utils::read_proc_ppid, crate::utils::read_proc_comm)
+}
+
+/// find_app_stream_node 的纯核：/proc 读取函数注入（parent_of / comm_of），
+/// 单测用假映射，不打日志。语义与上面文档一致。
+fn find_app_stream_node_with<P, C>(
+    topo: &PwTopology,
+    pid: u32,
+    parent_of: P,
+    comm_of: C,
+) -> Option<(u32, String, String)>
+where
+    P: Fn(u32) -> Option<u32>,
+    C: Fn(u32) -> Option<String>,
+{
     if pid == 0 {
         return None; // PID 未知 → 无从按应用匹配
     }
-    let mut best: Option<(u32, String, String)> = None;
-    for (id, (media_class, node_pid, name, _)) in &topo.nodes {
-        if *node_pid != pid || !is_playback_stream_class(media_class) {
+    // 应用名兜底的比较目标：一次 /proc 读取，大小写归一
+    let target_comm = comm_of(pid).map(|c| c.trim().to_lowercase());
+
+    let mut tree_best: Option<(u32, String, String)> = None;
+    let mut name_best: Option<(u32, String, String)> = None;
+    for (id, (media_class, node_pid, name, proc_name)) in &topo.nodes {
+        if !is_playback_stream_class(media_class) {
             continue;
         }
-        match &best {
-            Some((best_id, _, _)) if *best_id >= *id => {}
-            _ => best = Some((*id, name.clone(), media_class.clone())),
+        // 第 1 级：进程树（含精确相等）——命中即入树候选，不再看名字
+        if *node_pid != 0 && crate::utils::pid_tree_related(*node_pid, pid, &parent_of) {
+            if tree_best.as_ref().is_none_or(|(bid, _, _)| *bid < *id) {
+                tree_best = Some((*id, name.clone(), media_class.clone()));
+            }
+            continue;
+        }
+        // 第 2 级：应用名（大小写归一；空名不参与）
+        if let Some(tc) = &target_comm {
+            if !proc_name.is_empty() && proc_name.to_lowercase() == *tc {
+                if name_best.as_ref().is_none_or(|(bid, _, _)| *bid < *id) {
+                    name_best = Some((*id, name.clone(), media_class.clone()));
+                }
+            }
         }
     }
-    best
+    // 树命中整体压过名命中（即便名匹配到更新的节点——树证据更强）
+    tree_best.or(name_best)
 }
 
 /// 找系统默认输出 sink（monitor fallback 目标）。
@@ -1792,11 +1835,28 @@ mod tests {
     use super::*;
 
     fn topo(entries: &[(u32, &str, u32, &str)]) -> PwTopology {
+        topo_np(entries, &[])
+    }
+
+    /// 带 application.process.binary（四元组第 4 位）的拓扑构造。
+    /// proc_names 按 entries 顺序对齐；缺省空串。
+    fn topo_np(entries: &[(u32, &str, u32, &str)], proc_names: &[&str]) -> PwTopology {
         let mut nodes = HashMap::new();
-        for (id, mc, pid, name) in entries {
-            nodes.insert(*id, (mc.to_string(), *pid, name.to_string(), String::new()));
+        for (i, (id, mc, pid, name)) in entries.iter().enumerate() {
+            let pn = proc_names.get(i).copied().unwrap_or("");
+            nodes.insert(*id, (mc.to_string(), *pid, name.to_string(), pn.to_string()));
         }
         PwTopology { nodes }
+    }
+
+    /// 假 PPid 映射（A1 进程树单测专用，不触 /proc）。
+    fn fake_parents(map: &[(u32, u32)]) -> impl Fn(u32) -> Option<u32> + '_ {
+        move |p| map.iter().find(|(c, _)| *c == p).map(|(_, pp)| *pp)
+    }
+
+    /// 无树关系、无名字线索的纯环境（等价旧精确匹配语义）。
+    fn find_app_exact(topo: &PwTopology, pid: u32) -> Option<(u32, String, String)> {
+        find_app_stream_node_with(topo, pid, |_| None, |_| None)
     }
 
     #[test]
@@ -1820,7 +1880,7 @@ mod tests {
             (75, "Stream/Input/Audio", 1000, "papay-output.75"),
             (66, "Stream/Input/Audio", 1000, "papay-output.66"),
         ]);
-        let (id, name, _mc) = find_app_stream_node(&t, 1000).expect("match");
+        let (id, name, _mc) = find_app_exact(&t, 1000).expect("match");
         assert_eq!(id, 75);
         assert_eq!(name, "papay-output.75");
     }
@@ -1833,26 +1893,106 @@ mod tests {
             (12, "Audio/Sink", 0, "alsa_output"),                 // 设备
             (13, "Stream/Input/Audio", 1000, "target-app"),       // 目标
         ]);
-        let (id, _, _) = find_app_stream_node(&t, 1000).expect("match");
+        let (id, _, _) = find_app_exact(&t, 1000).expect("match");
         assert_eq!(id, 13);
     }
 
     #[test]
     fn legacy_class_matched_when_only_candidate() {
         let t = topo(&[(30, "Audio/Stream", 1000, "legacy-app")]);
-        assert!(find_app_stream_node(&t, 1000).is_some());
+        assert!(find_app_exact(&t, 1000).is_some());
     }
 
     #[test]
     fn pid_zero_never_matches() {
         let t = topo(&[(30, "Stream/Input/Audio", 0, "weird")]);
-        assert!(find_app_stream_node(&t, 0).is_none());
+        assert!(find_app_exact(&t, 0).is_none());
     }
 
     #[test]
     fn no_match_returns_none() {
         let t = topo(&[(10, "Stream/Input/Audio", 2000, "other"), (12, "Audio/Sink", 0, "s")]);
-        assert!(find_app_stream_node(&t, 1000).is_none());
+        assert!(find_app_exact(&t, 1000).is_none());
+    }
+
+    // ── A1 分级匹配（进程树 + 应用名，v1.5.2 issue1 根因②）────────────
+
+    #[test]
+    fn tree_match_hits_child_and_grandchild_stream_nodes() {
+        // 主 100 → 子 101 → 孙 102（Chrome browser→zygote→renderer 形态）；
+        // target=100 时节点 101/102 都算该应用；同树内仍取最新（id 最大）。
+        let map = [(101u32, 100u32), (102, 101), (100, 99)];
+        let t = topo(&[
+            (50, "Stream/Input/Audio", 101, "chrome-out.50"),
+            (62, "Stream/Input/Audio", 102, "chrome-out.62"),
+            (61, "Stream/Input/Audio", 102, "chrome-out.61"),
+            (40, "Stream/Input/Audio", 99, "session-out.40"), // 祖先也命中
+        ]);
+        let (id, _, _) = find_app_stream_node_with(&t, 100, fake_parents(&map), |_| None).expect("树命中");
+        assert_eq!(id, 62);
+        // 祖先节点同样命中（target 上溯链包含 99）
+        let t2 = topo(&[(40, "Stream/Input/Audio", 99, "session-out.40")]);
+        assert!(find_app_stream_node_with(&t2, 100, fake_parents(&map), |_| None).is_some());
+    }
+
+    #[test]
+    fn tree_match_does_not_leak_to_sibling_process() {
+        // 无关进程 500 与目标 100 同挂 systemd(900) 之下：不得互相命中
+        let map = [(101u32, 100u32), (100, 900u32), (501, 500u32), (500, 900)];
+        let t = topo(&[(70, "Stream/Input/Audio", 501, "firefox-renderer")]);
+        assert!(find_app_stream_node_with(&t, 100, fake_parents(&map), |_| None).is_none());
+    }
+
+    #[test]
+    fn tree_beats_name_tier_even_when_name_node_is_newer() {
+        // 树命中节点 55；名字命中节点 80（更新的无关同名进程节点）——树证据优先，
+        // 避免"应用名相同但进程树无关"（多用户/多 profile）抢走目标。
+        let map = [(101u32, 100u32)];
+        let t = topo_np(
+            &[
+                (55, "Stream/Input/Audio", 101, "app-stream-old"),
+                (80, "Stream/Input/Audio", 777, "app-stream-new"),
+            ],
+            &["chrome", "chrome"],
+        );
+        let (id, _, _) =
+            find_app_stream_node_with(&t, 100, fake_parents(&map), |p| if p == 100 { Some("chrome".to_string()) } else { None }).expect("match");
+        assert_eq!(id, 55);
+    }
+
+    #[test]
+    fn name_fallback_matches_case_insensitively() {
+        // PPid 链不可读（跨 uid/容器）时按 comm↔application.process.binary 兜底
+        let t = topo_np(
+            &[(60, "Stream/Input/Audio", 777, "chrome-stream.60")],
+            &["Chrome"],
+        );
+        let (id, _, _) = find_app_stream_node_with(
+            &t,
+            100,
+            |_| None,
+            |p| if p == 100 { Some("chrome".to_string()) } else { None },
+        )
+        .expect("名字兜底命中");
+        assert_eq!(id, 60);
+        // comm 读不到 → 不兜底（monitor fallback 保留）
+        assert!(find_app_stream_node_with(&t, 100, |_| None, |_| None).is_none());
+    }
+
+    #[test]
+    fn name_fallback_ignores_non_playback_and_empty_names() {
+        let t = topo_np(
+            &[
+                (60, "Audio/Sink", 777, "alsa-sink"),          // 设备：不参与
+                (61, "Stream/Output/Audio", 777, "cap"),        // capture 流：不参与
+                (62, "Stream/Input/Audio", 777, "empty-name"),  // proc_name 空：不参与
+            ],
+            &["chrome", "chrome", ""],
+        );
+        assert!(find_app_stream_node_with(
+            &t, 100, |_| None, |_| Some("chrome".to_string())
+        )
+        .is_none());
     }
 
     /// 回归护栏：共享状态不得再容纳 pw 对象（崩溃根因的编译期检查——

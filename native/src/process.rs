@@ -1,8 +1,122 @@
 use std::ffi::OsString;
 use std::os::unix::process::CommandExt;
+use std::path::Path;
 use std::process::{Command, Stdio};
 use std::io::Write;
 use std::sync::{LazyLock, Mutex};
+use std::time::{Duration, Instant};
+
+// ═══ A4：D-Bus 服务激活应用包裹（v1.5.2 issue2 根治）═══
+//
+// gnome-terminal 这类 **GApplication/D-Bus 激活**应用的 CLI 进程只是信使：
+// 启动后经宿主会话总线找到**已在跑的 server**（宿主桌面会话拉起的），
+// 新窗口开在宿主桌面上，我们的 WAYLAND_DISPLAY 注入对这条交接毫无作用
+// （用户实证：/wl launch gnome-terminal → 终端出现在桌面而非游戏内）。
+// 修复：spawn 计划里对名单命中的 argv 自动包一层
+// `/usr/bin/dbus-run-session -- <exec…>`——子进程树看到的全是**私有总线**，
+// 找不到旧 server，只能自己拉一个新的；新 server 连我们的 WAYLAND_DISPLAY。
+// 保守白名单（命中不了就走原路径 + 8s 无窗 WARN 诊断指路），绝不无差别
+// 包——无差别包会切断嵌套应用访问宿主 portal/IMD 总线（v1.4.x C 方案）。
+//
+// 副作用披露（设计内）：私有总线内应用互不可见、portal 不可用（截屏/
+// 文件选择器走 X11/GTK 本地降级）——对"在玩家窗口里用的终端"是正确取舍。
+pub const SERVICE_ACTIVATED_EXECS: &[&str] = &[
+    "gnome-terminal",
+    "org.gnome.Terminal",
+    "konsole",
+    "org.kde.konsole",
+    "kate",
+    "org.kde.kate",
+    "gtklp",
+];
+
+static DBUS_RUN_SESSION: LazyLock<bool> =
+    LazyLock::new(|| Path::new("/usr/bin/dbus-run-session").exists());
+
+/// argv[0]（basename，大小写不敏感）是否已知 D-Bus 服务激活型启动命令。
+/// `org.gnome.*` 前缀整体命中（GApplication ID 直接当 Exec 的形态）。
+pub fn is_service_activated_exec(cmd: &str) -> bool {
+    let base = cmd.rsplit('/').next().unwrap_or(cmd).to_lowercase();
+    if base.starts_with("org.gnome.") {
+        return true;
+    }
+    SERVICE_ACTIVATED_EXECS.iter().any(|k| k.to_lowercase() == base)
+}
+
+/// 纯函数（可单测）：命中服务激活名单且 dbus-run-session 可用 → 包一层；
+/// 未命中 / 已包裹（幂等）/ 二进制不存在 → 原样返回。输入输出都是
+/// 完整 argv（argv[0]=程序，其余=参数）。
+pub fn wrap_service_activation_exec(argv: &[String], dbus_run_available: bool) -> Vec<String> {
+    let Some(cmd) = argv.first() else {
+        return Vec::new();
+    };
+    if !dbus_run_available {
+        return argv.to_vec();
+    }
+    let a0 = cmd.rsplit('/').next().unwrap_or(cmd);
+    if a0 == "dbus-run-session" {
+        return argv.to_vec(); // 幂等：已包裹不重复包
+    }
+    if !is_service_activated_exec(cmd) {
+        return argv.to_vec();
+    }
+    let mut out = vec!["/usr/bin/dbus-run-session".to_string(), "--".to_string()];
+    out.extend(argv.iter().cloned());
+    out
+}
+
+// ═══ A4 诊断：launch → 窗口缺席看门狗 ═══
+//
+// 名单外的服务激活应用（或 exec 后立即退出的 CLI 交接）没有包裹保护，
+// 症状回到"launch 报成功但窗口永远不出现"。收养登记表已经握着 pid，
+// 合成器每帧能看到 toplevel 的客户端 pid——把两者对上就能给出
+// "N 秒无窗 → 一条 WARN"的可操作提示（复用既有收养信号，不新建通道）。
+const LAUNCH_WINDOW_BUDGET_SECS: u64 = 8;
+
+/// 待观察的启动项：(收养 pid, appId, 登记时刻)。
+static LAUNCH_PENDING: LazyLock<Mutex<Vec<(i32, String, Instant)>>> =
+    LazyLock::new(|| Mutex::new(Vec::new()));
+
+/// record_adopted 顺带登记；launch_watch 消费。
+fn note_launch_watch(pid: i32, app_id: &str) {
+    if let Ok(mut q) = LAUNCH_PENDING.lock() {
+        // 同 app 重复启动只保留最新观察点（旧项的窗口判定对新项同样成立）
+        q.retain(|(_, a, _)| a != app_id);
+        q.push((pid, app_id.to_string(), Instant::now()));
+    }
+}
+
+/// lib.rs 的 update() 每秒驱动一次：live_pids = 当前所有 toplevel 客户端
+/// pid（SO_PEERCRED，与音频 A1 同一来源）。
+/// - 启动进程（或其祖先后代）的窗口出现 → 收养成功，撤防；
+/// - 超预算仍无窗 → 一次性 WARN（launch 日志 + status error ring），
+///   指向"服务激活/私有总线"这一根因与名单扩充路径。
+pub fn launch_watch(live_pids: &[u32]) {
+    let Ok(mut q) = LAUNCH_PENDING.lock() else {
+        return;
+    };
+    let now = Instant::now();
+    q.retain(|(pid, app_id, since)| {
+        let pidu = (*pid).max(0) as u32;
+        let windowed = live_pids.iter().any(|lp| {
+            *lp == pidu || crate::utils::pid_tree_related(*lp, pidu, crate::utils::read_proc_ppid)
+        });
+        if windowed {
+            return false;
+        }
+        if now.duration_since(*since) >= Duration::from_secs(LAUNCH_WINDOW_BUDGET_SECS) {
+            let alive = proc_alive(*pid);
+            let msg = format!(
+                "[launch] {app_id}（pid {pid}，{}）{LAUNCH_WINDOW_BUDGET_SECS}s 内没有窗口出现——可能是 D-Bus 服务激活应用（窗口经宿主会话总线开在了宿主桌面）。已知的可加进 process.rs SERVICE_ACTIVATED_EXECS 自动包 dbus-run-session",
+                if alive { "进程仍在" } else { "进程已退出" }
+            );
+            log(&msg);
+            crate::status::note_error("warn", &msg);
+            return false; // 只报一次
+        }
+        true
+    });
+}
 
 fn log(msg: &str) {
     if let Ok(mut f) = std::fs::OpenOptions::new()
@@ -77,6 +191,8 @@ fn record_adopted(pid: i32, pgid: i32, cmd: &str, app_id: &str) {
     let Ok(mut reg) = ADOPTED.lock() else { return };
     reg.push(AdoptedApp { pid, pgid, cmd: cmd.to_string(), app_id: app_id.to_string() });
     log(&format!("[adopt] tracked pid={} pgid={} cmd={} app_id={}", pid, pgid, cmd, app_id));
+    // A4 诊断：顺带登记 launch→窗口缺席观察（lib.rs update 每秒驱动）
+    note_launch_watch(pid, app_id);
 }
 
 fn kill_pid(pid: i32, sig: i32) {
@@ -406,6 +522,18 @@ pub fn spawn(
         log(&format!("[env] will set: {:?}", env_list));
         
         // 构建 bash 命令: export VAR=val; exec cmd args...
+        //
+        // A4：exec 目标先过服务激活白名单——gnome-terminal/kate/konsole/
+        // gtklp/org.gnome.* 之类经宿主总线交接的启动，自动包
+        // `dbus-run-session --` 强制子树走私有总线、自拉 server 连我们。
+        // 只覆盖"直接 exec"路径：flatpak/snap 有自己的总线语义，不碰
+        // （detect_app_type 分支在上面已分流）。
+        let raw_argv: Vec<String> = std::iter::once(cmd.clone()).chain(args.iter().cloned()).collect();
+        let exec_argv = wrap_service_activation_exec(&raw_argv, *DBUS_RUN_SESSION);
+        if exec_argv.len() != raw_argv.len() {
+            log(&format!("[spawn] service-activation hit: '{}' → dbus-run-session 包裹", cmd));
+            eprintln!("[waylandcraft] spawn: '{}' 按服务激活名单包进私有 session bus（dbus-run-session）", cmd);
+        }
         let mut bash_cmd = String::new();
         for (k, v) in &env_list {
             bash_cmd.push_str(&format!("export {}={}; ", k, shell_quote(v)));
@@ -414,7 +542,7 @@ pub fn spawn(
         bash_cmd.push_str(&format!("export XDG_RUNTIME_DIR={}; ", shell_quote(&runtime_dir)));
         
         bash_cmd.push_str("env > /tmp/wlc-env-dump.log; ");
-        bash_cmd.push_str(&format!("exec {} {}", shell_quote(&cmd), args.iter().map(|a| shell_quote(a)).collect::<Vec<_>>().join(" ")));
+        bash_cmd.push_str(&format!("exec {}", exec_argv.iter().map(|a| shell_quote(a)).collect::<Vec<_>>().join(" ")));
         
         log(&format!("[bash] cmd: {}", bash_cmd));
         ("/bin/bash".to_string(), vec!["-c".to_string(), bash_cmd])
@@ -573,6 +701,42 @@ fn read_pid(fd: libc::c_int) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // ── A4 服务激活包裹（纯函数）──────────────────────────────────
+
+    #[test]
+    fn service_activation_list_hits_known_and_gnome_prefix() {
+        assert!(is_service_activated_exec("gnome-terminal"));
+        assert!(is_service_activated_exec("/usr/bin/gnome-terminal"));
+        assert!(is_service_activated_exec("org.gnome.TextEditor")); // 前缀命中
+        assert!(is_service_activated_exec("konsole"));
+        assert!(is_service_activated_exec("kate"));
+        assert!(is_service_activated_exec("gtklp"));
+        // 名单外：直启应用绝不误包（包了反而切断宿主总线依赖）
+        assert!(!is_service_activated_exec("chrome"));
+        assert!(!is_service_activated_exec("firefox"));
+        assert!(!is_service_activated_exec("flatpak"));
+        assert!(!is_service_activated_exec("snap"));
+        assert!(!is_service_activated_exec(""));
+    }
+
+    #[test]
+    fn wrap_service_activation_hit_miss_idempotent() {
+        let argv = |s: &[&str]| -> Vec<String> { s.iter().map(|x| x.to_string()).collect() };
+        // 命中 → 包一层 `dbus-run-session -- …`
+        let wrapped = wrap_service_activation_exec(&argv(&["gnome-terminal", "--tab"]), true);
+        assert_eq!(wrapped, argv(&["/usr/bin/dbus-run-session", "--", "gnome-terminal", "--tab"]));
+        // 幂等：已包裹再喂回来 → 原样
+        let again = wrap_service_activation_exec(&wrapped, true);
+        assert_eq!(again, wrapped);
+        // 未命中 → 原样
+        let plain = argv(&["chrome", "--new-window"]);
+        assert_eq!(wrap_service_activation_exec(&plain, true), plain);
+        // dbus-run-session 不存在（如极简发行版）→ 一律原样（宁可不隔离）
+        assert_eq!(wrap_service_activation_exec(&argv(&["gnome-terminal"]), false), argv(&["gnome-terminal"]));
+        // 空 argv 防御
+        assert!(wrap_service_activation_exec(&[], true).is_empty());
+    }
 
     #[test]
     fn session_marker_formula_stable_and_distinct() {

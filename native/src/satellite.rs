@@ -36,6 +36,14 @@ impl SatelliteState {
         format!(":{0}", self.display)
     }
 
+    /// 当前 satellite 子进程 PID（restart 后自动跟到新句柄）。
+    /// A1 音频 toplevel_pid 用它把桥接窗口的假 PID 归零。
+    /// try_borrow：restart 期间句柄已被可变借用时返回 0（comm 名单兜底），
+    /// 绝不让诊断路径 panic 借用冲突。
+    pub fn child_pid(&self) -> u32 {
+        self.handle.try_borrow().map(|h| h.id()).unwrap_or(0)
+    }
+
     /// v0.13.6：检查 satellite 是否还活着（每次 X11 应用 launch 时调）。
     /// 死了自动重启（受 restart_count + last_death_ms 节流）。
     /// 成功返回 Ok(())，失败返回 RestartError。
@@ -390,6 +398,89 @@ fn copy_listenfd(
         .map_err(SatelliteError::FailSetFdFlags)?;
     let raw = listenfd_copy.as_raw_fd();
     Ok((listenfd_copy, raw))
+}
+
+// ═══ X 桥接进程识别（A1 音频 per-app / A4 启动诊断共用）═══
+//
+// 经 xwayland-satellite 桥接进我们 socket 的窗口，SO_PEERCRED 拿到的永远是
+// 桥接进程（xwayland-satellite 本身，或其子 Xwayland——取决于版本形态），
+// 绝不是真应用（Chrome/Firefox）的进程。把这个 PID 原样交给 PipeWire 按
+// 进程匹配必然失败 → 整机 monitor fallback（v1.5.2 用户 issue1 根因①）。
+
+/// /proc/<pid>/comm 的 "X 服务/桥接进程" 名单。注意：内核把 comm 截断到
+/// 15 字符——"xwayland-satellite" 在 comm 里是 "xwayland-satell"；jar 解包
+/// 出的带架构后缀二进制（xwayland-satellite-linux-gnu-x86_64）截断后同为
+/// 该前缀，一条 15 字符键覆盖全部形态。"Xwayland" 未截断，大小写按内核原样。
+pub const XSERVER_COMMS: [&str; 2] = ["Xwayland", "xwayland-satell"];
+
+/// 纯函数（comm 判定表，可单测）：comm 是否 X 服务/桥接进程。
+pub fn is_xserver_comm(comm: &str) -> bool {
+    let c = comm.trim();
+    XSERVER_COMMS
+        .iter()
+        .any(|k| c.eq_ignore_ascii_case(k) || c.starts_with(k))
+}
+
+/// pid 是我们的 satellite 子进程（当前或历史上重启过一次的旧实例无法枚举，
+/// comm 兜底），或 /proc comm 命中桥接名单 → true。
+/// comm_of 注入以便单测（生产传 crate::utils::read_proc_comm）。
+pub fn looks_like_xserver<F: Fn(u32) -> Option<String>>(
+    pid: u32,
+    satellite_pid: u32,
+    comm_of: F,
+) -> bool {
+    if pid == 0 {
+        return false;
+    }
+    if satellite_pid != 0 && pid == satellite_pid {
+        return true;
+    }
+    comm_of(pid).is_some_and(|c| is_xserver_comm(&c))
+}
+
+#[cfg(test)]
+mod xserver_detect_tests {
+    use super::*;
+
+    // 按 pid 注入 /proc comm 查表（契约同生产侧 read_proc_comm：Fn(u32) -> Option<String>）：
+    // 4437 = satellite 的子 Xwayland（命中名单），5150 = 真应用 chrome，
+    // 其余 pid 查不到 comm（模拟 /proc 缺失），未知 pid 不误伤。
+    fn comm_table(pid: u32) -> Option<String> {
+        match pid {
+            4437 => Some("Xwayland".to_string()),
+            5150 => Some("chrome".to_string()),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn comm_list_hits_xwayland_and_satellite_forms() {
+        assert!(is_xserver_comm("Xwayland"));
+        assert!(is_xserver_comm("xwayland-satell")); // 15 字符截断形态
+        assert!(is_xserver_comm("xwayland-satellite")); // 未截断也兼容
+        assert!(is_xserver_comm("xwayland-satellite-linux-gnu-x86_64"));
+        // 真应用绝不落名单（音频 per-app 靠这个判定放行）
+        assert!(!is_xserver_comm("chrome"));
+        assert!(!is_xserver_comm("firefox"));
+        assert!(!is_xserver_comm("java"));
+        assert!(!is_xserver_comm(""));
+        assert!(!is_xserver_comm("  "));
+    }
+
+    #[test]
+    fn satellite_pid_short_circuits() {
+        // 我们 spawn 的 satellite 进程本身（comm 查不到也拦）
+        assert!(looks_like_xserver(4400, 4400, |_| None));
+        // 子 Xwayland 进程靠 comm
+        assert!(looks_like_xserver(4437, 4400, comm_table));
+        // 真应用放行（返回其 pid）：表内 5150 → "chrome"，不落名单
+        assert!(!looks_like_xserver(5150, 4400, comm_table));
+        // satellite 未启动（0）时只靠 comm 兜底
+        assert!(!looks_like_xserver(5150, 0, |_| Some("java".to_string())));
+        assert!(looks_like_xserver(4437, 0, comm_table));
+        // pid 0 永远 false（调用方已滤，防御）
+        assert!(!looks_like_xserver(0, 4400, comm_table));
+    }
 }
 
 pub fn start_satellite(

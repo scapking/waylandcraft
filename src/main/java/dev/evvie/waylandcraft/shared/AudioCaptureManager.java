@@ -13,8 +13,10 @@ import com.google.gson.JsonParser;
 import dev.evvie.waylandcraft.WaylandCraft;
 import dev.evvie.waylandcraft.bridge.WaylandCraftBridge;
 import dev.evvie.waylandcraft.network.SharedWindowAudioPayload;
+import dev.evvie.waylandcraft.network.SharedWindowClientHandler;
 import dev.evvie.waylandcraft.utils.X11WindowLister;
-import net.fabricmc.fabric.api.client.networking.v1.ClientPlayNetworking;
+// B1：PCM 分包发送改走 SharedWindowClientHandler.sendIfConnected 统一收口
+import net.minecraft.client.Minecraft;
 
 /**
  * 共享窗口音频捕获管理器（发送端）。
@@ -42,6 +44,13 @@ public class AudioCaptureManager {
 	
 	/** poll 间隔：每 100ms 拉一次 PCM 并发送 */
 	private static final long POLL_INTERVAL_MS = 100;
+
+	// B1（v1.5.3, issue8）：断线竞态窗内被连接守卫拦下的 tick 次数。
+	// DISCONNECT 事件在网络线程触发，而 audioCapture.stop() 由 WindowShareManager
+	// 的 executor 异步执行——窗口期内 started 仍为 true，tick 的裸
+	// ClientPlayNetworking.send 会对空连接抛 IllegalStateException 每 100ms
+	// 上抛一次刷崩 tick。守卫见 tick 开头；计数透出到 getStatusSummary。
+	private volatile long noConnectionSkips = 0;
 	
 	private final WaylandCraft clientMod;
 	
@@ -130,6 +139,7 @@ public class AudioCaptureManager {
 		sentPackets = 0;
 		nextAudioLogBytes = 1_000_000;
 		lastError = null;
+		noConnectionSkips = 0; // B1：新一轮捕获重新计数，首个跳帧重新 WARN
 		LOGGER.info("Audio capture started for window '{}' (pid={}, source={})", title, pid, sourceStage);
 		return true;
 	}
@@ -139,6 +149,19 @@ public class AudioCaptureManager {
 	 */
 	public void tick() {
 		if(!started || clientMod == null || clientMod.bridge == null) return;
+
+		// B1：统一连接守卫（判定收口 SharedWindowClientHandler.canSendToServer）。
+		// 断线竞态窗（connection 已 null、executor 尚未 stop）整帧跳过——连 poll
+		// 都不做：拉回来的 PCM 已无处可发，native 环形缓冲自行丢弃。首个跳帧打
+		// 一行 WARN 留痕，后续只计数（每 100ms 一帧，不能刷屏）。
+		if(!SharedWindowClientHandler.canSendToServer(Minecraft.getInstance().getConnection() != null)) {
+			noConnectionSkips++;
+			if(noConnectionSkips == 1) {
+				LOGGER.warn("Audio capture tick: no play connection (disconnect race window) — dropping polls/sends until stop, window 0x{}",
+					Long.toHexString(activeWindowHandle));
+			}
+			return;
+		}
 
 		long now = System.currentTimeMillis();
 		if(now - lastPollTime < POLL_INTERVAL_MS) return;
@@ -189,8 +212,12 @@ public class AudioCaptureManager {
 			
 			SharedWindowAudioPayload payload = new SharedWindowAudioPayload(
 				windowHandle(), seqCounter++, sampleRate, channels, chunk, chunkCaptureTs);
-			ClientPlayNetworking.send(payload);
-			sentPackets++;
+			// B1：守卫后仍可能出现"取连接与发送之间"断线的微观竞态（连接在网络线程
+			// 置 null）——发送本身也走统一收口，双保险且丢弃计入共享计数；
+			// sentPackets 只统计真实发出，seq 允许空洞（接收端按 seq 排序本就容忍丢包）。
+			if(SharedWindowClientHandler.sendIfConnected(payload, "audio frame")) {
+				sentPackets++;
+			}
 		}
 	}
 	
@@ -277,6 +304,13 @@ public class AudioCaptureManager {
 		sb.append("  window: 0x").append(Long.toHexString(activeWindowHandle)).append("\n");
 		sb.append("  bytes streamed: ").append(totalAudioBytes).append("\n");
 		sb.append("  packets sent: ").append(sentPackets).append("\n");
+		if(noConnectionSkips > 0) {
+			// B1：断线竞态窗内被守卫拦下的 tick 帧数（非零=发生过竞态，正常现象是每轮断线一次小数值）
+			sb.append("  tick skips (no connection): ").append(noConnectionSkips).append("\n");
+		}
+		if(SharedWindowClientHandler.getNoConnectionDrops() > 0) {
+			sb.append("  client send drops (disconnect races): ").append(SharedWindowClientHandler.getNoConnectionDrops()).append("\n");
+		}
 		if(startedAt > 0) {
 			sb.append("  uptime: ").append((System.currentTimeMillis() - startedAt) / 1000).append("s\n");
 		}
@@ -312,20 +346,10 @@ public class AudioCaptureManager {
 	 * @return PID；找不到返回 0
 	 */
 	private int findPidForWindow(long windowHandle, String title, String appId) {
-		// 1. 原生 wayland 窗口：直接问 compositor（SO_PEERCRED）
-		if(clientMod != null && clientMod.bridge != null && windowHandle != 0) {
-			try {
-				int pid = clientMod.bridge.toplevelPid(windowHandle);
-				if(pid > 0) {
-					sourceStage = "wayland(SO_PEERCRED)";
-					LOGGER.info("Audio capture: wayland client pid={} for window '{}'", pid, title);
-					return pid;
-				}
-			} catch(Throwable t) {
-				LOGGER.debug("Audio capture: toplevelPid failed for window '{}'", title, t);
-			}
-		}
-		
+		// B4①（issue9 配套，native A1 契约）：先取 satellite pid——X display 锁文件是
+		// satellite 进程自己写的（native satellite.rs try_lock_display），零新 JNI。
+		// 命中 satellite 自身的 pid 不是窗口的真实音频源（per-app 直连会抓到
+		// satellite/Xwayland 自己的流或空流），一律按未知处理走 monitor-fallback。
 		String satelliteDisplay = null;
 		if(clientMod != null && clientMod.bridge != null) {
 			try {
@@ -333,6 +357,26 @@ public class AudioCaptureManager {
 				if(d != null && !d.isEmpty()) satelliteDisplay = d;
 			} catch(Throwable t) {
 				LOGGER.debug("Failed to query satellite display", t);
+			}
+		}
+		int satellitePid = readSatellitePid(satelliteDisplay);
+
+		// 1. 原生 wayland 窗口：直接问 compositor（SO_PEERCRED）
+		if(clientMod != null && clientMod.bridge != null && windowHandle != 0) {
+			try {
+				int pid = clientMod.bridge.toplevelPid(windowHandle);
+				if(pid > 0 && isSatelliteSelfPid(pid, satellitePid)) {
+					// 旧 .so / 未升级 native 对 X 窗口仍可能回传 Xwayland/satellite pid——
+					// 不采信，落 X11 枚举拿真实应用 pid（新契约下 native 已回 0，这里不触发）
+					LOGGER.warn("Audio capture: toplevelPid({})={} is the satellite itself — not a real app pid, falling through to X11 enumeration",
+						Long.toHexString(windowHandle), pid);
+				} else if(pid > 0) {
+					sourceStage = "wayland(SO_PEERCRED)";
+					LOGGER.info("Audio capture: wayland client pid={} for window '{}'", pid, title);
+					return pid;
+				}
+			} catch(Throwable t) {
+				LOGGER.debug("Audio capture: toplevelPid failed for window '{}'", title, t);
 			}
 		}
 		List<X11WindowLister.WindowInfo> windows = X11WindowLister.getDesktopWindows(satelliteDisplay);
@@ -363,8 +407,70 @@ public class AudioCaptureManager {
 			LOGGER.debug("No X11 window matches '{}' / '{}' ({} windows listed)", title, appId, windows.size());
 			return 0;
 		}
+		// B4①：X11 枚举结果同样过 satellite 自检——_NET_WM_PID 指向 satellite 本体
+		// 时窗口音频源不可信（抓的是 X server 桥接进程），按未知返回 0。
+		if(isSatelliteSelfPid(best.pid, satellitePid)) {
+			LOGGER.warn("Audio capture: X11 _NET_WM_PID={} for window '{}' resolves to the satellite itself — treating as unknown (monitor fallback)",
+				best.pid, title);
+			sourceStage = "satellite(self)";
+			return 0;
+		}
 		sourceStage = "x11(_NET_WM_PID)";
 		return best.pid;
+	}
+
+	/**
+	 * B4① 纯函数（可单测）：pid 是否等于 satellite 进程自身。satellitePid<=0
+	 * （未知/未启动 satellite/锁文件不可读）时永不判真——宁可漏判走原路径，
+	 * 不可误判把真实应用 pid 清零。
+	 */
+	static boolean isSatelliteSelfPid(int pid, int satellitePid) {
+		return satellitePid > 0 && pid == satellitePid;
+	}
+
+	/**
+	 * B4① 纯函数（可单测）：X display 字符串 → satellite display 锁文件路径。
+	 * 兼容 ":2" / "2" / "host:2" / ":0.1"（screen 序号截掉，":0" 合法）；
+	 * 非法输入（null、空、无数字、非数字、负号）返回 null。
+	 * 锁文件由 native satellite 在 try_lock_display 时写入（satellite.rs，
+	 * "/tmp/.X{dpy}-lock"，内容为 10 宽度右对齐的 pid）。
+	 */
+	static String satelliteLockFilePath(String display) {
+		if(display == null) return null;
+		String d = display.trim();
+		int colon = d.lastIndexOf(':');
+		if(colon >= 0) d = d.substring(colon + 1);
+		// X 规范 display 号后可带 screen 序号（":0.1"）——截掉
+		int dot = d.indexOf('.');
+		if(dot >= 0) d = d.substring(0, dot);
+		if(d.isEmpty()) return null;
+		int num;
+		try {
+			num = Integer.parseInt(d);
+		} catch(NumberFormatException e) {
+			return null;
+		}
+		if(num < 0) return null;
+		return "/tmp/.X" + num + "-lock";
+	}
+
+	/**
+	 * B4①：从锁文件读 satellite pid（只读现有环境接口，不新增 JNI）。
+	 * 读不到/解析失败返回 0 = 未知，调用方据此跳过自检（不误伤）。
+	 */
+	static int readSatellitePid(String display) {
+		String path = satelliteLockFilePath(display);
+		if(path == null) return 0;
+		try {
+			java.nio.file.Path p = java.nio.file.Path.of(path);
+			if(!java.nio.file.Files.isRegularFile(p)) return 0;
+			String content = java.nio.file.Files.readString(p).trim();
+			int pid = Integer.parseInt(content);
+			return Math.max(0, pid);
+		} catch(Throwable t) {
+			LOGGER.debug("Audio capture: reading satellite lockfile '{}' failed", path, t);
+			return 0;
+		}
 	}
 	
 	// 由 WindowShareManager 在切换共享窗口时更新

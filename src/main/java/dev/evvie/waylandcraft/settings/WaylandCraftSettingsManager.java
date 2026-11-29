@@ -11,6 +11,7 @@ import com.google.gson.Gson;
 
 import dev.evvie.waylandcraft.WaylandCraft;
 import dev.evvie.waylandcraft.WaylandCraftCommon;
+import dev.evvie.waylandcraft.bridge.WaylandCraftBridge;
 import net.minecraft.client.Minecraft;
 
 public class WaylandCraftSettingsManager {
@@ -83,31 +84,23 @@ public class WaylandCraftSettingsManager {
 		
 		if(keymap != null) {
 			if(!wlc.bridge.setKeymapFromStr(keymap)) {
-				WaylandCraftCommon.LOGGER.error("Failed to load keymap!");
+				// v1.5.3 A5：keymap 装载失败非致命（native 保留默认 keymap 继续工作），
+				// ERROR → WARN 且不带栈，避免启动日志噪声。
+				WaylandCraftCommon.LOGGER.warn("Failed to load keymap, keeping default keymap");
 			}
 		}
 	}
-	
+
+	/**
+	 * v1.5.3 A5（issue9）：废弃 Java 侧直接 ProcessBuilder("xkbcli")——xkbcli 缺失时
+	 * IOException + ERROR 栈刷屏。整体改走 native 降级链（xkbcli → setxkbmap -print →
+	 * XKB_DEFAULT_* RMLVO 编译兜底，见 native/src/seat.rs）：bridge 为 null 或返回
+	 * null 时静默沿用现状默认 keymap，不再打日志（native 侧已落一次性 WARN 到 kb.log）。
+	 */
 	private String tryReadKeymapFromSystem() {
-		// Try running xkbcli to get keymap
-		String keymap = null;
-		try {
-			Process process = new ProcessBuilder("xkbcli", "dump-keymap").start();
-			byte[] data = process.getInputStream().readAllBytes();
-			keymap = new String(data);
-			
-			int exitCode = process.waitFor();
-			if(exitCode != 0) {
-				keymap = null;
-				WaylandCraftCommon.LOGGER.error("xkbcli exited with error " + exitCode);
-			}
-		} catch (IOException | InterruptedException e) {
-			WaylandCraftCommon.LOGGER.error("xkbcli invoke failed!", e);
-		}
-		if(keymap == null) {
-			WaylandCraftCommon.LOGGER.error("Failed to dump keymap using xkbcli");
-		}
-		return keymap;
+		WaylandCraftBridge bridge = wlc.bridge;
+		if(bridge == null) return null;
+		return bridge.dumpHostKeymap();
 	}
 	
 	private String tryReadKeymapFromFile() {

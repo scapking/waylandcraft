@@ -15,7 +15,7 @@ use smithay::{
         calloop::{self, EventLoop, generic::Generic as GenericEvent},
         wayland_protocols::xdg::shell::server::xdg_toplevel::ResizeEdge,
         wayland_server::{
-            self, Display, DisplayHandle,
+            self, Display, DisplayHandle, Resource,
             backend::{ClientData, ClientId, DisconnectReason},
             protocol::{
                 wl_buffer::WlBuffer, wl_output::WlOutput, wl_seat::WlSeat,
@@ -104,6 +104,8 @@ pub(crate) struct WaylandCraft<'a> {
     /// 启动时间（v0.13.4 status.rs 用）。`Instant` 而非 `SystemTime`——
     /// 状态报告关心"uptime 秒数"，不关心 wall clock。
     pub start_time: std::time::Instant,
+    /// A4 诊断：launch→窗口缺席看门狗的下一次巡检时刻（1s 节流）。
+    pub next_launch_watch: std::time::Instant,
 }
 
 pub struct WLCState {
@@ -474,6 +476,7 @@ pub(crate) fn wlc_init(
         host_bridge,
         next_host_probe: std::time::Instant::now() + std::time::Duration::from_secs(5),
         start_time: std::time::Instant::now(),
+        next_launch_watch: std::time::Instant::now() + std::time::Duration::from_secs(1),
     };
     Ok(instance)
 }
@@ -530,6 +533,27 @@ impl<'a> WaylandCraft<'a> {
                 eprintln!("[waylandcraft] satellite ensure_alive: {e}");
                 crate::status::note_error("error", &format!("[satellite] ensure_alive failed: {e}"));
             }
+        }
+
+        // A4 诊断（1s 节流）：最近 spawn 的收养 pid 至今没有任何 toplevel
+        // 客户端进程与它同树 → "窗口没出现"，落一条 WARN（launch 日志 +
+        // status error ring）。窗口出现的判定：toplevel 客户端 pid 经
+        // SO_PEERCRED 采集（与音频 A1 同源），pid 树关系走 utils。
+        let now = std::time::Instant::now();
+        if self.next_launch_watch <= now {
+            self.next_launch_watch = now + std::time::Duration::from_secs(1);
+            let toplevel_pids: Vec<u32> = self
+                .bridge
+                .toplevels
+                .iter()
+                .filter_map(|t| {
+                    t.wl_surface()
+                        .client()
+                        .and_then(|c| c.get_credentials(&self.state.display_handle).ok())
+                        .map(|creds| creds.pid.max(0) as u32)
+                })
+                .collect();
+            crate::process::launch_watch(&toplevel_pids);
         }
 
         let state = &mut self.state;

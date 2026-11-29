@@ -41,6 +41,7 @@ use std::ffi::CString;
 use std::ops::DerefMut;
 use std::os::fd::AsFd;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 use xkbcommon::xkb::{self, Keymap};
 
 /// 键盘调试日志（**分级=里程碑/失败行**：焦点 enter/leave、NOT ALIVE、
@@ -1033,6 +1034,102 @@ impl WLCSeatState {
 
     pub fn export_keymap(&self) -> String {
         self.keymap.get_as_string(xkb::KEYMAP_FORMAT_TEXT_V1)
+    }
+
+    /// A5（v1.5.2 issue9）：宿主 keymap dump 的 **native 降级链**——Java 侧
+    /// WaylandCraftSettingsManager.dumpKeymap 现在直接 `ProcessBuilder
+    /// ("xkbcli")`，发行版没装 libei 工具时抛 IOException + ERROR 栈刷屏。
+    /// 本函数把失败链固化在 native，任何一级不可用都静默降级：
+    ///
+    /// 1. `xkbcli dump-keymap`（libei；有则最忠实——含宿主运行时真 keymap）；
+    ///    输出必须能被 xkbcommon 编译通过才采信（半装工具的脏输出不当 keymap）。
+    /// 2. `setxkbmap -print`（X11/xwayland 会话普遍有）：输出是带
+    ///    include() 的 XKB 文本，交给 xkbcommon 编译**归一化**后返回——
+    ///    避免把 include 表达式原样塞给下游（下游未必有同套 rules 数据）。
+    /// 3. 环境变量 RMLVO（XKB_DEFAULT_RULES/MODEL/LAYOUT/VARIANT/OPTIONS，
+    ///    systemd/home-manager 惯例）直接 new_from_names 编译——未设时
+    ///    xkbcommon 回落内置默认（evdev/pc105/us），这级几乎恒成功，
+    ///    正是"内嵌默认 keymap 兜底"（keymap 数据本身内嵌在 xkbcommon
+    ///    编译规则目录，不依赖任何外部命令）。
+    /// 4. 全链失败返回 None：bridge 调用点落**一次性 WARN**（note_error
+    ///    相邻去重），不再 ERROR 栈。
+    ///
+    /// 命令级失败（不存在/超时/退出码非 0）静默进下一级；每步都短任务，
+    /// 无守护进程，3s 超时上限防挂死渲染线程（本函数经 JNI 在 Java 线程调用）。
+    pub fn dump_host_keymap(&self) -> Option<String> {
+        if let Some(text) = run_capture_timeout("xkbcli", &["dump-keymap"], Duration::from_secs(3)) {
+            let km = Keymap::new_from_string(
+                &self.xkb_context,
+                text.clone(),
+                xkb::KEYMAP_FORMAT_TEXT_V1,
+                xkb::KEYMAP_COMPILE_NO_FLAGS,
+            );
+            if let Some(km) = km {
+                return Some(km.get_as_string(xkb::KEYMAP_FORMAT_TEXT_V1));
+            }
+        }
+        if let Some(text) = run_capture_timeout("setxkbmap", &["-print"], Duration::from_secs(3)) {
+            let km = Keymap::new_from_string(
+                &self.xkb_context,
+                text.clone(),
+                xkb::KEYMAP_FORMAT_TEXT_V1,
+                xkb::KEYMAP_COMPILE_NO_FLAGS,
+            );
+            if let Some(km) = km {
+                return Some(km.get_as_string(xkb::KEYMAP_FORMAT_TEXT_V1));
+            }
+        }
+        let rules = std::env::var("XKB_DEFAULT_RULES").unwrap_or_default();
+        let model = std::env::var("XKB_DEFAULT_MODEL").unwrap_or_default();
+        let layout = std::env::var("XKB_DEFAULT_LAYOUT").unwrap_or_default();
+        let variant = std::env::var("XKB_DEFAULT_VARIANT").unwrap_or_default();
+        let options = std::env::var("XKB_DEFAULT_OPTIONS").unwrap_or_default();
+        let km = Keymap::new_from_names(
+            &self.xkb_context,
+            &rules,
+            &model,
+            &layout,
+            &variant,
+            (!options.is_empty()).then_some(options),
+            xkb::KEYMAP_COMPILE_NO_FLAGS,
+        )?;
+        Some(km.get_as_string(xkb::KEYMAP_FORMAT_TEXT_V1))
+    }
+}
+
+/// 跑一条一次性命令并收 stdout（trim 后非空才 Some）；不存在/失败/非零
+/// 退出/超时一律 None。**绝不 panic**——降级链的每一级都允许缺失。
+/// 超时实现为"等待轮询 + kill"（std Command 无原生 timeout，不用
+/// wait_timeout 依赖外部 timeout 二进制的存在）。
+fn run_capture_timeout(program: &str, args: &[&str], budget: Duration) -> Option<String> {
+    let mut child = std::process::Command::new(program)
+        .args(args)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .ok()?;
+    let deadline = std::time::Instant::now() + budget;
+    loop {
+        match child.try_wait().ok()? {
+            Some(status) => {
+                if !status.success() {
+                    let _ = child.wait();
+                    return None;
+                }
+                let output = child.wait_with_output().ok()?;
+                let text = String::from_utf8_lossy(&output.stdout).trim().to_string();
+                return (!text.is_empty()).then_some(text);
+            }
+            None => {
+                if std::time::Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return None;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
     }
 }
 
