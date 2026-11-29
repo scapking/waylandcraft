@@ -15,14 +15,22 @@ import net.minecraft.client.DeltaTracker;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.gui.Font;
 import net.minecraft.client.gui.GuiGraphicsExtractor;
+import net.minecraft.client.gui.components.debug.DebugScreenEntries;
+import net.minecraft.core.BlockPos;
 import net.minecraft.network.chat.Component;
 import net.minecraft.resources.Identifier;
+import net.minecraft.world.MenuProvider;
+import net.minecraft.world.level.GameType;
+import net.minecraft.world.phys.BlockHitResult;
+import net.minecraft.world.phys.EntityHitResult;
+import net.minecraft.world.phys.HitResult;
 
 /**
  * 极简 HUD：纯命令行模式下只保留必要信息——
  * 1. 键盘捕获状态警告（否则玩家不知道键盘已被窗口接管）
  * 2. 拖放图标（drag & drop 的必要反馈）
- * 3. B3（v1.5.3）：绑定会话下的自绘小准星（原版大准星已被 GuiMixin 取消）
+ * 3. B3（v1.5.3，B3v2 起全程）：自绘 1px 小准星（原版大准星已被 GuiMixin 取消；
+ *    用户裁定 2026-11-30：任何时候都是那个最小固定准星，不再随绑定状态大小切换）
  */
 public class WaylandHudRenderer {
 
@@ -45,6 +53,7 @@ public class WaylandHudRenderer {
 		HudElementRegistry.attachElementAfter(VanillaHudElements.BOSS_BAR, IME_BUILTIN,
 				(ctx, tracker) -> dev.evvie.waylandcraft.ime.ImeBuiltinPanel.extractHud(ctx));
 		// B3：小准星挂在原版 CROSSHAIR 元素之后——GuiMixin 已取消原版绘制，这里补画。
+		// 挂在同层意味着继承原版的调用门（F1 隐藏 HUD / 加载屏下整个层不会被调起）。
 		HudElementRegistry.attachElementAfter(VanillaHudElements.CROSSHAIR, SMALL_CROSSHAIR,
 				this::extractSmallCrosshair);
 	}
@@ -106,19 +115,61 @@ public class WaylandHudRenderer {
 		return new int[] { margin, anchorY, localW, localH, padX, padY };
 	}
 
-	// ===== B3（v1.5.3, issue6）：绑定会话自绘小准星 =====
+	// ===== B3（v1.5.3, issue6）：自绘小准星；B3v2（用户裁定 2026-11-30）：全程常画 =====
 
-	/** 原版准星 9×9（中心点 sprite 绘制）；这里两条 1px×8px 线，约 45% 视觉占比 */
+	/** 原版准星 9×9（中心点 sprite 绘制）；这里两条 1px×8px 线，约 45% 视觉占比。固定不随状态变 */
 	private static final int SMALL_CROSSHAIR_ARM = 4;
 	private static final int SMALL_CROSSHAIR_COLOR = 0xB0FFFFFF;
 
 	private void extractSmallCrosshair(GuiGraphicsExtractor context, DeltaTracker tracker) {
 		WaylandCraft w = WaylandCraft.instance;
 		if(w == null) return;
-		if(!WaylandCraft.useSmallCrosshair(w.keyboardCaptureMode, w.cursorShape)) return;
+		// B3v2：常画——判定与 GuiMixin.crosshairExtractCancel 的取消条件共用同一个
+		// useSmallCrosshair（取消大准星 ⇔ 画小准星，HIDE/自定义 sprite 两边同时放行原版语义）。
+		if(!WaylandCraft.useSmallCrosshair(w.cursorShape)) return;
+		// 与原版 extractCrosshair 的绘制时机同步（该方法被整体取消后这些门由这里复刻）：
+		// F1/加载屏门在调用点（Gui.extractRenderState 的 hideGui 分支 / CROSSHAIR 元素层
+		// wrap）之外，元素根本不会被调起，无需复刻；其余三处在方法体内，须复刻。
+		Minecraft mc = Minecraft.getInstance();
+		boolean spectator = mc.gameMode != null && mc.gameMode.getPlayerMode() == GameType.SPECTATOR;
+		if(!smallCrosshairVisible(
+				mc.options.getCameraType().isFirstPerson(),
+				spectator,
+				spectator && canRenderCrosshairForSpectator(mc),
+				mc.debugEntries.isCurrentlyEnabled(DebugScreenEntries.THREE_DIMENSIONAL_CROSSHAIR))) return;
 		int[] rect = smallCrosshairRects(context.guiWidth(), context.guiHeight(), SMALL_CROSSHAIR_ARM);
 		context.fill(rect[0], rect[1], rect[2], rect[3], SMALL_CROSSHAIR_COLOR);
 		context.fill(rect[4], rect[5], rect[6], rect[7], SMALL_CROSSHAIR_COLOR);
+	}
+
+	/**
+	 * B3v2 纯函数（可单测）：复刻原版 extractCrosshair 方法体内的三道可见性门
+	 * （javap 取证 26.1.2：!firstPerson→return；SPECTATOR 且 !canRenderCrosshairForSpectator
+	 * →return；debug THREE_DIMENSIONAL_CROSSHAIR 开启→return 2D 准星）。
+	 * spectatorAllowed 仅在 spectator=true 时有意义（调用方保证非旁观时不触碰 level/hitResult）。
+	 */
+	static boolean smallCrosshairVisible(boolean firstPerson, boolean spectator,
+			boolean spectatorAllowed, boolean debug3dCrosshair) {
+		if(!firstPerson) return false;
+		if(spectator && !spectatorAllowed) return false;
+		return !debug3dCrosshair;
+	}
+
+	/**
+	 * B3v2：原版 Gui.canRenderCrosshairForSpectator（private，javap 逐条复刻）——
+	 * 旁观模式下只有准星指着"可打开的菜单"（实体是 MenuProvider / 方块有 MenuProvider）才显示准星。
+	 */
+	private static boolean canRenderCrosshairForSpectator(Minecraft mc) {
+		HitResult hit = mc.hitResult;
+		if(hit == null) return false;
+		if(hit.getType() == HitResult.Type.ENTITY) {
+			return ((EntityHitResult) hit).getEntity() instanceof MenuProvider;
+		}
+		if(hit.getType() == HitResult.Type.BLOCK && mc.level != null) {
+			BlockPos pos = ((BlockHitResult) hit).getBlockPos();
+			return mc.level.getBlockState(pos).getMenuProvider(mc.level, pos) != null;
+		}
+		return false;
 	}
 
 	/**

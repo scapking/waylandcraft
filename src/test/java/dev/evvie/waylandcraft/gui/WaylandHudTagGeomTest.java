@@ -1,6 +1,7 @@
 package dev.evvie.waylandcraft.gui;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import org.junit.jupiter.api.DisplayName;
@@ -70,5 +71,35 @@ class WaylandHudTagGeomTest {
 		int[] r = WaylandHudRenderer.smallCrosshairRects(176, 144, 4);
 		assertEquals((176 / 2) - 4, r[0]);
 		assertEquals(144 / 2, r[1]);
+	}
+
+	// ===== B3v2（用户裁定 2026-11-30）：常画门——原版 extractCrosshair 可见性时机复刻 =====
+
+	@Test
+	@DisplayName("B3v2 常规第一人称：画（全程固定最小，判定里已无绑定维度）")
+	void firstPersonVisible() {
+		assertTrue(WaylandHudRenderer.smallCrosshairVisible(true, false, false, false));
+	}
+
+	@Test
+	@DisplayName("B3v2 第三人称/侧视：不画（原版 extractCrosshair 同款首道门）")
+	void thirdPersonHidden() {
+		assertFalse(WaylandHudRenderer.smallCrosshairVisible(false, false, false, false));
+		// 第三人称下旁观目标/调试开关都不能翻案
+		assertFalse(WaylandHudRenderer.smallCrosshairVisible(false, true, true, false));
+	}
+
+	@Test
+	@DisplayName("B3v2 旁观模式：仅准星指着可打开菜单的目标才画（canRenderCrosshairForSpectator 语义）")
+	void spectatorGatedOnMenuTarget() {
+		assertFalse(WaylandHudRenderer.smallCrosshairVisible(true, true, false, false), "旁观无菜单目标→无准星");
+		assertTrue(WaylandHudRenderer.smallCrosshairVisible(true, true, true, false), "旁观瞄准菜单方块/实体→有准星");
+	}
+
+	@Test
+	@DisplayName("B3v2 调试 3D 准星开启：2D 小准星让位（原版同款末道门）")
+	void debug3dCrosshairSuppresses2d() {
+		assertFalse(WaylandHudRenderer.smallCrosshairVisible(true, false, false, true));
+		assertFalse(WaylandHudRenderer.smallCrosshairVisible(true, true, true, true));
 	}
 }

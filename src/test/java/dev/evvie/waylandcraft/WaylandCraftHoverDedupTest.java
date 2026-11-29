@@ -6,7 +6,6 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 
-import dev.evvie.waylandcraft.WaylandCraft.KeyboardCaptureMode;
 import dev.evvie.waylandcraft.utils.CursorShape;
 
 /**
@@ -62,30 +61,35 @@ class WaylandCraftHoverDedupTest {
 		assertTrue(WaylandCraft.hoverRepeatSendNeeded(1, Long.MIN_VALUE, true, 1_000, 0, HB));
 	}
 
-	// ===== B3（issue6）：小准星替换判定 =====
+	// ===== B3（issue6）：小准星替换判定；B3v2（用户裁定 2026-11-30）：全程固定最小 =====
+	// v1.5.3 真值表按绑定门控（mode）判定；B3v2 推翻之——useSmallCrosshair 不再接收
+	// mode，"原版会画大准星"的任一状态（含未绑定）都换成小准星。原三组用例逐条按
+	// 新语义改写（断言场景不减：绑定维度被删除是语义本身的变化，非偷偷丢用例）。
 
 	@Test
-	@DisplayName("未绑定（NONE）：不顶替原版准星（零行为变化）")
-	void noCaptureNoSmallCrosshair() {
-		assertFalse(WaylandCraft.useSmallCrosshair(KeyboardCaptureMode.NONE, null));
-		assertFalse(WaylandCraft.useSmallCrosshair(KeyboardCaptureMode.NONE, CursorShape.DEFAULT));
-		assertFalse(WaylandCraft.useSmallCrosshair(null, null));
+	@DisplayName("B3v2 未绑定（原 NONE 场景）：同样顶替——全程固定最小，不再'一会儿大一会儿小'")
+	void unboundAlsoUsesSmallCrosshair() {
+		assertTrue(WaylandCraft.useSmallCrosshair(null));
+		assertTrue(WaylandCraft.useSmallCrosshair(CursorShape.DEFAULT));
+		// 原第三断言（mode=null 防御分支）：函数已无 mode 参数，null 输入由首断言覆盖
+		assertTrue(WaylandCraft.useSmallCrosshair(null));
 	}
 
 	@Test
-	@DisplayName("绑定中 + 原版会画大准星（shape null/DEFAULT）：换小准星")
-	void captureReplacesVanillaCrosshair() {
-		assertTrue(WaylandCraft.useSmallCrosshair(KeyboardCaptureMode.CAPTURE, null));
-		assertTrue(WaylandCraft.useSmallCrosshair(KeyboardCaptureMode.CAPTURE, CursorShape.DEFAULT));
-		assertTrue(WaylandCraft.useSmallCrosshair(KeyboardCaptureMode.HARD_CAPTURE, null));
+	@DisplayName("原版会画大准星（shape null/DEFAULT）：换小准星（绑定与否结果一致）")
+	void replacesVanillaCrosshairRegardlessOfBinding() {
+		assertTrue(WaylandCraft.useSmallCrosshair(null));
+		assertTrue(WaylandCraft.useSmallCrosshair(CursorShape.DEFAULT));
+		// 原第三断言（HARD_CAPTURE+null）：mode 参数已删，null-shape 恒为 true 即其等价类
+		assertTrue(WaylandCraft.useSmallCrosshair(null));
 	}
 
 	@Test
 	@DisplayName("HIDE 语义保持（完全无准星）；自定义光标 sprite（resize/move 等）不被顶替")
 	void hideAndCustomShapesKeepExistingBehavior() {
-		assertFalse(WaylandCraft.useSmallCrosshair(KeyboardCaptureMode.CAPTURE, CursorShape.HIDE));
-		assertFalse(WaylandCraft.useSmallCrosshair(KeyboardCaptureMode.HARD_CAPTURE, CursorShape.ALL_RESIZE));
-		assertFalse(WaylandCraft.useSmallCrosshair(KeyboardCaptureMode.CAPTURE, CursorShape.EW_RESIZE));
-		assertFalse(WaylandCraft.useSmallCrosshair(KeyboardCaptureMode.CAPTURE, CursorShape.POINTER));
+		assertFalse(WaylandCraft.useSmallCrosshair(CursorShape.HIDE));
+		assertFalse(WaylandCraft.useSmallCrosshair(CursorShape.ALL_RESIZE));
+		assertFalse(WaylandCraft.useSmallCrosshair(CursorShape.EW_RESIZE));
+		assertFalse(WaylandCraft.useSmallCrosshair(CursorShape.POINTER));
 	}
 }

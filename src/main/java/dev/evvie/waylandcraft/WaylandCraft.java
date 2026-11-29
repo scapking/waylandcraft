@@ -1416,17 +1416,21 @@ public class WaylandCraft implements ClientModInitializer {
 	}
 
 	/**
-	 * B3 纯函数（可单测，v1.5.3 issue6）：本轮是否把原版大准星换成 mod 自绘小准星。
+	 * B3 纯函数（可单测，v1.5.3 issue6）：是否把原版大准星换成 mod 自绘小准星。
 	 * 26.1.2 的 Options（javap 取证：无任何 crosshair 相关成员）没有准星缩放/可访问性
-	 * 选项，无法用"临时调选项"实现——改走 HUD 方案：绑定会话（G/J）期间由
-	 * GuiMixin.crosshairExtractCancel 取消原版 extractCrosshair，WaylandHudRenderer
-	 * 自绘 1px 小十字。回退天然内建：解绑/断线（mode=NONE）条件即 false，无残留。
+	 * 选项，无法用"临时调选项"实现——改走 HUD 方案：由 GuiMixin.crosshairExtractCancel
+	 * 取消原版 extractCrosshair，WaylandHudRenderer 自绘 1px 小十字。
+	 * B3v2（用户裁定 2026-11-30）："全程固定最小"——去掉绑定门控（mode 参数删除），
+	 * mod 生效期间任何时候都是那个 1px 小准星，不再"一会儿大一会儿小"。
+	 * 原版可见性时机（F1 隐藏 HUD、第三人称、旁观模式、调试 3D 准星开启）由
+	 * WaylandHudRenderer.smallCrosshairVisible 按 extractCrosshair 同款判定同步——
+	 * 绘制点挂在 CROSSHAIR HUD 元素层内，F1/加载屏由原版调用门天然一致。
 	 *  - shape==HIDE：保持原版语义（共享指针锁/hideCursor 设置=完全不要准星）；
-	 *  - 自定义光标 sprite（resize/move/zoom 等窗口操作反馈）：不顶替；
-	 *  - null/DEFAULT：原版会画大准星——正是用户嫌大的那个，换成小准星。
+	 *  - 自定义光标 sprite（resize/move/zoom 等窗口操作反馈）：不顶替，
+	 *    仍走 changeCrosshairSprite 的 sprite 替换通道；
+	 *  - null/DEFAULT：原版会画大准星——换成固定小准星（不论绑定状态）。
 	 */
-	public static boolean useSmallCrosshair(KeyboardCaptureMode mode, @Nullable CursorShape shape) {
-		if(mode == null || mode == KeyboardCaptureMode.NONE) return false;
+	public static boolean useSmallCrosshair(@Nullable CursorShape shape) {
 		if(shape == CursorShape.HIDE) return false;
 		return shape == null || shape == CursorShape.DEFAULT;
 	}

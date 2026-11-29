@@ -481,6 +481,25 @@ mod xserver_detect_tests {
         // pid 0 永远 false（调用方已滤，防御）
         assert!(!looks_like_xserver(0, 4400, comm_table));
     }
+
+    #[test]
+    fn redline_native_wayland_pid_never_zeroed() {
+        // 用户裁定 2026-11-30 红线：原生 wayland 窗口的 SO_PEERCRED 真实 pid
+        // 绝不被 XSERVER 白名单/satellite 自检误清零——
+        // 真应用（comm 命中表=chrome）：放行
+        assert!(!looks_like_xserver(5150, 4400, comm_table));
+        // 真应用但 /proc 不可读（容器/权限）：pid ≠ satellite 即放行，
+        // comm 读不到 ≠ X 桥接证据
+        assert!(!looks_like_xserver(5150, 4400, |_| None));
+        // 真应用且 comm 可读为非名单值：放行
+        assert!(!looks_like_xserver(5150, 4400, |_| Some("chrome".to_string())));
+        // satellitePid 未知（未启动/锁文件缺失）且 comm 非名单 → 放行
+        assert!(!looks_like_xserver(5150, 0, |_| None));
+        // 被清零的只有 X 桥接路径（satellite 自身 pid 仅出现在其桥接的窗口上，
+        // 或 comm 命中 XSERVER 名单）：
+        assert!(looks_like_xserver(4400, 4400, |_| Some("xwayland-satell".to_string())));
+        assert!(looks_like_xserver(4437, 0, |_| Some("Xwayland".to_string())));
+    }
 }
 
 pub fn start_satellite(

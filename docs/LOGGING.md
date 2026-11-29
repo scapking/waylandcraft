@@ -43,8 +43,8 @@ Rust 侧全局 `bridge::VERBOSE_LOG: AtomicBool`（**默认 true**——native
 
 | 类别 | 行/位置 |
 | --- | --- |
-| 启动摘要 | bridge 版本/platform 探测、`host_bridge: backend selected` / TRANSIENT / 不可用结论、`[dbus-ibus/fcitx5] probing... → input context READY`、`[ime] globals 已注册`、`[ime][builtin] 内嵌拼音词库就绪`、`[audio] session owner thread started` 与 stage 1/4–4/4 摘要、`[kb] setKbLogFile` / `setImeLogFile` / `setAudioLogFile` 路径行、Java `WindowShareManager initialized` |
-| WARN / ERROR / 失败证据 | 所有含 WARN/ERROR 的行（缓冲日志同时**即时 flush**）、`FATAL`、ProcessKeyEvent 失败、命令失败（不影响 host_bridge）、`ti3 batch DROPPED`、`host_bridge flush NOT applied`、`keyboard_focus: surface NOT ALIVE`、`[kb] WARN 无 focus`、`keyboard_key DROPPED kb_active=false`、apply_ti3_outcome `hb NOT ready` / `host_bridge=None`、audio 启动/会话失败/FALLBACK/join 超时、`[ime][source]/[ime][nested] 忽略非法值`、档位切换行 |
+| 启动摘要 | bridge 版本/platform 探测、`host_bridge: backend selected` / TRANSIENT / 不可用结论、`[dbus-ibus/fcitx5] probing... → input context READY`、`[ime] globals 已注册`、`[ime][builtin] 内嵌拼音词库就绪`、`[audio] session owner thread started` 与 stage 1/4–4/4 摘要、`[audio] BOUND per-app`（绑定成功一次：node/class/pid/level/waited_ms）、`[audio] 已退回 waiting / waiting → per-app`（waiting 状态迁移，裁定 2026-11-30）、`[kb] setKbLogFile` / `setImeLogFile` / `setAudioLogFile` 路径行、Java `WindowShareManager initialized` |
+| WARN / ERROR / 失败证据 | 所有含 WARN/ERROR 的行（缓冲日志同时**即时 flush**）、`FATAL`、ProcessKeyEvent 失败、命令失败（不影响 host_bridge）、`ti3 batch DROPPED`、`host_bridge flush NOT applied`、`keyboard_focus: surface NOT ALIVE`、`[kb] WARN 无 focus`、`keyboard_key DROPPED kb_active=false`、apply_ti3_outcome `hb NOT ready` / `host_bridge=None`、audio 启动/会话失败/join 超时（FALLBACK 行仅手动 monitor 通道可达，自动路径已按裁定 2026-11-30 移除）、`[ime][source]/[ime][nested] 忽略非法值`、档位切换行 |
 | error ring（独立通道） | `status::note_error` 全部条目（serial mismatch、im2 掉线、内置词库失败、audio 降级……）——不受门控 |
 | IME 里程碑 | nested ⑥ 决策全部行（spawn/成功/失败/无二进制/bind → 主路径激活/超时 Failed/回退/残留杀进程/配置与探测摘要）、`[im2] 输入法客户端 bind / 断开 → 回退`、`IME_STATE: A -> B`（即时 flush）、`[source] 路由切换`、`/wl ime source` 切档行、ti3 实例 created / destroyed-active、popup 角色登记/解除、`[ime][overlay] ScreenRenderMixin 注入生效`（首次） |
 | 共享 start/stop 结果 | 服务端 relay 的 oversized **拒绝** WARN、执行器 rejected WARN、慢观众行；`[SERVER] forwarded image` 已是 debug 级维持现状；Java WindowShareManager `Started/Stopped sharing`、audio sharing enabled/failed、audio follow 切换/停止、`Cleared all share states`、config 设置/清除结果、`Sharing enabled/disabled` |
@@ -63,7 +63,7 @@ Rust 侧全局 `bridge::VERBOSE_LOG: AtomicBool`（**默认 true**——native
 | popup 细节 | `[popup][gate] 内容在场交付`（200ms 节流观测网）、`attach(NULL)` 帧清空/hold 行（非 verbose 连节流簿记一起短路） |
 | virtual_keyboard 逐事件 | `[vk] 引擎直通 key=...`、`[vk] modifiers（忽略...）`（sync15 点名的恒定刷屏行；vk 客户端创建行保留） |
 | host_bridge 逐键/每信号 | `[dbus-ibus/fcitx5] submit Key keysym=0 拒绝`、`FocusIn/FocusOut -> ibus-daemon`、`SetCursorLocationRelative`、`SetSurroundingText`、`ProcessKeyEvent ... -> consumed=`（成功行）、`handle_signal: CommitText text=...`（含上屏文本，隐私面一并门控） |
-| audio poll 周期 | `[audio] watchdog: round ...`（500ms tick）、`capture ongoing: N events`（process 回调每 2000 事件）、`pid节点:` / `candidate app stream:` / `candidate sink:` 拓扑逐节点 dump（首包 `FIRST capture` 里程碑保留） |
+| audio poll 周期 | `[audio] watchdog: round ...`（500ms tick）、`capture ongoing: N events`（process 回调每 2000 事件）、`scan[boot]/scan[waiting]` 每轮候选全量 dump（目标 pid+comm+PPid 链、全部播放流节点 id/class/app.pid/binary/name、conclusion 命中级别或不匹配）、`waiting round: <compact 摘要>`（~1s 一拍；同摘要非 verbose 也进状态 JSON `last_scan` 供 /wl audio status）、`pid节点:` / `candidate app stream:` / `candidate sink:` 拓扑逐节点 dump（首包 `FIRST capture` 里程碑保留） |
 | status 采样 | metrics 10s 窗口聚合报告行（心跳 flush 本身不受影响，里程碑行可见延迟合同不变） |
 | Java [ime][overlay] | 状态五元组行（1s 节流；**首次注入证明行保留**；WARN 统一通道行保留） |
 | Java [cursor] | 焦点丢失补发 `(0,0,0,0)` 行、EditBox 位置变化行（含输入框文本摘录，字符串裁剪随门短路） |

@@ -301,11 +301,16 @@ impl StatusReport {
 
         // ── audio / portal ──────────────────────────────────────
         // per-app 捕获上线后不再只指路日志：直接报捕获模式
-        // （per-app / monitor-fallback / idle）+ 目标节点。
+        // （per-app / waiting / monitor-fallback（仅手动）/ idle）+ 目标节点。
         // audio_capture_brief 用 try_lock，状态采集绝不阻塞帧循环。
         match crate::audio_capture::audio_capture_brief() {
             crate::audio_capture::CaptureBrief::PerApp(d) => {
                 subsystems.push(("audio_capture", SubEntry::ok(format!("mode=per-app {}", d))));
+            }
+            // 用户裁定 2026-11-30：窗口应用没出声就 waiting（无流无声），
+            // 绝不自动退避整机录音；degraded 提示共享对端此刻没有窗口声。
+            crate::audio_capture::CaptureBrief::Waiting(d) => {
+                subsystems.push(("audio_capture", SubEntry::degraded(format!("mode=waiting {}", d))));
             }
             crate::audio_capture::CaptureBrief::MonitorFallback(d) => {
                 subsystems.push((

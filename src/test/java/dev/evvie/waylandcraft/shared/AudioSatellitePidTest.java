@@ -14,12 +14,58 @@ import org.junit.jupiter.api.Test;
 /**
  * B4① 修复证明（issue9 配套，native A1 契约的 Java 侧兜底）：
  * 窗口 PID 解析结果若指向 xwayland-satellite 本体，必须按"未知"处理
- * （0 → native monitor-fallback），绝不 per-app 直连 satellite 自己的流。
+ * （0 → native waiting 等出声，裁定 2026-11-30 后不再 monitor-fallback），
+ * 绝不 per-app 直连 satellite 自己的流。
+ *
+ * B4①r 红线（用户裁定 2026-11-30）：satellite 自检仅在 comm==Xwayland 类
+ * 窗口路径生效——原生 wayland 窗口的真实 pid 绝不因 XSERVER 名单/锁文件
+ * 陈旧被误清零。
  *
  * satellite pid 来源 = 现有环境接口：satellite 在 try_lock_display 时把
  * 自己的 pid 写进 /tmp/.X{dpy}-lock（native satellite.rs 取证，零新增 JNI）。
  */
 class AudioSatellitePidTest {
+
+	@Test
+	@DisplayName("B4①r 红线：原生 wayland 真实 pid 绝不被 satellite 自检清零")
+	void nativeWaylandPidNeverZeroed() {
+		// 真实应用（comm=chrome）+ pid≠satellite → 放行
+		assertFalse(AudioCaptureManager.distrustWaylandPeerPid(5150, 4437, "chrome"));
+		// 锁文件陈旧误撞：应用 pid 恰等于（旧）satellite pid，但 comm 是真实应用 → 放行
+		assertFalse(AudioCaptureManager.distrustWaylandPeerPid(4437, 4437, "firefox"));
+		assertFalse(AudioCaptureManager.distrustWaylandPeerPid(4437, 4437, "java"));
+		// comm 读不到（无证据）→ 宁漏不误伤：放行 SO_PEERCRED 结果
+		assertFalse(AudioCaptureManager.distrustWaylandPeerPid(4437, 4437, null));
+		assertFalse(AudioCaptureManager.distrustWaylandPeerPid(4437, 4437, "   "));
+		// satellitePid 未知 → 整条自检不生效
+		assertFalse(AudioCaptureManager.distrustWaylandPeerPid(4437, 0, "Xwayland"));
+	}
+
+	@Test
+	@DisplayName("B4①r：仅 pid==satellite 且 comm 命中 X 桥接名单才否决（旧 .so 兜底）")
+	void xbridgePidDistrusted() {
+		assertTrue(AudioCaptureManager.distrustWaylandPeerPid(4437, 4437, "Xwayland"));
+		assertTrue(AudioCaptureManager.distrustWaylandPeerPid(4437, 4437, "xwayland-satell"));
+		// 大小写/前后空白容错（内核 comm 原样大写 Xwayland，读侧可能有尾随 \n）
+		assertTrue(AudioCaptureManager.distrustWaylandPeerPid(4437, 4437, "  XWAYLAND  "));
+	}
+
+	@Test
+	@DisplayName("B4①r isXserverLikeComm：与 native XSERVER_COMMS 名单语义对齐")
+	void xserverCommListParity() {
+		assertTrue(AudioCaptureManager.isXserverLikeComm("Xwayland"));
+		assertTrue(AudioCaptureManager.isXserverLikeComm("xwayland-satell")); // 15 字符截断形态
+		assertTrue(AudioCaptureManager.isXserverLikeComm("xwayland-satellite"));
+		assertTrue(AudioCaptureManager.isXserverLikeComm("xwayland-satellite-linux-gnu-x86_64"));
+		assertFalse(AudioCaptureManager.isXserverLikeComm("chrome"));
+		assertFalse(AudioCaptureManager.isXserverLikeComm("firefox"));
+		assertFalse(AudioCaptureManager.isXserverLikeComm("java"));
+		assertFalse(AudioCaptureManager.isXserverLikeComm(""));
+		assertFalse(AudioCaptureManager.isXserverLikeComm("  "));
+		assertFalse(AudioCaptureManager.isXserverLikeComm(null));
+		// 真应用绝不落名单（红线：native pid 放行）
+		assertFalse(AudioCaptureManager.isXserverLikeComm("wayland-app"));
+	}
 
 	@Test
 	@DisplayName("isSatelliteSelfPid：仅在双方 pid 均为正且相等时为真")

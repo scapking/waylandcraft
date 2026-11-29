@@ -6,14 +6,19 @@
 // target.object=<该节点 id> + AUTOCONNECT 直连该应用输出端口。
 // 这条路不经过设备混音/sink monitor，捕获内容 = 该应用自己的播放流。
 //
-// 回退路径（monitor-fallback）：应用没出声（无 Stream/Input 节点）、PID 未知、
-// 或直连失败时 → 沿用旧方案：连系统默认 Audio/Sink 的 monitor（整机捕获），
-// 并在 audio.log / 状态 JSON / status.rs 标注 mode=monitor-fallback 及原因。
+// 等待路径（waiting，用户裁定 2026-11-30）：应用没出声（无 Stream/Input 节点）、
+// PID 未知、或直连失败时 → **绝不降级整机 monitor**（"不退避始终窗口，
+// 没有声音就是没有声音，不要录音的声音"——推翻 v1.3.0 起的 monitor-fallback
+// 默认行为）。进入 mode="waiting"：无 PCM、无捕获流，会话保持存活；watchdog
+// 每 ~1s 重扫拓扑（exact → 进程树 → 应用名 三级，见 find_app_stream_tiered），
+// 该窗口进程树一出现播放流节点立即绑定，出声即有。monitor 捕获实现代码保留
+// （connect_monitor_fallback / watchdog_monitor，kept: unused）但所有自动路径
+// 不可达，仅显式手动通道可达（当前 Java 调用面无 /wl audio monitor 子命令）。
 //
 // 断流自愈：per-app 直连的节点会随应用重开流/退出而消失。会话内注册的循环
 // timer 定期重验目标节点存在性与 id（应用重开流 id 会变 → 重连最新节点），并辅以
-// "process 回调 ~2s 无字节" 的断流信号；连续失败降级 monitor-fallback；
-// 全部重试有节流 + 指数退避。
+// "process 回调 ~2s 无字节" 的断流信号；连续失败退回 waiting（不再降级 monitor，
+// 应用重新出声由 waiting 重扫自动绑定）；全部重试有节流 + 指数退避。
 // 注意（本机 PipeWire 1.4 实测）：目标节点消失后 daemon 会把孤儿 capture
 // stream 重新路由到默认 sink monitor 并继续全速投递（静音）数据——只看字节流
 // 会误判"捕获正常"，所以存在性重验是主判据，0 字节只是辅助信号。
@@ -101,8 +106,14 @@ const SESSION_THREAD_NAME: &str = "wc-audio-main";
 pub enum CaptureMode {
     /// 直连共享窗口应用自身的播放流节点（"窗口的声音"）
     PerApp,
-    /// 整机默认 sink monitor 捕获（降级方案）
+    /// 整机默认 sink monitor 捕获。
+    /// kept: unused per user ruling 2026-11-30——自动路径全部改走 Waiting，
+    /// 本模式仅显式手动入口可达（当前无：/wl audio 只有 status 子命令）。
     MonitorFallback,
+    /// 窗口应用播放流尚未出现（没出声 / pid 未知 / 直连竞态失败）：
+    /// 无 PCM、无捕获流、会话存活，watchdog 按 WAIT_SCAN_MS 节拍重扫拓扑，
+    /// 节点一出现即绑定 per-app。绝不退避整机录音（用户裁定）。
+    Waiting,
 }
 
 impl CaptureMode {
@@ -110,6 +121,7 @@ impl CaptureMode {
         match self {
             CaptureMode::PerApp => "per-app",
             CaptureMode::MonitorFallback => "monitor-fallback",
+            CaptureMode::Waiting => "waiting",
         }
     }
 }
@@ -123,10 +135,14 @@ const CHECK_THROTTLE_MS: u64 = 1500;
 const REVALIDATE_MS: u64 = 2000;
 /// 断流但目标节点仍在（应用只是静音）时的退避上限，避免长时间静音下高频轮询
 const MAX_BACKOFF_MS: u64 = 15_000;
-/// monitor-fallback 下尝试升级回 per-app 的周期（应用可能稍后才出声）
+/// monitor-fallback 下尝试升级回 per-app 的周期。
+/// kept: unused per user ruling 2026-11-30——仅手动 monitor 通道可达时使用
 const PROMOTION_MS: u64 = 5_000;
-/// per-app 连续失败达到该次数 → 降级 monitor-fallback
+/// per-app 连续失败达到该次数 → 退回 waiting（不再降级整机 monitor）
 const MAX_RECONNECT_FAILURES: u32 = 3;
+/// waiting 态重扫拓扑的节拍（~1s：应用一出声即绑，无节点时每拍只在
+/// verbose 档落一行候选摘要，默认档静默）
+const WAIT_SCAN_MS: u64 = 1_000;
 /// 循环 timer 轮询周期（原 watchdog 线程的 500ms sleep 步长，行为一致）
 const TICK_MS: u64 = 500;
 /// start 后等待 registry 初始同步（core.done）的上限；超时用现有拓扑尽力开始
@@ -168,12 +184,23 @@ pub struct AudioCaptureState {
     pub pcm_overflow_logged: bool,
     /// 全链路状态（JSON 字符串，供 Java audioCaptureStatus 查询）
     pub pid: u32,
-    /// 当前捕获模式与目标（per-app: 应用播放流节点；monitor: sink 节点）
+    /// 当前捕获模式与目标（per-app: 应用播放流节点；monitor: sink 节点；
+    /// waiting: 无目标）
     pub mode: CaptureMode,
     pub target_node: u32,
     pub target_name: String,
-    /// mode=monitor-fallback 时记录降级原因（供状态/UI 展示）
+    /// mode=monitor-fallback 时记录降级原因；mode=waiting 时记录进入等待的
+    /// 原因（键名保留 fallback_reason 兼容既有状态解析/测试）
     pub fallback_reason: Option<String>,
+    /// 会话创建时刻（绑定成功 INFO 的"等待时长"基准）
+    pub start_at: Instant,
+    /// 进入 waiting 的时刻（绑定 INFO 用它报本段等待时长；绑定后置 None）
+    pub waiting_since: Option<Instant>,
+    /// waiting 每轮候选扫描摘要（默认档也透出到状态 JSON/Java getStatusSummary：
+    /// 目标 pid/comm、候选节点数与前几条、命中级别/不命中原因）
+    pub last_scan: Option<String>,
+    /// 最近一次 per-app 绑定所用的匹配级别（exact/tree/name，诊断用）
+    pub bind_level: Option<String>,
     /// watchdog 依据：最后一次 process 回调拿到 >0 字节的时刻 / 下次检查时刻
     pub last_data_at: Instant,
     pub next_check_at: Instant,
@@ -219,10 +246,14 @@ impl AudioCaptureState {
             pcm_overflow_drops: 0,
             pcm_overflow_logged: false,
             pid,
-            mode: CaptureMode::MonitorFallback,
+            mode: CaptureMode::Waiting,
             target_node: 0,
             target_name: String::new(),
             fallback_reason: None,
+            start_at: now,
+            waiting_since: None,
+            last_scan: None,
+            bind_level: None,
             last_data_at: now,
             next_check_at: now + Duration::from_millis(STALL_MS),
             check_backoff: Duration::from_millis(CHECK_THROTTLE_MS),
@@ -689,58 +720,74 @@ fn try_begin_start(sess_rc: &Rc<RefCell<Session>>, topo_rc: &Rc<RefCell<TopoStat
     let topo = topo_rc.borrow().topo.clone();
     audio_log!("[audio] stage 1/4: registry 同步完成 — {} nodes", topo.nodes.len());
 
-    // 分级=细节（拓扑逐节点 dump，节点数不定）→ verbose 档；上面的
-    // stage 1/4 计数行与下面的 stage 摘要保留（启动摘要级）。
-    if pid > 0 {
-        for (id, (mc, _npid, name, _)) in topo.nodes.iter().filter(|(_, (_, p, _, _))| *p == pid) {
-            audio_log_v!("[audio] pid节点: id={} class={} name={}", id, mc, name);
-        }
-    }
-    for (id, (mc, npid, name, _)) in
-        topo.nodes.iter().filter(|(_, (mc, _, _, _))| is_playback_stream_class(mc))
-    {
-        audio_log_v!("[audio] candidate app stream: id={} class={} pid={} name={}", id, mc, npid, name);
-    }
+    audio_log!(
+        "[audio] stage 2/4: 按 pid={} 匹配应用播放流节点（exact→tree→name 三级）...",
+        pid
+    );
+    let matched = find_app_stream_tiered(&topo, pid, crate::utils::read_proc_ppid, crate::utils::read_proc_comm);
+    let target_comm = if pid > 0 { crate::utils::read_proc_comm(pid) } else { None };
+    // 分级=细节（boot 扫描全候选 dump + 结论）→ verbose 档；stage 摘要行保留。
+    log_scan_verbose(&topo, pid, target_comm.as_deref(), matched.as_ref(), "boot");
+    let scan = build_scan_summary(&topo, pid, target_comm.as_deref(), matched.as_ref());
+    with_shared(sess_rc, |s| s.last_scan = Some(scan));
 
-    audio_log!("[audio] stage 2/4: 按 pid={} 匹配应用播放流节点（Stream/Input）...", pid);
-    let app_node = find_app_stream_node(&topo, pid);
-
-    let result = match &app_node {
-        Some((node_id, node_name, media_class)) => {
+    let result = match &matched {
+        Some(m) => {
+            let (node_id, node_name, media_class) = &m.node;
             audio_log!(
-                "[audio] stage 2/4: OK — per-app 目标 node={} class={} name={}",
-                node_id, media_class, node_name
+                "[audio] stage 2/4: OK — per-app 目标 node={} class={} name={} level={}",
+                node_id, media_class, node_name, m.level.as_str()
             );
+            if m.level == MatchLevel::Name {
+                // 名字兜底是降级证据（PPid 链断裂/跨 uid 才用得上）——单独留痕
+                audio_log!("[audio] stage 2/4: 注意——exact/tree 均落空，按应用名兜底命中（降级证据）");
+            }
             audio_log!("[audio] stage 3/4: 创建 capture stream（直连应用输出端口）...");
             match connect_capture(sess_rc, CaptureMode::PerApp, *node_id, node_name, None) {
-                Ok(()) => Ok(()),
+                Ok(()) => {
+                    log_bound_info(sess_rc, m);
+                    Ok(())
+                }
                 Err(e) => {
-                    // 目标节点在枚举与连接之间消失等竞态 → 直接降级 monitor
+                    // 目标节点在枚举与连接之间消失等竞态 → 退回 waiting 重扫
+                    //（用户裁定 2026-11-30：绝不降级整机 monitor）
                     let msg = format!("per-app connect failed (node {}): {}", node_id, e);
-                    audio_log!("[audio] stage 3/4: 直连失败: {}", msg);
-                    connect_monitor_fallback(sess_rc, &topo, msg)
+                    audio_log!("[audio] stage 3/4: 直连失败: {} — 转 waiting 重扫（不退避整机录音）", msg);
+                    enter_waiting(sess_rc, msg);
+                    Ok(())
                 }
             }
         }
         None => {
             let reason = if pid == 0 {
-                "pid unknown — 无法按应用匹配，捕获整机音频".to_string()
+                "pid unknown — 无法按应用匹配；mode=waiting 等窗口应用出声".to_string()
             } else {
-                format!("pid {} 没有播放流节点（应用没出声/没打开流），捕获整机音频", pid)
+                format!("pid {} 没有播放流节点（应用没出声/没打开流）；mode=waiting 等出声即绑", pid)
             };
             audio_log!("[audio] stage 2/4: 未找到应用节点 → {}", reason);
-            audio_log!("[audio] stage 3/4: 回退整机 sink monitor...");
-            connect_monitor_fallback(sess_rc, &topo, reason)
+            audio_log!(
+                "[audio] stage 3/4: mode=waiting（不退避整机录音；每 {}ms 重扫拓扑）",
+                WAIT_SCAN_MS
+            );
+            enter_waiting(sess_rc, reason);
+            Ok(())
         }
     };
 
     match result {
         Ok(()) => {
             let mode = with_shared(sess_rc, |s| s.mode);
-            audio_log!(
-                "[audio] stage 4/4: OK — 捕获会话已启动（mode={}），等待 process 回调产出 PCM",
-                mode.as_str()
-            );
+            if mode == CaptureMode::Waiting {
+                audio_log!(
+                    "[audio] stage 4/4: OK — 会话存活（mode=waiting，无流无声），每 {}ms 重扫拓扑等出声即绑",
+                    WAIT_SCAN_MS
+                );
+            } else {
+                audio_log!(
+                    "[audio] stage 4/4: OK — 捕获会话已启动（mode={}），等待 process 回调产出 PCM",
+                    mode.as_str()
+                );
+            }
             let _ = ack.send(Ok(()));
         }
         Err(e) => {
@@ -752,8 +799,13 @@ fn try_begin_start(sess_rc: &Rc<RefCell<Session>>, topo_rc: &Rc<RefCell<TopoStat
     }
 }
 
-/// 降级/回退到整机 sink monitor 捕获（要求 topo 已同步）。
-/// 返回 Err = 连 sink 都找不到/连不上（整个启动失败）。
+/// 整机 sink monitor 捕获（要求 topo 已同步）。
+/// 返回 Err = 连 sink 都找不到/连不上。
+/// kept: unused per user ruling 2026-11-30——"不退避始终窗口，没有声音就是没有
+/// 声音，不要录音的声音"：自动路径（boot 未匹配 / per-app 连续失败）全部改走
+/// enter_waiting，本函数不再被任何自动路径调用；实现保留仅备显式手动通道
+/// （当前 Java 面无 /wl audio monitor 子命令，不可达）。
+#[allow(dead_code)]
 fn connect_monitor_fallback(
     sess_rc: &Rc<RefCell<Session>>,
     topo: &PwTopology,
@@ -988,10 +1040,176 @@ fn connect_capture(
     Ok(())
 }
 
+// ── waiting 态（用户裁定 2026-11-30：永不自动退避整机录音）────────────
+
+/// 进入/维持 waiting：丢弃 capture 流（如有）、无 PCM、会话存活。
+/// **只允许 owner 线程调用**（boot 未匹配 / per-app 连续失败退回 / 直连竞态失败）。
+/// 后续绑定由 watchdog 的 waiting 重扫完成（~WAIT_SCAN_MS 一拍）。
+/// `fallback_reason` 键名保留（兼容既有状态解析），内容为进入等待的原因。
+fn enter_waiting(sess_rc: &Rc<RefCell<Session>>, reason: String) {
+    release_captured_stream(sess_rc);
+    with_shared(sess_rc, |s| {
+        s.mode = CaptureMode::Waiting;
+        s.target_node = 0;
+        s.target_name.clear();
+        s.linked = false;
+        s.fallback_reason = Some(reason);
+        // 本段等待起点：已在 waiting 时保留更早的时刻，waiting_since 语义
+        // 是"距离下一次成功绑定已经等了多久"
+        if s.waiting_since.is_none() {
+            s.waiting_since = Some(Instant::now());
+        }
+        s.bind_level = None;
+        s.reconnect_failures = 0;
+        s.silence_logged = false;
+        let now = Instant::now();
+        s.next_check_at = now + Duration::from_millis(WAIT_SCAN_MS);
+        s.check_backoff = Duration::from_millis(CHECK_THROTTLE_MS);
+    });
+}
+
+/// 绑定成功 INFO（改动三要求）：node/class/pid/级别/等待时长。
+/// waiting_since（若有）优先，否则从会话创建起算。
+fn log_bound_info(sess_rc: &Rc<RefCell<Session>>, m: &TieredMatch) {
+    let (waited_ms, pid) = with_shared(sess_rc, |s| {
+        let base = s.waiting_since.unwrap_or(s.start_at);
+        let waited = base.elapsed().as_millis() as u64;
+        s.waiting_since = None;
+        s.bind_level = Some(m.level.as_str().to_string());
+        s.last_scan = None;
+        (waited, s.pid)
+    });
+    audio_log!(
+        "[audio] BOUND per-app: node={} name={} class={} app.pid={} level={} waited_ms={}",
+        m.node.0, m.node.1, m.node.2, pid, m.level.as_str(), waited_ms
+    );
+}
+
+/// waiting/boot 每轮的 compact 候选摘要（进状态 JSON，Java getStatusSummary 透出）：
+/// 目标 pid/comm、候选播放节点数、前几条候选、命中级别或不命中原因。
+/// 纯函数（不打日志、不触 /proc——comm 由调用方注入）。
+fn build_scan_summary(
+    topo: &PwTopology,
+    pid: u32,
+    comm: Option<&str>,
+    matched: Option<&TieredMatch>,
+) -> String {
+    let mut cands: Vec<(&u32, &(String, u32, String, String))> = topo
+        .nodes
+        .iter()
+        .filter(|(_, (mc, _, _, _))| is_playback_stream_class(mc))
+        .collect();
+    cands.sort_by_key(|(id, _)| **id);
+    let head: Vec<String> = cands
+        .iter()
+        .take(6)
+        .map(|(id, (mc, npid, name, _))| format!("{}(pid={},{}:{})", id, npid, name, mc))
+        .collect();
+    match matched {
+        Some(m) => format!(
+            "pid={} comm={} candidates={} hit level={} node={} \"{}\"",
+            pid,
+            comm.unwrap_or("?"),
+            cands.len(),
+            m.level.as_str(),
+            m.node.0,
+            m.node.1
+        ),
+        None => {
+            let why = if pid == 0 {
+                "target pid unknown".to_string()
+            } else if cands.is_empty() {
+                "no playback stream nodes".to_string()
+            } else {
+                "no exact/tree/name match".to_string()
+            };
+            format!(
+                "pid={} comm={} candidates={} hit=none [{}] head=[{}]",
+                pid,
+                comm.unwrap_or("?"),
+                cands.len(),
+                why,
+                head.join(", ")
+            )
+        }
+    }
+}
+
+/// verbose 档每轮扫描的完整证据（改动三）：目标 pid + comm + PPid 链（现查）、
+/// 全部候选播放节点 (id, class, app pid, binary, name)、匹配/不匹配结论。
+/// 默认档整体短路（audio_log_v 判定在宏里，这里连遍历都不做）。
+fn log_scan_verbose(
+    topo: &PwTopology,
+    pid: u32,
+    comm: Option<&str>,
+    matched: Option<&TieredMatch>,
+    tag: &str,
+) {
+    if !crate::bridge::verbose_logging() {
+        return;
+    }
+    let chain = ppid_chain(pid, crate::utils::read_proc_ppid);
+    audio_log_v!(
+        "[audio] scan[{}]: target pid={} comm={} ppid-chain={}",
+        tag,
+        pid,
+        comm.unwrap_or("?"),
+        if chain.is_empty() { "-".to_string() } else { chain.iter().map(|p| p.to_string()).collect::<Vec<_>>().join("->") }
+    );
+    let mut cands: Vec<&u32> = topo
+        .nodes
+        .iter()
+        .filter(|(_, (mc, _, _, _))| is_playback_stream_class(mc))
+        .map(|(id, _)| id)
+        .collect();
+    cands.sort();
+    for id in cands {
+        let (mc, npid, name, pn) = &topo.nodes[id];
+        audio_log_v!(
+            "[audio] scan[{}]: candidate id={} class={} app.pid={} app.binary={} name={}",
+            tag, id, mc, npid, pn, name
+        );
+    }
+    match matched {
+        Some(m) => audio_log_v!(
+            "[audio] scan[{}]: conclusion=MATCH level={} node={} \"{}\"{}",
+            tag,
+            m.level.as_str(),
+            m.node.0,
+            m.node.1,
+            if m.level == MatchLevel::Name { " (降级证据：仅应用名相等)" } else { "" }
+        ),
+        None => audio_log_v!("[audio] scan[{}]: conclusion=NOMATCH", tag),
+    }
+}
+
+/// 沿 /proc PPid 上溯链（含起点），深度上限与 pid_tree_related 一致（16）。
+/// 纯函数（parent_of 注入，便于单测）；pid<=0 返回空。
+fn ppid_chain<P: Fn(u32) -> Option<u32>>(pid: u32, parent_of: P) -> Vec<u32> {
+    let mut chain = Vec::new();
+    if pid == 0 {
+        return chain;
+    }
+    chain.push(pid);
+    let mut cur = pid;
+    for _ in 0..16 {
+        match parent_of(cur) {
+            Some(p) if p != 0 && !chain.contains(&p) => {
+                chain.push(p);
+                cur = p;
+            }
+            _ => break,
+        }
+    }
+    chain
+}
+
 // ── 对外 JNI 入口（Java 线程）：只投递命令 / join，绝不碰 pw 对象 ────
 
 /// 启动音频捕获：优先 per-app 直连共享窗口应用的播放流节点；
-/// 找不到（应用没出声 / PID 未知）→ monitor-fallback 整机捕获。
+/// 找不到（应用没出声 / PID 未知）→ mode=waiting 等出声即绑
+/// （用户裁定 2026-11-30：绝不自动退避整机录音）。start 对 waiting 返回 Ok——
+/// 会话存活、watchdog 周期重扫，没有声音就是没有声音。
 /// 全程被 SESSION_LIFECYCLE 串行化（与 stop 互斥）。
 pub fn start_audio_capture(pid: u32) -> Result<(), String> {
     let _lifecycle = SESSION_LIFECYCLE
@@ -1002,7 +1220,7 @@ pub fn start_audio_capture(pid: u32) -> Result<(), String> {
     stop_locked();
 
     audio_log!(
-        "[audio] ===== start_audio_capture (per-app 优先, monitor fallback; 窗口 pid={}) =====",
+        "[audio] ===== start_audio_capture (per-app 优先; 未出声窗口 → waiting 重扫, 绝不整机录音; 窗口 pid={}) =====",
         pid
     );
 
@@ -1185,18 +1403,22 @@ pub fn get_audio_capture_status() -> String {
 
     let stage = if !s.active {
         "stopped"
+    } else if s.mode == CaptureMode::Waiting {
+        // 等待窗口应用出声：无流无 PCM，watchdog 周期重扫（用户裁定 2026-11-30）
+        "waiting"
     } else if s.capture_events == 0 {
         "linked_waiting_for_callback"
     } else {
         "streaming"
     };
-    // Java/UI 的 mode 三态：per-app / monitor-fallback / none
+    // Java/UI 的 mode 态：per-app / waiting / monitor-fallback（仅手动）/ none
     let mode = if s.active { s.mode.as_str() } else { "none" };
 
     format!(
         concat!(
             r#"{{"active":{},"stage":"{}","mode":"{}","pid":{},"#,
             r#""target_node":{},"target_name":"{}","fallback_reason":{},"#,
+            r#""last_scan":{},"bind_level":{},"#,
             r#""sink_node":{},"sink_name":"{}","stream_node":{},"linked":{},"#,
             r#""capture_events":{},"total_bytes":{},"pcm_overflow_drops":{},"#,
             r#""reconnects":{},"#,
@@ -1210,6 +1432,14 @@ pub fn get_audio_capture_status() -> String {
         s.target_name.replace('"', "'"),
         match &s.fallback_reason {
             Some(r) => format!("\"{}\"", r.replace('"', "'")),
+            None => "null".to_string(),
+        },
+        match &s.last_scan {
+            Some(t) => format!("\"{}\"", t.replace('"', "'")),
+            None => "null".to_string(),
+        },
+        match &s.bind_level {
+            Some(l) => format!("\"{}\"", l),
             None => "null".to_string(),
         },
         s.sink_node,
@@ -1235,7 +1465,10 @@ pub fn get_audio_capture_status() -> String {
 pub enum CaptureBrief {
     Idle(String),
     PerApp(String),
+    /// kept: unused per user ruling 2026-11-30（自动路径不再进 monitor，仅手动可达）
     MonitorFallback(String),
+    /// 等待窗口应用出声（无 PCM/无流，watchdog 重扫中）
+    Waiting(String),
 }
 
 pub fn audio_capture_brief() -> CaptureBrief {
@@ -1261,10 +1494,18 @@ pub fn audio_capture_brief() -> CaptureBrief {
     );
     match s.mode {
         CaptureMode::PerApp => CaptureBrief::PerApp(common),
+        // kept: unused per user ruling 2026-11-30——monitor 仅手动通道可达
         CaptureMode::MonitorFallback => CaptureBrief::MonitorFallback(match &s.fallback_reason {
             Some(r) => format!("{} reason={}", common, r),
             None => common,
         }),
+        CaptureMode::Waiting => CaptureBrief::Waiting(format!(
+            "pid {} waited={}s reason={} last_scan={}",
+            s.pid,
+            s.waiting_since.map(|w| w.elapsed().as_secs()).unwrap_or(0),
+            s.fallback_reason.as_deref().unwrap_or("?"),
+            s.last_scan.as_deref().unwrap_or("(no scan yet)")
+        )),
     }
 }
 
@@ -1330,23 +1571,28 @@ fn watchdog_tick(sess_rc: &Rc<RefCell<Session>>, topo_rc: &Rc<RefCell<TopoState>
             && shared.pid > 0
             && now.duration_since(shared.last_promotion_at) >= Duration::from_millis(PROMOTION_MS);
 
-        // 轮次触发条件（与旧 watchdog_loop 一致）：
+        // 轮次触发条件：
         // - per-app：定期重验"目标节点是否还在 / id 是否变了"。不能只靠
         //   "0 字节"判断流——PipeWire 1.4 实测：应用节点消失后 daemon 会把
         //   孤儿 capture stream 重新路由（连默认 sink monitor），process 回调
         //   继续全速投递静音数据，字节流正常但内容已不是该应用。
         //   因此无论有无数据都按周期核对；持续无数据（应用真静音）时指数
         //   退避降低轮询频率。
-        // - monitor-fallback：仅"断流（sink 变了）"或"到点尝试升级"才跑。
+        // - waiting：按固定 WAIT_SCAN_MS 节拍重扫拓扑（用户裁定 2026-11-30，
+        //   出声即绑）；不受 stalled 退避影响——waiting 本就无流、无数据。
+        // - monitor-fallback（kept: unused per user ruling 2026-11-30，仅手动
+        //   通道可达）：仅"断流（sink 变了）"或"到点尝试升级"才跑。
         let due = match shared.mode {
-            CaptureMode::PerApp => now >= shared.next_check_at,
+            CaptureMode::PerApp | CaptureMode::Waiting => now >= shared.next_check_at,
             CaptureMode::MonitorFallback => now >= shared.next_check_at && (stalled || promote_due),
         };
         if !due {
             return;
         }
 
-        if stalled {
+        if shared.mode == CaptureMode::Waiting {
+            shared.next_check_at = now + Duration::from_millis(WAIT_SCAN_MS);
+        } else if stalled {
             shared.check_backoff =
                 (shared.check_backoff * 2).min(Duration::from_millis(MAX_BACKOFF_MS));
             shared.next_check_at = now + shared.check_backoff;
@@ -1384,17 +1630,62 @@ fn watchdog_tick(sess_rc: &Rc<RefCell<Session>>, topo_rc: &Rc<RefCell<TopoState>
 
     let topo = topo_rc.borrow().topo.clone();
     match snap.mode {
-        CaptureMode::PerApp => watchdog_perapp(sess_rc, topo_rc, &topo, snap),
-        CaptureMode::MonitorFallback => watchdog_monitor(sess_rc, topo_rc, &topo, snap),
+        CaptureMode::PerApp => watchdog_perapp(sess_rc, &topo, snap),
+        // kept: unused per user ruling 2026-11-30——自动路径不再进 monitor，
+        // 派发保留给手动通道可达的会话
+        CaptureMode::MonitorFallback => watchdog_monitor(sess_rc, &topo, snap),
+        CaptureMode::Waiting => watchdog_waiting(sess_rc, &topo, snap),
+    }
+}
+
+/// waiting 态每拍：三级匹配重扫（exact→tree→name），一出现播放流节点即绑定。
+/// 无节点时保持静默（默认档零日志；verbose 档每轮一条候选摘要）。
+fn watchdog_waiting(
+    sess_rc: &Rc<RefCell<Session>>,
+    topo: &PwTopology,
+    snap: WatchdogSnapshot,
+) {
+    match waiting_scan_once(topo, snap.pid, crate::utils::read_proc_ppid, crate::utils::read_proc_comm)
+    {
+        WaitingEvent::Stay => {
+            let comm = if snap.pid > 0 { crate::utils::read_proc_comm(snap.pid) } else { None };
+            let summary = build_scan_summary(topo, snap.pid, comm.as_deref(), None);
+            log_scan_verbose(topo, snap.pid, comm.as_deref(), None, "waiting");
+            with_shared(sess_rc, |s| s.last_scan = Some(summary.clone()));
+            audio_log_v!("[audio] waiting round: {}", summary);
+        }
+        WaitingEvent::Bind(m) => {
+            let comm = if snap.pid > 0 { crate::utils::read_proc_comm(snap.pid) } else { None };
+            let summary = build_scan_summary(topo, snap.pid, comm.as_deref(), Some(&m));
+            log_scan_verbose(topo, snap.pid, comm.as_deref(), Some(&m), "waiting");
+            if m.level == MatchLevel::Name {
+                audio_log!("[audio] waiting: exact/tree 均落空，按应用名兜底绑定（降级证据）node={}", m.node.0);
+            }
+            let (node_id, node_name, _) = &m.node;
+            match connect_capture(sess_rc, CaptureMode::PerApp, *node_id, node_name, None) {
+                Ok(()) => {
+                    audio_log!("[audio] waiting → per-app: 窗口应用出声，绑定 node={}", node_id);
+                    log_bound_info(sess_rc, &m);
+                    with_shared(sess_rc, |s| s.last_scan = Some(summary));
+                }
+                Err(e) => {
+                    // 节点竞态消失等：保持 waiting，下一拍重试
+                    with_shared(sess_rc, |s| {
+                        s.last_error = Some(format!("waiting bind: {}", e));
+                        s.next_check_at = Instant::now() + Duration::from_millis(WAIT_SCAN_MS);
+                    });
+                    audio_log!("[audio] waiting bind failed: {}", e);
+                }
+            }
+        }
     }
 }
 
 /// per-app 重验（每轮都做）：应用重开流（节点 id 变了）→ 重连最新节点；
-/// 节点消失 → 计入失败，连续达阈值降级 monitor；节点还在且 id 一致 →
-/// 链路有效（无数据只是静音）。
+/// 节点消失 → 计入失败，连续达阈值退回 waiting（不再降级 monitor，裁定
+/// 2026-11-30）；节点还在且 id 一致 → 链路有效（无数据只是静音）。
 fn watchdog_perapp(
     sess_rc: &Rc<RefCell<Session>>,
-    topo_rc: &Rc<RefCell<TopoState>>,
     topo: &PwTopology,
     snap: WatchdogSnapshot,
 ) {
@@ -1413,7 +1704,7 @@ fn watchdog_perapp(
                     });
                     audio_log!("[audio] watchdog: per-app 重连成功 node={}", node_id);
                 }
-                Err(e) => note_reconnect_failure(sess_rc, topo_rc, format!("per-app reconnect: {}", e)),
+                Err(e) => note_reconnect_failure(sess_rc, format!("per-app reconnect: {}", e)),
             }
         }
         Some((_, _, _)) => {
@@ -1439,16 +1730,17 @@ fn watchdog_perapp(
         None => {
             // 应用节点消失（进程退了/流关了）→ 计入失败，达阈值降级
             audio_log!("[audio] watchdog: pid {} 播放流节点已消失", snap.pid);
-            note_reconnect_failure(sess_rc, topo_rc, "app stream node gone".to_string());
+            note_reconnect_failure(sess_rc, "app stream node gone".to_string());
         }
     }
 }
 
 /// monitor-fallback：定时探测该 pid 是否已出现应用流（应用开始出声）→ 升级
 /// 回 per-app；否则 monitor 也断流时重连 sink（sink 一般不消失，少见）。
+/// kept: unused per user ruling 2026-11-30——自动路径不再进入 monitor 模式，
+/// 本函数仅当会话被显式手动置于 monitor 时才会派发到达。
 fn watchdog_monitor(
     sess_rc: &Rc<RefCell<Session>>,
-    topo_rc: &Rc<RefCell<TopoState>>,
     topo: &PwTopology,
     snap: WatchdogSnapshot,
 ) {
@@ -1492,7 +1784,7 @@ fn watchdog_monitor(
                     &sink_name,
                     reason,
                 ) {
-                    note_reconnect_failure(sess_rc, topo_rc, format!("monitor reconnect: {}", e));
+                    note_reconnect_failure(sess_rc, format!("monitor reconnect: {}", e));
                 }
             }
             Ok(_) => {
@@ -1508,18 +1800,16 @@ fn watchdog_monitor(
                     audio_log!("[audio] watchdog: monitor sink 存活但无数据（整机静音）");
                 }
             }
-            Err(e) => note_reconnect_failure(sess_rc, topo_rc, format!("monitor enum sink: {}", e)),
+            Err(e) => note_reconnect_failure(sess_rc, format!("monitor enum sink: {}", e)),
         }
     }
 }
 
-/// per-app 重连失败计数；达 MAX_RECONNECT_FAILURES 降级 monitor-fallback。
-fn note_reconnect_failure(
-    sess_rc: &Rc<RefCell<Session>>,
-    topo_rc: &Rc<RefCell<TopoState>>,
-    err: String,
-) {
-    let (failures, should_fallback, topo_pid) = {
+/// per-app 重连失败计数；达 MAX_RECONNECT_FAILURES 退回 waiting。
+/// 用户裁定 2026-11-30：不再降级 monitor-fallback——应用退出/断流后就安静等待，
+/// 应用重新出声由 waiting 重扫自动绑定，绝不录整机的声音。
+fn note_reconnect_failure(sess_rc: &Rc<RefCell<Session>>, err: String) {
+    let (failures, should_wait, wait_pid) = {
         let (shared, quit) = {
             let sess = sess_rc.borrow();
             (sess.shared.clone(), sess.quit)
@@ -1542,32 +1832,15 @@ fn note_reconnect_failure(
         MAX_RECONNECT_FAILURES,
         err
     );
-    if !should_fallback {
+    if !should_wait {
         return;
     }
-    // 降级：连当前 sink（常驻 registry 实时拓扑 = 旧实现的"重新枚举"，
-    // 且 global_remove 保证失败目标不会残留）。
-    let topo = topo_rc.borrow().topo.clone();
-    let reason = format!("per-app 连续失败 {} 次（最后: {}），降级整机", failures, err);
-    match connect_monitor_fallback(sess_rc, &topo, reason) {
-        Ok(()) => {
-            with_shared(sess_rc, |s| {
-                // 降级后保留 promotion 探测——应用一旦真稳定出声就升级回
-                // per-app（与旧实现一致：promotion_disabled=false）。
-                s.promotion_disabled = false;
-                s.reconnect_failures = 0;
-            });
-            audio_log!("[audio] watchdog: 已降级 monitor-fallback (pid={})", topo_pid);
-        }
-        Err(e) => {
-            with_shared(sess_rc, |s| {
-                s.last_error = Some(format!("fallback failed: {}", e));
-                // 连 sink 都没有 → 放弃后续升级，避免死循环
-                s.promotion_disabled = true;
-            });
-            audio_log!("[audio] watchdog: 降级也失败: {} — 暂停自动升级", e);
-        }
-    }
+    let reason = format!(
+        "per-app 连续失败 {} 次（最后: {}）— 退回 waiting，应用重新出声即自动绑回",
+        failures, err
+    );
+    enter_waiting(sess_rc, reason);
+    audio_log!("[audio] watchdog: 已退回 waiting (pid={})——不退避整机录音", wait_pid);
 }
 
 /// watchdog_tick/watchdog_* 共用的短临界区状态修改（避免到处手写
@@ -1724,59 +1997,92 @@ fn is_playback_stream_class(media_class: &str) -> bool {
         || (media_class.contains("Audio/Stream") && !media_class.starts_with("Stream/Output"))
 }
 
-/// 按 PID 匹配该应用的播放流节点，返回 (node_id, node_name, media_class)。
-///
-/// **v1.5.3 分级匹配（issue1 根因②）**：PipeWire 播放节点的
-/// `application.process.id` 是**实际出声的进程**——Chrome/Firefox/VSCode 是
-/// renderer/utility **子进程**的 pid，与窗口主进程 pid（SO_PEERCRED /
-/// _NET_WM_PID 拿到的）不相等，旧的精确匹配对多进程浏览器必然落空 →
-/// 整机 monitor fallback。现在两级：
-/// 1. **进程树**（主）：节点 pid == target，或沿 /proc PPid 链互为祖先/后代
-///    （深度上限 16；绝不横向扩链，同 systemd 下的无关应用不误伤，见
-///    utils::pid_tree_related）。
-/// 2. **应用名**（兜底）：/proc/<target>/comm 与节点
-///    application.process.binary / application.name 相等（大小写归一）——
-///    PPid 链断裂（容器/ptrace 改父）或跨 uid 读不到 /proc 时的最后手段。
-///
-/// 一个进程可能先后开过多条播放流（暂停/重开），节点 id 是 PipeWire 会话内
-/// 单调递增的 serial —— 同一级内取 **id 最大** 的一个即"最新一条"；
-/// 进程树命中优先于应用名命中。
-fn find_app_stream_node(topo: &PwTopology, pid: u32) -> Option<(u32, String, String)> {
-    find_app_stream_node_with(topo, pid, crate::utils::read_proc_ppid, crate::utils::read_proc_comm)
+/// 播放流匹配的证据级别（v1.5.4 恢复 v1.4.9 的精确优先，见
+/// find_app_stream_tiered 文档）。透出到日志/状态 JSON（bind_level）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MatchLevel {
+    /// 节点 application.process.id == 窗口 pid（v1.4.9 唯一判据，实测能用）
+    Exact,
+    /// /proc PPid 链祖先/后代关系（多进程浏览器子进程出声的补充通道）
+    Tree,
+    /// /proc comm == application.process.binary（最后兜底，降级证据）
+    Name,
 }
 
-/// find_app_stream_node 的纯核：/proc 读取函数注入（parent_of / comm_of），
-/// 单测用假映射，不打日志。语义与上面文档一致。
-fn find_app_stream_node_with<P, C>(
+impl MatchLevel {
+    fn as_str(self) -> &'static str {
+        match self {
+            MatchLevel::Exact => "exact",
+            MatchLevel::Tree => "tree",
+            MatchLevel::Name => "name",
+        }
+    }
+}
+
+/// 分级匹配结果：命中级别 + (node_id, node_name, media_class)。
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct TieredMatch {
+    level: MatchLevel,
+    node: (u32, String, String),
+}
+
+/// 按 PID 匹配该应用的播放流节点，返回 (node_id, node_name, media_class)。
+/// 三级判定的薄包装（级别信息丢弃）——boot/watchdog 用带级别的
+/// find_app_stream_tiered，本函数保留给只要节点的调用点。
+fn find_app_stream_node(topo: &PwTopology, pid: u32) -> Option<(u32, String, String)> {
+    find_app_stream_tiered(topo, pid, crate::utils::read_proc_ppid, crate::utils::read_proc_comm)
+        .map(|m| m.node)
+}
+
+/// **v1.5.4 三级匹配（用户裁定 2026-11-30，回归修正）**：v1.5.3 把"进程树"
+/// 提为第一级、精确 pid 相等只是树的子集——结果子进程节点（更新的 id）
+/// 抢过主进程精确命中，v1.4.8/1.4.9 实测能用的 per-app 直连反而坏了。
+/// 现在恢复 v1.4.9（0ffaa73/7c0ba57）语义为**第一级且优先**：
+/// 1. **exact**：`node_pid == target_pid`（7c0ba57 原语义，永不覆盖）；
+/// 2. **tree**（第二级，仅 exact 零候选）：/proc PPid 链互为祖先/后代
+///    （深度上限 16；绝不横向扩链，见 utils::pid_tree_related）；
+/// 3. **name**（第三级，仅 exact/tree 零候选）：comm ↔
+///    application.process.binary/name 大小写归一相等——降级证据，调用方
+///    必须 verbose 留痕。
+/// 同级内取 **id 最大**（PipeWire node id 单调递增 = 最新一条流）。
+fn find_app_stream_tiered<P, C>(
     topo: &PwTopology,
     pid: u32,
     parent_of: P,
     comm_of: C,
-) -> Option<(u32, String, String)>
+) -> Option<TieredMatch>
 where
     P: Fn(u32) -> Option<u32>,
     C: Fn(u32) -> Option<String>,
 {
     if pid == 0 {
-        return None; // PID 未知 → 无从按应用匹配
+        return None; // PID 未知 → 无从按应用匹配（waiting 兜底，绝不 monitor）
     }
     // 应用名兜底的比较目标：一次 /proc 读取，大小写归一
     let target_comm = comm_of(pid).map(|c| c.trim().to_lowercase());
 
+    let mut exact_best: Option<(u32, String, String)> = None;
     let mut tree_best: Option<(u32, String, String)> = None;
     let mut name_best: Option<(u32, String, String)> = None;
     for (id, (media_class, node_pid, name, proc_name)) in &topo.nodes {
         if !is_playback_stream_class(media_class) {
             continue;
         }
-        // 第 1 级：进程树（含精确相等）——命中即入树候选，不再看名字
+        // 第 1 级：精确 pid 相等（v1.4.9 判据）——命中即入 exact，不再看树/名
+        if *node_pid == pid {
+            if exact_best.as_ref().is_none_or(|(bid, _, _)| *bid < *id) {
+                exact_best = Some((*id, name.clone(), media_class.clone()));
+            }
+            continue;
+        }
+        // 第 2 级：进程树（不含相等——上一分支已收）
         if *node_pid != 0 && crate::utils::pid_tree_related(*node_pid, pid, &parent_of) {
             if tree_best.as_ref().is_none_or(|(bid, _, _)| *bid < *id) {
                 tree_best = Some((*id, name.clone(), media_class.clone()));
             }
             continue;
         }
-        // 第 2 级：应用名（大小写归一；空名不参与）
+        // 第 3 级：应用名（大小写归一；空名不参与）
         if let Some(tc) = &target_comm {
             if !proc_name.is_empty() && proc_name.to_lowercase() == *tc {
                 if name_best.as_ref().is_none_or(|(bid, _, _)| *bid < *id) {
@@ -1785,8 +2091,30 @@ where
             }
         }
     }
-    // 树命中整体压过名命中（即便名匹配到更新的节点——树证据更强）
-    tree_best.or(name_best)
+    // 证据强度排序：exact > tree > name；级别越低绝不覆盖越高的命中
+    exact_best
+        .map(|node| TieredMatch { level: MatchLevel::Exact, node })
+        .or_else(|| tree_best.map(|node| TieredMatch { level: MatchLevel::Tree, node }))
+        .or_else(|| name_best.map(|node| TieredMatch { level: MatchLevel::Name, node }))
+}
+
+/// waiting 态每拍的纯决策（可单测）：pid 未知 / 三级全落空 → Stay（继续等，
+/// 无流无 PCM 零日志）；任一命中 → Bind（owner 线程随即 connect_capture）。
+#[derive(Debug, PartialEq, Eq)]
+enum WaitingEvent {
+    Stay,
+    Bind(TieredMatch),
+}
+
+fn waiting_scan_once<P, C>(topo: &PwTopology, pid: u32, parent_of: P, comm_of: C) -> WaitingEvent
+where
+    P: Fn(u32) -> Option<u32>,
+    C: Fn(u32) -> Option<String>,
+{
+    match find_app_stream_tiered(topo, pid, parent_of, comm_of) {
+        Some(m) => WaitingEvent::Bind(m),
+        None => WaitingEvent::Stay,
+    }
 }
 
 /// 找系统默认输出 sink（monitor fallback 目标）。
@@ -1854,9 +2182,16 @@ mod tests {
         move |p| map.iter().find(|(c, _)| *c == p).map(|(_, pp)| *pp)
     }
 
-    /// 无树关系、无名字线索的纯环境（等价旧精确匹配语义）。
+    /// 无树关系、无名字线索的纯环境（等价 v1.4.9 精确匹配语义——
+    /// 注意 pid_tree_related 自反仍命中相等，但相等节点已被 exact 级先收，
+    /// 结果与 7c0ba57 的 `node_pid == pid` 过滤完全一致）。
     fn find_app_exact(topo: &PwTopology, pid: u32) -> Option<(u32, String, String)> {
-        find_app_stream_node_with(topo, pid, |_| None, |_| None)
+        find_app_stream_tiered(topo, pid, |_| None, |_| None).map(|m| m.node)
+    }
+
+    /// 带级别的三级匹配（默认无树/名线索）。
+    fn find_app_tiered(topo: &PwTopology, pid: u32) -> Option<TieredMatch> {
+        find_app_stream_tiered(topo, pid, |_| None, |_| None)
     }
 
     #[test]
@@ -1915,12 +2250,40 @@ mod tests {
         assert!(find_app_exact(&t, 1000).is_none());
     }
 
-    // ── A1 分级匹配（进程树 + 应用名，v1.5.2 issue1 根因②）────────────
+    // ── A1 分级匹配（v1.5.4 恢复 exact 优先；tree/name 降为补充级）────────
+
+    #[test]
+    fn exact_tier_wins_over_newer_tree_child() {
+        // v1.5.3 回归核心：主进程 100 有精确节点 50，子进程 101 有更新节点 90。
+        // v1.5.3 的"树整体压过一切"会抢选 90（子进程流可能已静音/非目标）→
+        // 窗口声坏。v1.5.4 恢复 7c0ba57 语义：exact 命中永不覆盖，选 50。
+        let map = [(101u32, 100u32)];
+        let t = topo(&[
+            (50, "Stream/Input/Audio", 100, "main-stream"),
+            (90, "Stream/Input/Audio", 101, "renderer-stream-newer"),
+        ]);
+        let m = find_app_stream_tiered(&t, 100, fake_parents(&map), |_| None).expect("match");
+        assert_eq!(m.level, MatchLevel::Exact);
+        assert_eq!(m.node.0, 50, "精确命中必须赢过更新的树内节点");
+    }
+
+    #[test]
+    fn exact_tier_picks_max_id_among_exact() {
+        // 同级取最新（id 最大）：多条精确 pid 的流
+        let t = topo(&[
+            (60, "Stream/Input/Audio", 1000, "a.60"),
+            (75, "Stream/Input/Audio", 1000, "a.75"),
+            (66, "Stream/Input/Audio", 1000, "a.66"),
+        ]);
+        let m = find_app_tiered(&t, 1000).expect("match");
+        assert_eq!(m.level, MatchLevel::Exact);
+        assert_eq!(m.node.0, 75);
+    }
 
     #[test]
     fn tree_match_hits_child_and_grandchild_stream_nodes() {
         // 主 100 → 子 101 → 孙 102（Chrome browser→zygote→renderer 形态）；
-        // target=100 时节点 101/102 都算该应用；同树内仍取最新（id 最大）。
+        // 无精确节点时树级兜上，同树内取最新（id 最大）。
         let map = [(101u32, 100u32), (102, 101), (100, 99)];
         let t = topo(&[
             (50, "Stream/Input/Audio", 101, "chrome-out.50"),
@@ -1928,11 +2291,15 @@ mod tests {
             (61, "Stream/Input/Audio", 102, "chrome-out.61"),
             (40, "Stream/Input/Audio", 99, "session-out.40"), // 祖先也命中
         ]);
-        let (id, _, _) = find_app_stream_node_with(&t, 100, fake_parents(&map), |_| None).expect("树命中");
-        assert_eq!(id, 62);
+        let m = find_app_stream_tiered(&t, 100, fake_parents(&map), |_| None).expect("树命中");
+        assert_eq!(m.level, MatchLevel::Tree);
+        assert_eq!(m.node.0, 62);
         // 祖先节点同样命中（target 上溯链包含 99）
         let t2 = topo(&[(40, "Stream/Input/Audio", 99, "session-out.40")]);
-        assert!(find_app_stream_node_with(&t2, 100, fake_parents(&map), |_| None).is_some());
+        assert_eq!(
+            find_app_stream_tiered(&t2, 100, fake_parents(&map), |_| None).map(|m| m.level),
+            Some(MatchLevel::Tree)
+        );
     }
 
     #[test]
@@ -1940,7 +2307,7 @@ mod tests {
         // 无关进程 500 与目标 100 同挂 systemd(900) 之下：不得互相命中
         let map = [(101u32, 100u32), (100, 900u32), (501, 500u32), (500, 900)];
         let t = topo(&[(70, "Stream/Input/Audio", 501, "firefox-renderer")]);
-        assert!(find_app_stream_node_with(&t, 100, fake_parents(&map), |_| None).is_none());
+        assert!(find_app_stream_tiered(&t, 100, fake_parents(&map), |_| None).is_none());
     }
 
     #[test]
@@ -1955,28 +2322,30 @@ mod tests {
             ],
             &["chrome", "chrome"],
         );
-        let (id, _, _) =
-            find_app_stream_node_with(&t, 100, fake_parents(&map), |p| if p == 100 { Some("chrome".to_string()) } else { None }).expect("match");
-        assert_eq!(id, 55);
+        let m = find_app_stream_tiered(&t, 100, fake_parents(&map), |p| if p == 100 { Some("chrome".to_string()) } else { None }).expect("match");
+        assert_eq!(m.node.0, 55);
+        assert_eq!(m.level, MatchLevel::Tree);
     }
 
     #[test]
     fn name_fallback_matches_case_insensitively() {
-        // PPid 链不可读（跨 uid/容器）时按 comm↔application.process.binary 兜底
+        // PPid 链不可读（跨 uid/容器）且无精确/树候选时，按 comm↔
+        // application.process.binary 兜底——级别必须是 Name（调用方留痕降级证据）
         let t = topo_np(
             &[(60, "Stream/Input/Audio", 777, "chrome-stream.60")],
             &["Chrome"],
         );
-        let (id, _, _) = find_app_stream_node_with(
+        let m = find_app_stream_tiered(
             &t,
             100,
             |_| None,
             |p| if p == 100 { Some("chrome".to_string()) } else { None },
         )
         .expect("名字兜底命中");
-        assert_eq!(id, 60);
-        // comm 读不到 → 不兜底（monitor fallback 保留）
-        assert!(find_app_stream_node_with(&t, 100, |_| None, |_| None).is_none());
+        assert_eq!(m.node.0, 60);
+        assert_eq!(m.level, MatchLevel::Name);
+        // comm 读不到 → 不兜底（进 waiting，绝不 monitor——用户裁定 2026-11-30）
+        assert!(find_app_stream_tiered(&t, 100, |_| None, |_| None).is_none());
     }
 
     #[test]
@@ -1989,10 +2358,108 @@ mod tests {
             ],
             &["chrome", "chrome", ""],
         );
-        assert!(find_app_stream_node_with(
+        assert!(find_app_stream_tiered(
             &t, 100, |_| None, |_| Some("chrome".to_string())
         )
         .is_none());
+    }
+
+    // ── waiting 状态机（用户裁定 2026-11-30：不退避整机录音）────────────
+
+    #[test]
+    fn waiting_stays_quietly_while_no_stream_node() {
+        // 长期无节点：每拍都 Stay（无流、无 PCM、会话存活），绝不产生 Bind/monitor
+        let t = topo(&[
+            (12, "Audio/Sink", 0, "alsa_output"),      // 设备不是播放流
+            (11, "Stream/Output/Audio", 1000, "cap"),  // capture 流不是目标
+        ]);
+        for round in 0..30 {
+            assert_eq!(
+                waiting_scan_once(&t, 1000, |_| None, |_| None),
+                WaitingEvent::Stay,
+                "round {} 必须保持 waiting",
+                round
+            );
+        }
+    }
+
+    #[test]
+    fn waiting_stays_when_pid_zero() {
+        // pid=0（窗口进程未知）：即便拓扑里有别人的播放流也绝不绑、绝不 monitor
+        let t = topo(&[(30, "Stream/Input/Audio", 777, "someone"), (12, "Audio/Sink", 0, "s")]);
+        assert_eq!(waiting_scan_once(&t, 0, |_| None, |_| Some("x".to_string())), WaitingEvent::Stay);
+    }
+
+    #[test]
+    fn waiting_binds_when_window_app_starts_playing() {
+        // 第一拍无节点 → Stay；应用出声（节点出现）→ 下一拍 Bind(level=Exact)
+        let empty = topo(&[]);
+        assert_eq!(waiting_scan_once(&empty, 1000, |_| None, |_| None), WaitingEvent::Stay);
+        let appeared = topo(&[(80, "Stream/Input/Audio", 1000, "app.80")]);
+        match waiting_scan_once(&appeared, 1000, |_| None, |_| None) {
+            WaitingEvent::Bind(m) => {
+                assert_eq!(m.level, MatchLevel::Exact);
+                assert_eq!(m.node.0, 80);
+            }
+            WaitingEvent::Stay => panic!("节点出现后必须绑定，不得继续 waiting"),
+        }
+    }
+
+    #[test]
+    fn waiting_binds_via_tree_child_renderer() {
+        // 多进程浏览器：窗口主进程无流、renderer 子进程有流 → 树级绑定
+        let map = [(101u32, 100u32)];
+        let t = topo(&[(70, "Stream/Input/Audio", 101, "chrome-renderer.70")]);
+        match waiting_scan_once(&t, 100, fake_parents(&map), |_| None) {
+            WaitingEvent::Bind(m) => assert_eq!(m.level, MatchLevel::Tree),
+            WaitingEvent::Stay => panic!("树内节点出现必须绑定"),
+        }
+    }
+
+    #[test]
+    fn waiting_mode_never_monitor_string() {
+        // 语义钉桩：CaptureMode 三态的对外字符串（Java 侧按这些精确匹配文案）
+        assert_eq!(CaptureMode::Waiting.as_str(), "waiting");
+        assert_eq!(CaptureMode::PerApp.as_str(), "per-app");
+        assert_eq!(CaptureMode::MonitorFallback.as_str(), "monitor-fallback");
+        assert_eq!(AudioCaptureState::new(42).mode, CaptureMode::Waiting);
+    }
+
+    // ── 候选摘要与 PPid 链（改动三：debug 可诊断"为什么没绑上"）──────────
+
+    #[test]
+    fn scan_summary_reports_candidates_and_conclusion() {
+        let t = topo(&[
+            (12, "Audio/Sink", 0, "alsa_output"),
+            (30, "Stream/Input/Audio", 777, "other.30"),
+            (31, "Stream/Input/Audio", 778, "other.31"),
+        ]);
+        let s = build_scan_summary(&t, 1000, Some("chrome"), None);
+        assert!(s.contains("pid=1000"), "{s}");
+        assert!(s.contains("comm=chrome"), "{s}");
+        assert!(s.contains("candidates=2"), "只数播放流: {s}");
+        assert!(s.contains("hit=none"), "{s}");
+        assert!(s.contains("no exact/tree/name match"), "{s}");
+        // 命中时级别透出
+        let m = find_app_tiered(&topo(&[(40, "Stream/Input/Audio", 1000, "hit.40")]), 1000).unwrap();
+        let s2 = build_scan_summary(&t, 1000, Some("chrome"), Some(&m));
+        assert!(s2.contains("hit level=exact") && s2.contains("node=40"), "{s2}");
+        // pid=0 的可读原因
+        let s3 = build_scan_summary(&t, 0, None, None);
+        assert!(s3.contains("target pid unknown"), "{s3}");
+    }
+
+    #[test]
+    fn ppid_chain_walks_up_and_guards_cycles() {
+        let map = [(101u32, 100u32), (100, 99), (99, 1)];
+        let c = ppid_chain(101, fake_parents(&map));
+        assert_eq!(c, vec![101, 100, 99, 1]);
+        // 回环防护：a→b→a
+        let cyc = [(7u32, 8u32), (8, 7)];
+        let c2 = ppid_chain(7, fake_parents(&cyc));
+        assert_eq!(c2, vec![7, 8], "链上重复即止");
+        // pid=0 → 空
+        assert!(ppid_chain(0, |_| Some(1)).is_empty());
     }
 
     /// 回归护栏：共享状态不得再容纳 pw 对象（崩溃根因的编译期检查——
@@ -2126,9 +2593,11 @@ mod repro_tests {
     /// 端到端 live 验证（本机 PipeWire）：
     /// paplay 起一条真实播放流 → start_audio_capture(该 pid) →
     /// 断言 mode=per-app 且 process 回调产出 PCM 字节；再验证未知 pid
-    /// 走 monitor-fallback。paplay 不存在时跳过（不误报）。
+    /// **进 waiting 且绝不进 monitor**（用户裁定 2026-11-30）。
+    /// paplay 不存在时跳过（不误报）。
     ///
     /// 注意：验证的是"捕获管道拿到该应用流的字节"，不代表任何人听到了声音。
+    /// 跑法：cargo test -- --ignored --test-threads=1 per_app_capture_live_e2e
     #[test]
     #[ignore = "需要运行中的 PipeWire 守护 + paplay"]
     fn per_app_capture_live_e2e() {
@@ -2196,23 +2665,26 @@ mod repro_tests {
             "捕获中 mode 应稳定为 per-app: {status1}"
         );
 
-        // 未知 pid → monitor-fallback（本环境有 sink）
+        // 未知 pid → waiting（用户裁定 2026-11-30：绝不进 monitor 录整机）
         let bogus = u32::MAX;
-        start_audio_capture(bogus).expect("start fallback capture");
+        start_audio_capture(bogus).expect("start waiting capture");
         let status2 = get_audio_capture_status();
-        eprintln!("status@fallback: {status2}");
+        eprintln!("status@waiting: {status2}");
         stop_audio_capture();
         assert!(
-            status2.contains(r#""mode":"monitor-fallback""#) && status2.contains("fallback_reason"),
-            "未知 pid 应降级 monitor-fallback 并带 reason: {status2}"
+            status2.contains(r#""mode":"waiting""#) && status2.contains("fallback_reason")
+                && !status2.contains(r#""mode":"monitor-fallback""#),
+            "未知 pid 应进 waiting（带 reason），绝不允许 monitor-fallback: {status2}"
         );
     }
 
     /// watchdog 生命周期 live 验证（本机 PipeWire，全程 ~40s）：
     /// 1. per-app 捕获有数据；
-    /// 2. 杀掉应用 → 节点消失 → 连续失败后自动降级 monitor-fallback（带 reason）；
+    /// 2. 杀掉应用 → 节点消失 → 连续失败后自动退回 waiting（带 reason，
+    ///    绝不进 monitor——用户裁定 2026-11-30）；
     /// 3. 会话启动时应用还没有节点（sh sleep→exec paplay，pid 不变）→
-    ///    启动即 monitor-fallback，节点出现后 watchdog 自动升级回 per-app。
+    ///    启动即 waiting，节点出现后 watchdog 自动绑定 per-app。
+    /// 跑法：cargo test -- --ignored --test-threads=1 watchdog_fallback_promotion_live
     #[test]
     #[ignore = "需要运行中的 PipeWire 守护 + paplay；全程约 40s"]
     fn watchdog_fallback_promotion_live() {
@@ -2256,7 +2728,7 @@ mod repro_tests {
         }
         eprintln!("[test] stage1 per-app streaming OK");
 
-        // ── 2. 应用消失 → 自动降级 monitor-fallback ───────────
+        // ── 2. 应用消失 → 自动退回 waiting（不再 monitor，裁定 2026-11-30）─
         let _ = child.kill();
         let _ = child.wait();
         let deadline = std::time::Instant::now() + Duration::from_secs(20);
@@ -2265,6 +2737,9 @@ mod repro_tests {
             let st = get_audio_capture_status();
             eprintln!("[test] stage2 poll: {st}");
             if st.contains(r#""mode":"monitor-fallback""#) {
+                panic!("绝不允许自动进 monitor-fallback（录整机）: {st}");
+            }
+            if st.contains(r#""mode":"waiting""#) {
                 degraded = st;
                 break;
             }
@@ -2272,14 +2747,14 @@ mod repro_tests {
         }
         assert!(
             !degraded.is_empty() && degraded.contains("fallback_reason"),
-            "应用消失后应降级 monitor-fallback（带 reason）: {degraded}"
+            "应用消失后应退回 waiting（带 reason）: {degraded}"
         );
-        eprintln!("[test] stage2 degraded OK: {degraded}");
+        eprintln!("[test] stage2 degraded-to-waiting OK: {degraded}");
 
-        // ── 3. 节点后到 → watchdog 自动升级回 per-app ─────────
+        // ── 3. 节点后到 → waiting 自动绑定 per-app ─────────────
         stop_audio_capture();
         // sh 先 sleep 再起 paplay（exec 不换 pid）：捕获会话启动时该 pid
-        // 必然还没有播放流节点 → 先 monitor-fallback，节点出现后升级。
+        // 必然还没有播放流节点 → 启动即 waiting，节点出现后 watchdog 绑定。
         let mut child2 = std::process::Command::new("sh")
             .arg("-c")
             .arg("sleep 2; exec paplay -r \"$1\"")
@@ -2296,6 +2771,14 @@ mod repro_tests {
         start_audio_capture(pid2).expect("start2");
         let st2 = get_audio_capture_status();
         eprintln!("[test] stage3 start status: {st2}");
+        // 竞态说明：core.done 可能要 ~2s，而 sh sleep 2 后 exec paplay（pid 不变），
+        // boot 扫描时节点可能恰好已出现 → 直接 per-app 也是合法路径（exact 绑定）。
+        // 本阶段钉死的不变量：绝不进 monitor-fallback；若还没绑上则必须是 waiting。
+        assert!(
+            !st2.contains(r#""mode":"monitor-fallback""#)
+                && (st2.contains(r#""mode":"per-app""#) || st2.contains(r#""mode":"waiting""#)),
+            "启动只允许 per-app（已出声）或 waiting（等出声），裁定 2026-11-30: {st2}"
+        );
         let deadline = std::time::Instant::now() + Duration::from_secs(25);
         let mut promoted = String::new();
         while std::time::Instant::now() < deadline {

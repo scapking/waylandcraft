@@ -20,7 +20,10 @@ pub fn get_audio_capture_status() -> String {
 pub enum CaptureBrief {
     Idle(String),
     PerApp(String),
+    /// kept: unused per user ruling 2026-11-30（与 audio_capture.rs 同名变体对齐）
     MonitorFallback(String),
+    /// 等待窗口应用出声（与 audio_capture.rs 同名变体对齐，match 穷尽性）
+    Waiting(String),
 }
 
 pub fn audio_capture_brief() -> CaptureBrief {

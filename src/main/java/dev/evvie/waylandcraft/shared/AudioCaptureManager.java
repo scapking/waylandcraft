@@ -25,15 +25,18 @@ import net.minecraft.client.Minecraft;
  * 1. start(handle, title, appId)：解析窗口所属进程 PID（SO_PEERCRED /
  *    X11 _NET_WM_PID），交给 native。native 优先按 PID 直连该应用自己的
  *    PipeWire 播放流节点捕获（mode=per-app，"只要窗口的声音"）；应用没有
- *    播放流节点或 PID 未知时降级整机 sink monitor（mode=monitor-fallback，
- *    声音是整机会话）；两者都不行才算启动失败。
+ *    播放流节点或 PID 未知时进入 mode=waiting——无 PCM、无捕获流、会话存活，
+ *    native watchdog 每 ~1s 重扫拓扑，窗口应用一出声立即绑定（"不退避始终
+ *    窗口，没有声音就是没有声音，不要录音的声音"——用户裁定 2026-11-30，
+ *    整机 monitor 自动降级路径已移除，仅手动通道保留）。start 对 waiting
+ *    同样返回成功（会话已就绪）。
  * 2. tick()：周期 poll native 累积的 PCM，分包成 SharedWindowAudioPayload
- *    发送；并周期同步 native 状态 JSON（watchdog 可能随时重连/降级/升级，
+ *    发送；并周期同步 native 状态 JSON（watchdog 可能随时重连/退等/绑定，
  *    mode 会变）。
  * 3. stop()：停止 native 捕获。
  *
  * 实际捕获模式/目标节点以 native 状态 JSON 为准（audio_capture.rs），
- * getStatusSummary 透出 mode / target node / fallback reason。
+ * getStatusSummary 透出 mode / target node / reason / 最近候选扫描摘要。
  */
 public class AudioCaptureManager {
 	
@@ -72,11 +75,14 @@ public class AudioCaptureManager {
 	private volatile long startedAt = 0;          // 捕获启动时间戳
 
 	// native 捕获模式（audio_capture.rs 状态 JSON 透出；watchdog 会动态改）：
-	// mode = per-app | monitor-fallback | none，per-app 时显示选中的 node.name
+	// mode = per-app | waiting | monitor-fallback（仅手动通道） | none，
+	// per-app 时显示选中的 node.name；waiting 时显示最近候选扫描摘要
 	private volatile String nativeMode = "none";
 	private volatile int nativeTargetNode = 0;
 	private volatile String nativeTargetName = "";
 	private volatile String nativeFallbackReason = null;
+	// waiting 每轮重扫的候选摘要（native last_scan：pid/comm/候选数/命中结论）
+	private volatile String nativeLastScan = null;
 	private volatile long lastNativeSync = 0;
 
 	/** native 状态同步节流（per-app/monitor 切换要能在 /wl audio status 看到） */
@@ -100,14 +106,14 @@ public class AudioCaptureManager {
 		}
 		
 		// ⑦ per-app 捕获下 pid 是捕获目标本身（native 按 pid 直连该应用的
-		// PipeWire 播放流节点）。PID 解析失败不再放弃启动：native 会以
-		// pid=0 走 monitor-fallback 整机捕获（此前"没声音"的根因之一），
-		// 但声音内容退化为整机会话——mode 会如实透出。
+		// PipeWire 播放流节点）。PID 解析失败不放弃启动：native 以 pid=0 进入
+		// waiting——会话存活但无从匹配绑定（pid 未知），没有声音就是没有
+		// 声音，绝不录整机（用户裁定 2026-11-30）。
 		int pid = findPidForWindow(windowHandle, title, appId);
 		if(pid <= 0) {
-			LOGGER.warn("Audio capture: cannot resolve PID for window '{}' (appId={}) — native will use monitor fallback (sound is the whole session, not the window's app)",
+			LOGGER.info("Audio capture: cannot resolve PID for window '{}' (appId={}) — native mode=waiting (never machine-wide recording)",
 				title, appId);
-			sourceStage = "monitor(no-pid)";
+			sourceStage = "waiting(no-pid)";
 		}
 		resolvedPid = Math.max(0, pid);
 
@@ -120,12 +126,16 @@ public class AudioCaptureManager {
 			return false;
 		}
 
-		// 立即同步 native 实际选择的模式（per-app 直连成功？还是 monitor 降级？）
+		// 立即同步 native 实际选择的模式（per-app 直连成功？还是 waiting 等出声？）
 		syncNativeStatus(true);
 		if("per-app".equals(nativeMode)) {
 			LOGGER.info("Audio capture mode=per-app: direct link to app stream node {} \"{}\" (window's own audio)",
 				nativeTargetNode, nativeTargetName);
+		} else if("waiting".equals(nativeMode)) {
+			LOGGER.info("Audio capture mode=waiting (window stream not found yet — will bind when the app starts playing); scan: {}",
+				nativeLastScan);
 		} else if("monitor-fallback".equals(nativeMode)) {
+			// kept: 自动路径已不可能到达（native 裁定 2026-11-30）；万一出现即缺陷，保留 WARN 留痕
 			LOGGER.warn("Audio capture mode=monitor-fallback: machine-wide audio, not the window's app — reason: {}",
 				nativeFallbackReason);
 		}
@@ -238,6 +248,7 @@ public class AudioCaptureManager {
 		nativeTargetNode = 0;
 		nativeTargetName = "";
 		nativeFallbackReason = null;
+		nativeLastScan = null;
 		LOGGER.info("Audio capture stopped (total {} bytes, {} packets)", totalAudioBytes, sentPackets);
 	}
 
@@ -260,12 +271,15 @@ public class AudioCaptureManager {
 			nativeTargetName = strOr(o, "target_name", "");
 			nativeFallbackReason = o.has("fallback_reason") && !o.get("fallback_reason").isJsonNull()
 				? o.get("fallback_reason").getAsString() : null;
+			nativeLastScan = o.has("last_scan") && !o.get("last_scan").isJsonNull()
+				? o.get("last_scan").getAsString() : null;
 			lastNativeSync = now;
 			if(started && !nativeMode.equals(prev)) {
-				// 模式切换（watchdog 重连/降级/升级）值得单独一行日志
-				LOGGER.info("Audio capture mode changed: {} -> {} (node {} \"{}\"){}",
+				// 模式切换（watchdog 重连 / 退回 waiting / 出声绑定）值得单独一行日志
+				LOGGER.info("Audio capture mode changed: {} -> {} (node {} \"{}\"){}{}",
 					prev, nativeMode, nativeTargetNode, nativeTargetName,
-					nativeFallbackReason != null ? " reason: " + nativeFallbackReason : "");
+					nativeFallbackReason != null ? " reason: " + nativeFallbackReason : "",
+					nativeLastScan != null ? " scan: " + nativeLastScan : "");
 			}
 		} catch(Throwable t) {
 			LOGGER.debug("Audio capture: native status sync failed", t);
@@ -299,7 +313,14 @@ public class AudioCaptureManager {
 				.append(" \"").append(nativeTargetName).append("\"\n");
 		}
 		if(started && nativeFallbackReason != null) {
-			sb.append("  fallback reason: ").append(nativeFallbackReason).append("\n");
+			// waiting = "窗口应用还没出声，等出声即绑"；monitor 自动降级已移除（裁定 2026-11-30）
+			sb.append("  mode reason: ").append(nativeFallbackReason).append("\n");
+		}
+		if(started && "waiting".equals(nativeMode)) {
+			sb.append("  waiting: window stream not found yet — will bind when the app starts playing\n");
+			if(nativeLastScan != null) {
+				sb.append("  last scan: ").append(nativeLastScan).append("\n");
+			}
 		}
 		sb.append("  window: 0x").append(Long.toHexString(activeWindowHandle)).append("\n");
 		sb.append("  bytes streamed: ").append(totalAudioBytes).append("\n");
@@ -349,7 +370,8 @@ public class AudioCaptureManager {
 		// B4①（issue9 配套，native A1 契约）：先取 satellite pid——X display 锁文件是
 		// satellite 进程自己写的（native satellite.rs try_lock_display），零新 JNI。
 		// 命中 satellite 自身的 pid 不是窗口的真实音频源（per-app 直连会抓到
-		// satellite/Xwayland 自己的流或空流），一律按未知处理走 monitor-fallback。
+		// satellite/Xwayland 自己的流或空流），按未知处理进 waiting（裁定
+		// 2026-11-30 后不再 monitor-fallback）。
 		String satelliteDisplay = null;
 		if(clientMod != null && clientMod.bridge != null) {
 			try {
@@ -365,10 +387,13 @@ public class AudioCaptureManager {
 		if(clientMod != null && clientMod.bridge != null && windowHandle != 0) {
 			try {
 				int pid = clientMod.bridge.toplevelPid(windowHandle);
-				if(pid > 0 && isSatelliteSelfPid(pid, satellitePid)) {
+				// B4①r 红线（用户裁定 2026-11-30）：原生 wayland 窗口的 SO_PEERCRED
+				// 真实 pid 绝不被 satellite 自检误清零——自检仅在 comm 命中
+				// Xwayland/satellite 名单（窗口实为 X 桥接路径、旧 .so 未归零）时生效。
+				if(pid > 0 && distrustWaylandPeerPid(pid, satellitePid, readProcComm(pid))) {
 					// 旧 .so / 未升级 native 对 X 窗口仍可能回传 Xwayland/satellite pid——
 					// 不采信，落 X11 枚举拿真实应用 pid（新契约下 native 已回 0，这里不触发）
-					LOGGER.warn("Audio capture: toplevelPid({})={} is the satellite itself — not a real app pid, falling through to X11 enumeration",
+					LOGGER.warn("Audio capture: toplevelPid({})={} is the satellite itself (X-bridge comm) — not a real app pid, falling through to X11 enumeration",
 						Long.toHexString(windowHandle), pid);
 				} else if(pid > 0) {
 					sourceStage = "wayland(SO_PEERCRED)";
@@ -409,8 +434,10 @@ public class AudioCaptureManager {
 		}
 		// B4①：X11 枚举结果同样过 satellite 自检——_NET_WM_PID 指向 satellite 本体
 		// 时窗口音频源不可信（抓的是 X server 桥接进程），按未知返回 0。
+		// （X11 枚举本就是 Xwayland 桥接窗口的路径，自检在此保留；原生 wayland
+		// 窗口走上面的 B4①r 红线分支。）
 		if(isSatelliteSelfPid(best.pid, satellitePid)) {
-			LOGGER.warn("Audio capture: X11 _NET_WM_PID={} for window '{}' resolves to the satellite itself — treating as unknown (monitor fallback)",
+			LOGGER.warn("Audio capture: X11 _NET_WM_PID={} for window '{}' resolves to the satellite itself — treating as unknown (mode=waiting)",
 				best.pid, title);
 			sourceStage = "satellite(self)";
 			return 0;
@@ -426,6 +453,47 @@ public class AudioCaptureManager {
 	 */
 	static boolean isSatelliteSelfPid(int pid, int satellitePid) {
 		return satellitePid > 0 && pid == satellitePid;
+	}
+
+	/**
+	 * B4①r 红线（用户裁定 2026-11-30）纯函数（可单测）：原生 wayland 窗口的
+	 * SO_PEERCRED pid 是否应被 satellite 自检否决。否决仅当两个证据同时成立：
+	 * pid 等于 satellite pid **且** 该 pid 的 comm 命中 X 服务/桥接名单——
+	 * 即窗口实际是 Xwayland 桥接路径（旧 .so 未归零的兜底）。
+	 * 真实原生应用（comm=chrome/firefox/java/…）或 comm 读不到（无证据）时
+	 * 一律放行：**原生窗口的真实 pid 绝不因锁文件陈旧等误清零**。
+	 */
+	static boolean distrustWaylandPeerPid(int pid, int satellitePid, String comm) {
+		return isSatelliteSelfPid(pid, satellitePid) && isXserverLikeComm(comm);
+	}
+
+	/**
+	 * B4①r 纯函数（可单测）：comm 是否 X 服务/桥接进程——与 native
+	 * satellite.rs XSERVER_COMMS（"Xwayland" / 15 字符截断的 "xwayland-satell"）
+	 * 判定对齐：trim 后大小写不敏感相等或前缀命中（覆盖带架构后缀二进制）；
+	 * null/空白 → false（无证据不误伤）。
+	 */
+	static boolean isXserverLikeComm(String comm) {
+		if(comm == null) return false;
+		String c = comm.trim().toLowerCase();
+		if(c.isEmpty()) return false;
+		return c.startsWith("xwayland") || c.startsWith("xwayland-satell");
+	}
+
+	/**
+	 * B4①r：读 /proc/&lt;pid&gt;/comm 作为证据注入；非 Linux/进程已退/无权限
+	 * 读不到 → null（调用方按"无证据"处理，不误伤真实 pid）。
+	 */
+	static String readProcComm(int pid) {
+		if(pid <= 0) return null;
+		try {
+			java.nio.file.Path p = java.nio.file.Path.of("/proc/" + pid + "/comm");
+			if(!java.nio.file.Files.isRegularFile(p)) return null;
+			return java.nio.file.Files.readString(p).trim();
+		} catch(Throwable t) {
+			LOGGER.debug("Audio capture: reading /proc comm of pid {} failed", pid, t);
+			return null;
+		}
 	}
 
 	/**
