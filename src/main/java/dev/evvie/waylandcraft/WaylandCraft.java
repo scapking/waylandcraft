@@ -11,6 +11,7 @@ import java.util.stream.Stream;
 
 import org.jetbrains.annotations.Nullable;
 import org.lwjgl.glfw.GLFW;
+import org.lwjgl.glfw.GLFWErrorCallback;
 
 import com.mojang.blaze3d.platform.InputConstants;
 
@@ -484,6 +485,9 @@ public class WaylandCraft implements ClientModInitializer {
 
 	public void updateWorld(LevelExtractionContext ctx) {
 		Camera camera = ctx.camera();
+		// v1.6.2（任务3）：曲面归属缓存帧首失效——本帧内所有 render/intersect/候选
+		// 命中读同一结果（失效语义见 curvedCoreLocal 字段注释）。
+		curvedCoreTickGen++;
 		// 共享窗口 hover/交互检测：不依赖 bridge —— 手机端 viewer-only（bridge==null）
 		// 也要运行，否则 hoveredSharedDisplay 永远为 null，共享窗口交互全部失效。
 		processPointerMotion(camera);
@@ -814,12 +818,45 @@ public class WaylandCraft implements ClientModInitializer {
 
 	// ═══ v1.6.1 曲面归属（用户报障#4：同一时刻仅核心窗口呈曲面）═══
 
+	// v1.6.2（报障③性能项）：归属判定结果按**帧代际**缓存。旧实现每次调用拷贝+排序
+	// 全 displays 列表，而它被每窗 render/intersect 多处调用（每帧数十次 × 窗数 =
+	// O(N²)·常数）。现在 updateWorld 帧首递增代际、缓存过期才重算：
+	// - 同帧内 render 与 intersect（含 IME 候选命中）读**同一缓存值** → 门不再逐调用
+	//   漂移（报障①的"渲染弯了命中还走平面"类分叉从结构上杜绝）；
+	// - 归属输入（hover/capture/keyboardCaptureMode）在回调间变化 → 最多滞后 1 帧，
+	//   曲面归属是视觉语义，无感；
+	// - 选择次序语义逐值不变（capture→hover→layoutOrder 首，selectCurvedCore 原样复用）。
+	// 失效点：updateWorld 帧首（每渲染帧一次）；onClientDisconnect 清列表时同步 bump
+	// （立即丢弃对旧窗对象的引用，不等下一帧）。
+	private long curvedCoreTickGen = 0;
+	private long curvedCoreLocalGen = -1;
+	private long curvedCoreSharedGen = -1;
+	private @Nullable WindowDisplay curvedCoreLocalCached;
+	private @Nullable SharedWindowDisplay curvedCoreSharedCached;
+
+	/**
+	 * 缓存失效判定（纯函数，WaylandCraftCurvedCoreCacheTest 直测）：
+	 * 代际不一致（新帧 / displays 变更后 bump）→ 需重算；一致 → 命中。
+	 */
+	static boolean curvedCoreCacheExpired(long cachedGeneration, long currentGeneration) {
+		return cachedGeneration != currentGeneration;
+	}
+
 	/**
 	 * 本地曲面归属窗（选择次序见 WindowSurfaceGeometry.selectCurvedCore）：
 	 * 键盘捕获目标（绑定态下最近焦点窗）→ hover 焦点窗 → 布局序号 1（主窗，
 	 * layoutAltIndex 最小；未分配 -1 排最后）。纯本端视图判定，不进协议。
 	 */
 	public @Nullable WindowDisplay curvedCoreLocal() {
+		if(curvedCoreCacheExpired(curvedCoreLocalGen, curvedCoreTickGen)) {
+			curvedCoreLocalGen = curvedCoreTickGen;
+			curvedCoreLocalCached = computeCurvedCoreLocal();
+		}
+		return curvedCoreLocalCached;
+	}
+
+	/** 缓存未命中时的实际计算（原 live 实现逐字平移，选择次序零改动）。 */
+	private @Nullable WindowDisplay computeCurvedCoreLocal() {
 		WindowDisplay capture = null;
 		if(keyboardCaptureMode != KeyboardCaptureMode.NONE) {
 			WLCToplevel t = lastFocusedToplevel;
@@ -835,8 +872,12 @@ public class WaylandCraft implements ClientModInitializer {
 
 	/** 观众侧曲面归属窗：共享键盘捕获目标 → hover 共享窗 → 列表首位（序号 1）。 */
 	public @Nullable SharedWindowDisplay curvedCoreShared() {
-		return WindowSurfaceGeometry.selectCurvedCore(sharedKeyboardCapture, hoveredSharedDisplay,
-				new ArrayList<>(sharedDisplays));
+		if(curvedCoreCacheExpired(curvedCoreSharedGen, curvedCoreTickGen)) {
+			curvedCoreSharedGen = curvedCoreTickGen;
+			curvedCoreSharedCached = WindowSurfaceGeometry.selectCurvedCore(
+					sharedKeyboardCapture, hoveredSharedDisplay, sharedDisplays);
+		}
+		return curvedCoreSharedCached;
 	}
 
 	/**
@@ -910,15 +951,64 @@ public class WaylandCraft implements ClientModInitializer {
 	// 更新，宿主回读到同文本不再推回；poll 返回等于基线的文本（回声）跳过写入。
 	// 绑定门：仅 keyboardCaptureMode != NONE 时把宿主文本推给应用，未绑定不打扰。
 	// 判定逻辑全部抽成 static 纯函数，由 WaylandCraftClipboardBridgeTest 覆盖。
+	//
+	// v1.6.2（报障③-1，实测 v1.6.1 latest.log：X11 "Failed to convert selection
+	// to string" 235 次 ≈2/s，每条伴随三行 GL ERROR 块）：X11 剪贴板读是
+	// **owner-mediated 同步往返**——慢/无响应对端可在渲染线程阻塞数百 ms，且失败
+	// 走 GLFW 线程级 error callback（Java try/catch 拦不住打印）。三管齐下：
+	//  1) 所有 GLFW 剪贴板调用包进线程局部静默 callback（glfwClipboardCall，
+	//     push/pop 等价——lwjgl-glfw 3.4.1 jar 无 static push/pop，javap 实证）；
+	//  2) 连续失败退避：宿主读间隔 500ms→2s→8s 封顶（clipboardIntervalMs），
+	//     成功即复位（clipboardStreakAfter）；
+	//  3) 宿主读方向改**焦点沿触发优先**：未聚焦 MC 窗口不读（owner 往返与渲染
+	//     无关的场景直接归零），聚焦上升沿立即读并复位退避；聚焦期间保留到期
+	//     轮询兜底（持续聚焦期间外部复制不漏）。
+	// app→host 方向不变（poll 是 native epoch 判定、set 是本地 claim ownership，
+	// 均无慢速往返）。
 	static final long CLIPBOARD_POLL_INTERVAL_MS = 500;
 
+	/** 退避阶梯（宿主读间隔，ms）：streak=0 正常、每连败一轮下一档、封顶 8s。 */
+	static final long[] CLIPBOARD_BACKOFF_MS = { 500, 2000, 8000 };
+	/** 连败计数封顶（= 阶梯末档索引）。 */
+	static final long CLIPBOARD_MAX_FAIL_STREAK = CLIPBOARD_BACKOFF_MS.length - 1L;
+
 	private long lastClipboardSyncMs = 0;
+	private long lastClipboardReadMs = 0;
+	private long clipboardFailStreak = 0;
+	private boolean clipboardWasFocused = false;
+	private boolean clipboardWasBound = false;
 	private String lastHostClipboard = null;
 	private boolean clipboardBridgeWarned = false;
 
 	/** 节流判定（含时钟回拨保护：now < last 视为未到期）。 */
 	static boolean clipboardTickDue(long nowMs, long lastMs, long intervalMs) {
 		return nowMs >= lastMs && nowMs - lastMs >= intervalMs;
+	}
+
+	/**
+	 * 退避间隔纯函数：连败 streak 档的宿主读间隔；越界 streak 钳到末档（8s）。
+	 * streak ≤ 0 或越界负值 → 基准 500ms（现行为）。
+	 */
+	static long clipboardIntervalMs(long streak) {
+		if(streak >= CLIPBOARD_MAX_FAIL_STREAK) return CLIPBOARD_BACKOFF_MS[CLIPBOARD_BACKOFF_MS.length - 1];
+		if(streak < 0) return CLIPBOARD_BACKOFF_MS[0];
+		return CLIPBOARD_BACKOFF_MS[(int) streak];
+	}
+
+	/** 退避状态转移纯函数：本轮成功 → 复位 0；失败 → +1（封顶，间隔不再涨）。 */
+	static long clipboardStreakAfter(boolean success, long streak) {
+		if(success) return 0;
+		return Math.min(streak + 1, CLIPBOARD_MAX_FAIL_STREAK);
+	}
+
+	/**
+	 * 宿主读是否放行（纯函数，状态机语义锁死）：仅 MC 窗口**聚焦**时读——
+	 * X11 selection 往返与"用户此刻在看 MC"同义（绑定态下 OS 焦点恒在 MC 窗，
+	 * 失焦 = 在切桌面/其他应用，宿主→应用推送无语境）。edge 仅作复位/提前触发，
+	 * 不放宽 focused 门（未聚焦时焦点沿不可存在：edge 蕴含 focused）。
+	 */
+	static boolean clipboardHostReadAllowed(boolean focused, boolean due, boolean edge) {
+		return focused && (due || edge);
 	}
 
 	/** 应用→宿主：返回要写入 GLFW 剪贴板的文本；null = 跳过（无新内容或宿主注入回声）。 */
@@ -936,42 +1026,128 @@ public class WaylandCraft implements ClientModInitializer {
 		return hostText;
 	}
 
+	/** glfwClipboardCall 的结果：文本 + 本轮 GLFW 错误码 + 是否 Java 级异常。 */
+	record ClipboardProbe(@Nullable String text, int error, boolean threw) {
+		/** 本轮是否失败（计入退避）：GLFW 报错码或 Java 异常；"空剪贴板无错误"不算。 */
+		boolean failed() { return threw || error != GLFW.GLFW_NO_ERROR; }
+	}
+
 	/**
-	 * 客户端 tick 内的剪贴板双向同步，每 CLIPBOARD_POLL_INTERVAL_MS 一轮。
-	 * 顺序：先 poll→写宿主（更新基线），再回读宿主→推应用——同一轮内宿主
-	 * 已是应用新复制的文本，回读命中基线即被跳过，天然断环。
-	 * GLFW/JNI 异常只 WARN 一次（持续失败不应每 500ms 刷屏）。
+	 * 线程局部错误回调包裹下执行一次 GLFW 剪贴板调用（LWJGL push/pop 惯用法的
+	 * 3.4.1 等价实现——javap 实证该机 jar 的 GLFWErrorCallback 只有
+	 * create/set，无 static push/pop）。
+	 *
+	 * 原理：glfwSetErrorCallback 在 GLFW（3.3+）与 LWJGL 中是**线程局部**的，
+	 * nglfwSetErrorCallback 返回前一个回调指针；调用结束后把指针原样装回 =
+	 * pop 恢复。效果：本轮 X11 selection 失败只被我们的静默回调吞掉（转成错误码
+	 * 返回值），不再打 MC/LWJGL 全局回调的 stderr 三行 GL ERROR 块；本线程之外的
+	 * 回调（如有）不受影响。
+	 *
+	 * 纪律：cb 用完必须 free（LWJGL callback 槽泄漏会耗尽全局回调缓存）；
+	 * prev 恢复放在 finally（含异常路径）。返回值语义见 ClipboardProbe。
+	 */
+	private static ClipboardProbe glfwClipboardCall(long window, boolean read, @Nullable String text) {
+		final int[] err = { GLFW.GLFW_NO_ERROR };
+		GLFWErrorCallback cb = GLFWErrorCallback.create((e, desc) -> err[0] = e);
+		long prev;
+		try {
+			prev = GLFW.nglfwSetErrorCallback(cb.address());
+			try {
+				if(read) {
+					return new ClipboardProbe(GLFW.glfwGetClipboardString(window), err[0], false);
+				}
+				GLFW.glfwSetClipboardString(window, text);
+				return new ClipboardProbe(null, err[0], false);
+			} catch(Throwable t) {
+				// LWJGL 的"检查后抛异常"路径与 GLFW 回调路径并存（glfwFailError 在
+				// JNI 边界直接 throw）：异常与错误码都计为失败。
+				if(dev.evvie.waylandcraft.utils.WcLogging.verbose()) {
+					WaylandCraftCommon.LOGGER.info("[clipboard] glfw call threw (suppressed): {}", t.toString());
+				}
+				return new ClipboardProbe(null, err[0], true);
+			} finally {
+				GLFW.nglfwSetErrorCallback(prev);
+			}
+		} finally {
+			cb.free();
+		}
+	}
+
+	/**
+	 * 客户端 tick 内的剪贴板双向同步。顺序不变：先 poll→写宿主（更新基线），
+	 * 再回读宿主→推应用——同一轮内宿主已是应用新复制的文本，回读命中基线即被
+	 * 跳过，天然断环（防回环语义与 WaylandCraftClipboardBridgeTest 逐值保留）。
+	 * GLFW 调用全部走 glfwClipboardCall 静默包裹；失败进退避、成功/焦点沿复位；
+	 * JNI 异常仍只 WARN 一次（持续失败不刷屏）。
 	 */
 	private void tickClipboardBridge() {
 		if(bridge == null) return;
 		long now = System.currentTimeMillis();
-		if(!clipboardTickDue(now, lastClipboardSyncMs, CLIPBOARD_POLL_INTERVAL_MS)) return;
-		lastClipboardSyncMs = now;
+
+		Minecraft mc = Minecraft.getInstance();
+		// MC 26.x：blaze3d Window 的 GLFW 句柄访问器是 handle()、聚焦查询 isFocused()（javap 已验证）
+		com.mojang.blaze3d.platform.Window mcWindow = mc != null ? mc.getWindow() : null;
+		long window = mcWindow != null ? mcWindow.handle() : 0L;
+		boolean focused = mcWindow != null && mcWindow.isFocused();
+		boolean bound = keyboardCaptureMode != KeyboardCaptureMode.NONE;
+		boolean focusEdge = focused && !clipboardWasFocused;
+		boolean bindEdge = bound && !clipboardWasBound;
+		clipboardWasFocused = focused;
+		clipboardWasBound = bound;
+		if(focusEdge || bindEdge) {
+			clipboardFailStreak = 0; // 聚焦/绑定变化即复位退避（任务书：成功或窗口聚焦变化）
+		}
+
+		boolean writeDue = clipboardTickDue(now, lastClipboardSyncMs, CLIPBOARD_POLL_INTERVAL_MS);
+		boolean readDue = window != 0 && clipboardHostReadAllowed(focused,
+				clipboardTickDue(now, lastClipboardReadMs, clipboardIntervalMs(clipboardFailStreak)),
+				focusEdge || bindEdge);
+		if(!writeDue && !readDue) return;
 
 		try {
-			Minecraft mc = Minecraft.getInstance();
-			// MC 26.x：blaze3d Window 的 GLFW 句柄访问器是 handle()（javap 已验证）
-			long window = mc != null && mc.getWindow() != null ? mc.getWindow().handle() : 0L;
+			boolean roundFailed = false;
+			// 退避只跟随**真实发起过 GLFW 调用**的轮次：写方向无内容（poll=null）
+			// 的 500ms 轮次不得复位 streak——否则读方向永远退不了避（无调用轮每
+			// 500ms 把计数清零）。
+			boolean attempted = false;
 
 			// 应用 → 宿主：MC 聊天框 Ctrl+V 可直接粘贴应用复制的内容
-			String apply = appClipboardToApply(bridge.clipboardPoll(), lastHostClipboard);
-			if(apply != null && window != 0) {
-				GLFW.glfwSetClipboardString(window, apply);
-				// 基线同步更新：宿主剪贴板此刻就是 apply，阻止下面回读把它推回应用
-				lastHostClipboard = apply;
+			if(writeDue) {
+				lastClipboardSyncMs = now;
+				String apply = appClipboardToApply(bridge.clipboardPoll(), lastHostClipboard);
+				if(apply != null && window != 0) {
+					ClipboardProbe res = glfwClipboardCall(window, false, apply);
+					attempted = true;
+					roundFailed |= res.failed();
+					// 基线同步更新：宿主剪贴板此刻就是 apply，阻止下面回读把它推回应用
+					lastHostClipboard = apply;
+				}
 			}
 
-			// 宿主 → 应用：仅键盘绑定中推送
-			if(window != 0) {
-				String push = hostClipboardToPush(GLFW.glfwGetClipboardString(window),
-					lastHostClipboard, keyboardCaptureMode != KeyboardCaptureMode.NONE);
+			// 宿主 → 应用：仅聚焦时读（owner 往返门），绑定中推送（防回环语义不变）
+			if(readDue) {
+				lastClipboardReadMs = now;
+				ClipboardProbe res = glfwClipboardCall(window, true, null);
+				attempted = true;
+				roundFailed |= res.failed();
+				String push = hostClipboardToPush(res.text(), lastHostClipboard, bound);
 				if(push != null) {
 					// 无论投递与否（无焦点时 native 已缓存待补发）都推进基线，避免重复推
 					bridge.clipboardPasteToFocus(push);
 					lastHostClipboard = push;
 				}
 			}
+
+			if(attempted) {
+				clipboardFailStreak = clipboardStreakAfter(!roundFailed, clipboardFailStreak);
+				if(roundFailed && clipboardFailStreak == 1 && !clipboardBridgeWarned) {
+					clipboardBridgeWarned = true;
+					WaylandCraftCommon.LOGGER.warn("[waylandcraft] clipboard bridge GLFW failures detected — host reads back off to {}ms and error output suppressed (further notices muted)",
+							clipboardIntervalMs(clipboardFailStreak));
+				}
+			}
 		} catch (Throwable t) {
+			clipboardFailStreak = clipboardStreakAfter(false, clipboardFailStreak);
 			if(!clipboardBridgeWarned) {
 				clipboardBridgeWarned = true;
 				WaylandCraftCommon.LOGGER.warn("[waylandcraft] clipboard bridge failed (further failures muted): {}", t.toString());
@@ -1244,6 +1420,9 @@ public class WaylandCraft implements ClientModInitializer {
 		// ⑩ 摆位记忆落盘必须在 displays.clear() 之前（位置数据就存在 display 上）
 		saveAllLocalPlacements();
 		displays.clear();
+		// v1.6.2（任务3）：列表已清 → 立即失效曲面归属缓存，不再吊住旧 WindowDisplay
+		// 引用（内存卫生：断线到下次进世界之间可能没有任何 updateWorld 帧）。
+		curvedCoreTickGen++;
 		dev.evvie.waylandcraft.utils.ShutdownTrace.stage(11, "摆位已落盘、本地 displays 已清");
 		// P1-2：断线必须彻底退出键盘/指针捕获。旧实现只清 displays——
 		// keyboardCaptureMode/sharedKeyboardCapture/sharedPointerCapture/hovered* 全部残留，

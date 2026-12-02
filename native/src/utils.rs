@@ -89,9 +89,13 @@ pub fn truncate_chars(s: &str, max: usize) -> String {
 }
 
 pub fn get_time() -> u32 {
+    // v1.6.2：系统时钟被改到 epoch 之前（NTP/手工）时 duration_since 返回
+    // Err——此函数是全 crate 日志时间戳/节流的公共底座，旧版 .unwrap() 会让
+    // 任何一条日志调用 panic=abort。取 0 兜底（时钟回拨期间节流窗短暂失真，
+    // 远好于全宿主崩溃）。
     let time: u128 = SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .unwrap()
+        .unwrap_or_default()
         .as_millis();
     time as u32
 }

@@ -15,8 +15,9 @@ import dev.evvie.waylandcraft.bridge.WLCSurface;
 import dev.evvie.waylandcraft.bridge.WLCToplevel;
 import dev.evvie.waylandcraft.ime.ImeCandidateLayout.Frame;
 import dev.evvie.waylandcraft.ime.ImeCandidateLayout.Rect;
-import dev.evvie.waylandcraft.math.WorldPlane;
 import dev.evvie.waylandcraft.render.RenderUtils;
+import dev.evvie.waylandcraft.render.WindowFramebuffer;
+import dev.evvie.waylandcraft.render.WindowSurfaceGeometry;
 import net.fabricmc.fabric.api.client.rendering.v1.level.LevelRenderContext;
 import net.minecraft.client.Camera;
 import net.minecraft.client.Minecraft;
@@ -189,26 +190,48 @@ public final class ImeCandidateWorld {
 		if(!ImeCandidateOverlay.ensureWorldTexture(f)) return; // 纹理未就绪，本帧跳过
 		Identifier texture = ImeCandidateOverlay.worldTextureId();
 
-		// 与 WindowDisplay.render 同一套几何：顶点相对 origin，pose 平移到
-		// origin-camera。localX/localY 已含 pixelScale*viewScale → 帧像素 1:1
-		// 窗口像素，窗口缩放/距离观感自动联动。
-		Vec3 localX = d.localX();
-		Vec3 localY = d.localY();
 		Vec3 cameraPos = ctx.levelState().cameraRenderState.pos;
 		Vec3 originRel = d.origin().subtract(cameraPos);
-		Vec3 lift = d.normal().scale(LIFT_BLOCKS); // 法线朝相机侧（锚定语义），防与窗口内容 z-fight
-
-		Vec3 tl = localX.scale(r.x()).add(localY.scale(r.y())).add(lift);
-		Vec3 bl = tl.add(localY.scale(r.h()));
-		Vec3 br = bl.add(localX.scale(r.w()));
-		Vec3 tr = tl.add(localX.scale(r.w()));
-
 		PoseStack poseStack = ctx.poseStack();
 		poseStack.pushPose();
 		poseStack.translate(originRel.x, originRel.y, originRel.z);
 		// cutout=false（translucent 混合，保留 cairo 圆角/半透背景）；
 		// flipV=false：shm 行序（左上原点）与 NativeImage/Instance 的 tl→v=0
 		// 约定一致（同 ImeCandidateOverlay.extract 的 GUI blit 语义）。
+
+		// v1.6.2（报障①方案 B）：锚定窗曲面激活时，候选 quad 经与窗口内容**同一
+		// 圆柱映射**铺到弧面（子弧带 + 沿局部面法线向观看者抬升）——旧实现把候选
+		// 钉在窗口平面上，而内容在弧上：弧矢高（Chrome 级宽度 45° 弧 ~0.4-0.8 方块）
+		// 远超 LIFT 0.02，候选悬浮错位/被弧面边缘深度遮挡，且看不见的候选吞点击。
+		// rect 语义不变（展开系平面局部 px），只是渲染参数化：候选越出 buffer 范围
+		// （下方回退锚 v1>1 等）沿圆柱延伸面外推，与窗口边缘连续。
+		// 弧未激活/无缓冲 → flat 分支逐值走旧路径（红线：/wl screen 0 下与 HEAD 一致）。
+		WindowSurfaceGeometry.ArcFrame arc = d.arcFrameOriginRelative();
+		WindowFramebuffer fb = arc != null ? d.window.framebuffer : null;
+		ImeCandidateLayout.ArcBox box = null;
+		if(arc != null && fb != null) {
+			box = ImeCandidateLayout.rectToArcBox(r,
+					d.window.geometry.x(), d.window.geometry.y(),
+					fb.getXOff(), fb.getYOff(), fb.getWidth(), fb.getHeight());
+		}
+		if(arc != null && box != null) {
+			RenderUtils.renderWindowTextureArcBox(texture, poseStack, ctx.submitNodeCollector(), false, false,
+					arc, box.u0(), box.u1(), box.v0(), box.v1(), LIFT_BLOCKS);
+			poseStack.popPose();
+			return;
+		}
+
+		// 与 WindowDisplay.render 同一套几何：顶点相对 origin，pose 平移到
+		// origin-camera。localX/localY 已含 pixelScale*viewScale → 帧像素 1:1
+		// 窗口像素，窗口缩放/距离观感自动联动。
+		Vec3 localX = d.localX();
+		Vec3 localY = d.localY();
+		Vec3 lift = d.normal().scale(LIFT_BLOCKS); // 法线朝相机侧（锚定语义），防与窗口内容 z-fight
+
+		Vec3 tl = localX.scale(r.x()).add(localY.scale(r.y())).add(lift);
+		Vec3 bl = tl.add(localY.scale(r.h()));
+		Vec3 br = bl.add(localX.scale(r.w()));
+		Vec3 tr = tl.add(localX.scale(r.w()));
 		RenderUtils.renderWindowTexture(texture, poseStack, ctx.submitNodeCollector(), false, false, tl, bl, br, tr);
 		poseStack.popPose();
 	}
@@ -290,6 +313,8 @@ public final class ImeCandidateWorld {
 			SurfaceGeometry g = d.window.geometry;
 			// v1.6.1：pointerCapture.x/y 是注入（逻辑）px（v1.5.5 起钳制/注入同口径），
 			// 回平面必须经同一逆变换 ×inputScale——与 surfaceLocalToPlaneLocal 合同一致。
+			// 展开系核对（v1.6.2）：pointerCapture 坐标与候选 rect 同为展开系平面 px，
+			// 弧只是视图参数化（u 线性于弧长），J 模式换算与弧一致、无需改动。
 			return ImeCandidateLayout.surfaceLocalToPlaneLocal(
 					wlc.pointerCapture.x, wlc.pointerCapture.y, s.xSubpos, s.ySubpos, g.x(), g.y(),
 					s.inputScale());
@@ -298,10 +323,13 @@ public final class ImeCandidateWorld {
 		if(mc.gameRenderer == null) return null;
 		Camera camera = mc.gameRenderer.getMainCamera();
 		if(camera == null) return null;
-		WorldPlane.Intersection hit = d.getPlane().intersect(
-				camera.position(), new Vec3(camera.forwardVector()));
-		if(hit == null) return null;
-		return new double[] { hit.local().x, hit.local().y };
+		// v1.6.2（报障①）：G 模式改走窗口自己的 intersect 弧链（intersectUnwrappedLocal
+		// = intersectCurved 同款 hitArc→展开系还原，弧外/角度 0/无缓冲回落平面）——
+		// 候选 quad 现按同一圆柱参数化渲染，命中必须同系换算；旧的纯平面 ray 在曲面
+		// 下与渲染分叉（点击落点与所见候选错位）。flat 时逐值等价旧实现（红线）。
+		Vec3 local = d.intersectUnwrappedLocal(camera.position(), new Vec3(camera.forwardVector()));
+		if(local == null) return null;
+		return new double[] { local.x, local.y };
 	}
 
 	// ══════════════════════════════ 观测 / 诊断 ══════════════════════════════

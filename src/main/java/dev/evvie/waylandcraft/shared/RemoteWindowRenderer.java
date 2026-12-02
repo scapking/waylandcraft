@@ -76,17 +76,39 @@ public class RemoteWindowRenderer {
 	/** 每窗口解码结果队列（容量 DECODED_QUEUE_CAPACITY，满则丢最旧） */
 	private final Map<Long, ArrayDeque<DecodedFrame>> decodedByWindow = new ConcurrentHashMap<>();
 	private static final int DECODED_QUEUE_CAPACITY = 3;
+	/**
+	 * P2#14（v1.6.2）：decoded 队列的**字节**预算。旧实现只按条数封顶（3×N 窗），
+	 * 无字节账：64 条流 × 3 × 单帧上限 ~71MB ≈ 理论 13.6GB int[] 驻留。现在入队
+	 * 记字节、超预算跨窗丢全局最旧帧（pickEvictionIndex 纯函数），出队/注销同步扣账。
+	 * 256MB ≈ 单帧上限的 3.5 倍 / 1080p 帧（8MB）的 32 倍——多窗短队列场景宽松，
+	 * 巨帧轰炸场景有界。
+	 */
+	static final long DECODED_BYTES_CAP = 256L * 1024 * 1024;
+	private final java.util.concurrent.atomic.AtomicLong totalDecodedBytes = new java.util.concurrent.atomic.AtomicLong();
 	// ⑧ v1.4.8：单窗口缓冲上限不再是固定 48MB——那会把自适应深度（14–32s）
 	// 在高码率下钳回浅缓冲（超限丢最旧=缓冲变浅=更卡，自伤）。现在由
 	// SharePlayoutController.videoBufferCapBytes(目标深度, 实测码率EMA) 动态计算，
 	// 另设全局总额上限（VIDEO_TOTAL_CAP_BYTES）拒绝 OOM。
 	/**
-	 * P1-7：单边像素上限（16384 = GL_MAX_TEXTURE_SIZE 的常见天花板）与总像素上限
-	 * （16384²）。JPEG 头可以声称任意尺寸：1KB 恶意文件解出 40000×40000，
-	 * getRGB/NativeImage 分配即 OOM。解码出尺寸后、分配像素数组前先校验。
+	 * P1-7（v1.6.2 审计收紧）：解码尺寸守卫。JPEG 头可以声称任意尺寸：1KB 恶意
+	 * 文件解出超大图，getRGB/NativeImage 分配即 OOM。解码出尺寸后、分配像素数组
+	 * 前先校验。
+	 *
+	 * 旧档（单边 16384 / 总 16384²=268M px）与中继 SharedWindowFrameRelay.
+	 * MAX_FRAME_DIM=8192 不同步，形同虚设：8192×8192~16384² 区间的炸弹照样通过，
+	 * 16384² 单帧 int[]≈1.07GB + 纹理 1GB = viewer OOM。
+	 *
+	 * 收紧（取舍论证）：
+	 * - 单边 ≤8192：**对齐中继闸门**（协议上不可能有更大声明尺寸通过 relay，本地
+	 *   门只应更早拒绝，不应比 relay 宽松）。
+	 * - 总像素 ≤17,700,000（≈ 2×4096×2160）：既挡 8192×8192（67M）这类面积炸弹，
+	 *   又放过真实大屏——5K 显示器 5120×2880（14.7M）与 4096×4096 方窗（16.8M）
+	 *   仍放行（保留既有 GuardTest 的 5120×2880 断言，5K 屏是真实用户场景；
+	 *   单帧 int[] 上限 ≈71MB，旧档 1GB 的 1/14）。
+	 *   若取更严的 8.85M（1×4096×2160）会误杀 5K 共享，故不取。
 	 */
-	static final int MAX_DECODED_DIMENSION = 16384;
-	static final long MAX_DECODED_PIXELS = 16384L * 16384L;
+	static final int MAX_DECODED_DIMENSION = 8192;
+	static final long MAX_DECODED_PIXELS = 17_700_000L;
 	/**
 	 * P1-7：活跃 playout 流的全局上限（= 每 viewer 接受的"不同 windowHandle"上限）。
 	 * 恶意/异常服务端可用海量 handle 撑爆 streamsByWindow（每条流含环形队列，
@@ -323,19 +345,84 @@ public class RemoteWindowRenderer {
 		return (long) width * (long) height <= MAX_DECODED_PIXELS;
 	}
 
+	/** 解码帧的堆内字节（int[] 像素主体；对象头/元数据忽略不计）。 */
+	private static long decodedFrameBytes(DecodedFrame f) {
+		return (long) f.argbPixels.length * 4L;
+	}
+
 	/**
 	 * 把解码结果放入该窗口的结果队列；窗口已注销/重建则丢弃。
 	 * 队列满（容量 DECODED_QUEUE_CAPACITY）时丢最旧帧。
+	 * P2#14（v1.6.2）：条数上限之外加全局**字节**预算——入队记账，超限跨窗丢
+	 * 全局最旧帧（各队列头中 captureTs 最小者），直到回到预算内或全部清空。
 	 */
 	private void offerDecoded(BufferedStream stream, DecodedFrame frame) {
 		if(streamsByWindow.get(stream.windowHandle) != stream) return;
-		
+
 		ArrayDeque<DecodedFrame> queue = decodedByWindow.computeIfAbsent(stream.windowHandle, h -> new ArrayDeque<>());
 		synchronized(queue) {
-			if(queue.size() >= DECODED_QUEUE_CAPACITY) {
-				queue.poll(); // 丢最旧
+			while(queue.size() >= DECODED_QUEUE_CAPACITY) {
+				DecodedFrame oldest = queue.poll(); // 丢最旧
+				if(oldest != null) totalDecodedBytes.addAndGet(-decodedFrameBytes(oldest));
 			}
 			queue.offer(frame);
+			totalDecodedBytes.addAndGet(decodedFrameBytes(frame));
+		}
+		while(totalDecodedBytes.get() > DECODED_BYTES_CAP) {
+			DecodedFrame victim = evictGlobalOldestDecoded();
+			if(victim == null) break; // 全部队列已空（单帧即超预算的极端档：尺寸门已封顶，放行）
+			totalDecodedBytes.addAndGet(-decodedFrameBytes(victim));
+		}
+	}
+
+	/**
+	 * P2#14 跨窗逐出：各队列头中 captureTs 最早的帧。选靶逻辑抽成纯函数
+	 * {@link #pickEvictionIndex}（可单测）；本方法只做加锁采集与摘除。
+	 */
+	private @Nullable DecodedFrame evictGlobalOldestDecoded() {
+		java.util.List<ArrayDeque<DecodedFrame>> queues = new ArrayList<>(decodedByWindow.values());
+		long[] ts = new long[queues.size()];
+		java.util.Arrays.fill(ts, Long.MIN_VALUE); // 空队列标记（不参与选靶）
+		for(int i = 0; i < queues.size(); i++) {
+			ArrayDeque<DecodedFrame> q = queues.get(i);
+			synchronized(q) {
+				DecodedFrame head = q.peekFirst();
+				if(head != null) ts[i] = head.captureTimestampMs;
+			}
+		}
+		int idx = pickEvictionIndex(ts, totalDecodedBytes.get(), DECODED_BYTES_CAP);
+		if(idx < 0) return null;
+		ArrayDeque<DecodedFrame> q = queues.get(idx);
+		synchronized(q) {
+			return q.pollFirst();
+		}
+	}
+
+	/**
+	 * P2#14 纯函数（可单测）：字节预算逐出选靶。
+	 * 总额未超预算 → -1（不逐出）；否则返回 captureTs 最小（最早）的队列头下标；
+	 * 时间戳相同取先出现者（确定性）；Long.MIN_VALUE 标记的空槽位跳过；
+	 * 全空 → -1（调用方已无账可扣）。
+	 */
+	static int pickEvictionIndex(long[] headCaptureTs, long totalBytes, long cap) {
+		if(totalBytes <= cap) return -1;
+		int best = -1;
+		for(int i = 0; i < headCaptureTs.length; i++) {
+			if(headCaptureTs[i] == Long.MIN_VALUE) continue;
+			if(best < 0 || headCaptureTs[i] < headCaptureTs[best]) best = i;
+		}
+		return best;
+	}
+
+	/** 注销窗口时清 decoded 队列并扣账（P2#14 账本一致性）。 */
+	private void dropDecodedAccounting(long windowHandle) {
+		ArrayDeque<DecodedFrame> q = decodedByWindow.remove(windowHandle);
+		if(q == null) return;
+		synchronized(q) {
+			for(DecodedFrame f : q) {
+				totalDecodedBytes.addAndGet(-decodedFrameBytes(f));
+			}
+			q.clear();
 		}
 	}
 	
@@ -359,15 +446,21 @@ public class RemoteWindowRenderer {
 			synchronized(queue) {
 				if(delay <= 0) {
 					chosen = queue.pollLast();
-					queue.clear();
+					if(chosen != null) totalDecodedBytes.addAndGet(-decodedFrameBytes(chosen));
+					while(!queue.isEmpty()) { // P2#14：clear 前逐帧扣账
+						DecodedFrame stale = queue.poll();
+						if(stale != null) totalDecodedBytes.addAndGet(-decodedFrameBytes(stale));
+					}
 				}
 				else {
 					// 队列按 captureTs 升序（单流顺序解码）。吃掉所有已到点帧，
 					// 取最后一个到点帧上传（中间的到点过期帧丢弃——它们已过播放时刻）。
+					// P2#14：所有出队帧（chosen 与过期丢弃帧）都扣账。
 					while(true) {
 						DecodedFrame head = queue.peekFirst();
 						if(head == null || head.captureTimestampMs + offset + delay > now) break;
 						queue.pollFirst();
+						totalDecodedBytes.addAndGet(-decodedFrameBytes(head));
 						chosen = head;
 					}
 				}
@@ -664,7 +757,8 @@ public class RemoteWindowRenderer {
 	public void destroyTexture(long windowHandle) {
 		// 只清纹理侧状态：playout 流与在途解码跨纹理重建保留（尺寸变化是合法事件，
 		// 缓冲/时钟估计不应因此清零）。窗口真正注销走 removeWindow()。
-		decodedByWindow.remove(windowHandle);
+		// P2#14：队列移除必须同步扣 decoded 字节账（dropDecodedAccounting）。
+		dropDecodedAccounting(windowHandle);
 		
 		TextureEntry entry = textureCache.remove(windowHandle);
 		if(entry != null) {
@@ -686,7 +780,7 @@ public class RemoteWindowRenderer {
 				stream.bufferedBytes = 0;
 			}
 		}
-		decodedByWindow.remove(windowHandle);
+		dropDecodedAccounting(windowHandle); // P2#14：扣 decoded 字节账
 		// ⑧ 共享 playout 时钟随流注销（音频侧经此句柄的观测一并失效，重建流时重新收敛）
 		SharePlayoutController.forgetWindow(windowHandle);
 	}
@@ -822,6 +916,7 @@ public class RemoteWindowRenderer {
 		streamsByWindow.clear();
 		decodedByWindow.clear();
 		totalBufferedBytes.set(0);
+		totalDecodedBytes.set(0); // P2#14：decoded 字节账随流全清
 		SharePlayoutController.forgetAllWindows(); // 断线重连：所有窗口共享时钟清零重新收敛
 		shutdownExecutor();
 	}

@@ -1,7 +1,43 @@
 // 多人共享音频捕获 —— "只要共享窗口的声音，不是录音的声音"
 //
-// ── v1.7.0 连法裁决：端口级 pw-link 是 per-app **首选**连法（用户真机取证
-// 2026-12-02，logs/2026-12-02-3.log.gz）──────────────────────────────────
+// ── v1.6.2 根治"抓到了也发不出去/发出去的是混音"（用户 2026-12-03 实测
+// v1.6.1 报障#2，waylandcraft-audio.log 04:02 段逐条对照取证）──────────────
+// 五个要害与修法：
+// A. pw-link CLI 连法废除。现场证据：BOUND 后 11.6s 才报
+//    "pw-link failed: 无效的参数"，且这期间 watchdog 轮完全消失——
+//    `Command::output()` 在 owner 线程**同步阻塞了整个 pw 事件循环**
+//    （registry 事件/stream 回调全部停摆），CLI 自身还要另开连接做
+//    registry 同步（用户机 core.done 本就 >2s），从"我方表查到端口"到
+//    "CLI 用它的视角解析端口"再经瞬态节点竞态，EINVAL 无从归因也无法兜底。
+//    改为**会话内库 API**：`core.create_object::<Link>("link-factory", …)`
+//    （pipewire-rs 0.8 文档示例同款，本机 1.4.2 live 验证），非阻塞、
+//    同连接同 registry 视角、四键全部来自我方实时收录的 Port 表；
+//    端口对按 **channel 名配对**（output_FL→input_FL …，port.name 自
+//    Port global props，本机 pw-dump 证实），不再猜单端口。
+//    建链动作按 LINK_POLL 节拍幂等重发（≤MAX_LINK_ATTEMPTS 次），
+//    彻底消除"发一次就不管"的窗口。
+// B. 瞬态节点不再拆会话：应用静音即销毁 Stream/Output 节点（本机实测
+//    ground truth），旧版 3/3 计数退回 waiting 重绑窗极差。现在目标节点
+//    消失 → 保留会话与裸 capture 流（target.object 救援流除外——它可能
+//    已被 router 接去 sink monitor，内容不安全，流拆会话留）、
+//    link_verified 立即撤销（PCM 随之静默）、以 ≤1s 节拍重扫；节点以
+//    **新 id** 再现 → 复用现有流直接重跑端口级建链。只有建链/连接真失败
+//    才计入 reconnect_failures。
+// C. 未验证内容不外流（硬裁决 1 的数据面落实）：per-app 会话里
+//    link_verified!=yes 时 process 回调**丢弃 PCM**（计数、断流判据照记，
+//    不交 Java 管道），验证通过当拍自动恢复——救援路径那几秒整机混音
+//    外发的形态从此不可能。验证判据同时加严：Link 表存在"目标→我方"
+//    有向边**且我方 input 端口无其它来源边**（外来源=router 把孤儿流接去
+//    sink/别的节点，内容=混音）——脏边出现即降级 verified 并重建流净化。
+// D. registry 收录本就是事件增量（global/global_remove 实时进表），超时
+//    "尽力开始"后建链轮按拍消费最新表，不再一次性判定；同步预算
+//    1500→2500ms 给慢 daemon 更多初始证据；我方 stream node id 不再依赖
+//    可能迟到的 state_changed——watchdog 每拍从会话自有 stream 轮询刷新。
+// E. 重扫命中新 id 的 name-tier 路径由 B 的重绑承接（同一
+//    find_app_stream_tiered，无节点缓存，新 global 到达即候选）。
+//
+// ── v1.7.0（随 v1.6.1 发布）连法裁决：端口级直连是 per-app **首选**连法
+//（用户真机取证 2026-12-02，logs/2026-12-02-3.log.gz）────────────────────
 // 真机证据链：target.object=<流节点>+AUTOCONNECT 绑定成功、192KB/s 字节流
 // 恒定、节点销毁/重绑全部正常——但用户仍听到"录音不是窗口"。唯一能同时
 // 解释全部证据的假说：本机 PipeWire router 对 target.object=流节点 的支持
@@ -12,20 +48,26 @@
 // ① 连法：窗口 → 进程 PID（Java 侧 SO_PEERCRED / X11 _NET_WM_PID 解析）
 //    → 找该 PID 的播放流节点（五级匹配不变）→ 建**裸** capture stream
 //    （无 target.object、无 AUTOCONNECT，只有裸 input 端口）→ 等双方 Port
-//    global 到齐（registry 实时收录）→ `pw-link <目标 output port> <我方
-//    input port>` 端口级直连。pw-link 建的是**定向单边**（fan-out）：
-//    应用→sink 的原连线不动、本机照常外放，我们只是旁路分一路——
-//    链路内容必为该节点自身，router 没有降级机会。
-//    target.object+AUTOCONNECT 降为救援备选：pw-link CLI 不可用（未装
-//    pipewire-utils / 执行失败）或 Port 超 PORTS_WAIT_MS 未齐时重建。
+//    global 到齐（registry 实时收录）→ 会话内 link-factory 建**按 channel
+//    名配对**的端口级直连（v1.6.2：pw-link CLI 已废除，见文头要害 A）。
+//    建的是**定向单边**（fan-out）：应用→sink 原连线不动、本机照常外放，
+//    我们只是旁路分一路——链路内容必为该节点自身，router 没有降级机会。
+//    target.object+AUTOCONNECT 降为诊断/救援备选：link-factory 建链
+//    重试耗尽或 Port 超 PORTS_WAIT_MS 未齐时重建；救援内容在 Link 表
+//    验证通过前一律静默（要害 C），绝不作为未验证内容源。
 //    target.object 同时仍是 monitor 手动通道（kept: unused）唯一连法。
 //
 // ② 验证：registry 增记 **Link 全局**（link.{output,input}.{node,port}，
 //    缺键时经 Port 表反查节点归属）。绑定后确认存在一条"目标节点端口→
-//    我方节点端口"的有向 Link = link_verified=yes——进状态 JSON、BOUND
-//    INFO 与 brief。救援路径若"字节在流但 Link 表没有目标→我方的边"
-//    → 当场 WARN router 改连 sink monitor（内容=整机混音），假阳性在
-//    真机日志里直接可见，不再靠 bytes>0 自证。
+//    我方节点端口"的有向 Link **且我方 input 无其它来源边** =
+//    link_verified=yes——进状态 JSON、BOUND/LINK INFO 与 brief。
+//    v1.6.2 把验证升级为数据面硬闸（要害 C）：per-app 会话 link_verified
+//    =no 期间 process 回调的 PCM 一律门控丢弃（计数照记、远程零交付），
+//    验证当拍恢复——"字节在流"不再是外发理由；外来源边出现（router 把
+//    孤儿流接去 sink monitor 等）则撤销 verified 并重建裸流净化。救援
+//    路径若"字节在流但 Link 表没有 clean 的 目标→我方 边"→ 当场 WARN
+//    router 改连 sink monitor（内容=整机混音），假阳性在真机日志里直接
+//    可见，不再靠 bytes>0 自证。
 //
 // ── 播放流的 media.class 方向（v1.5.5 反转，live pw-dump 取证 2026-11-30）──
 // PipeWire 的流方向命名以**数据流**为参照：应用播放 = 数据从应用"输出"进图，
@@ -73,11 +115,14 @@
 // （connect_monitor_fallback / watchdog_monitor，kept: unused）但所有自动路径
 // 不可达，仅显式手动通道可达（当前 Java 调用面无 /wl audio monitor 子命令）。
 //
-// 断流自愈：per-app 目标节点会随应用重开流/退出而消失。会话内注册的循环
-// timer 定期重验目标节点存在性与 id（应用重开流 id 会变 → 对新 node id 重走
-// 端口级绑定，pw-link 尝试/link_verified 计数随新绑定全部重置），并辅以
-// "process 回调 ~2s 无字节" 的断流信号；连续失败退回 waiting（不再降级
-// monitor，应用重新出声由 waiting 重扫自动绑定，重绑同样走端口级首选）；
+// 断流自愈：per-app 目标节点会随应用重开流/退出而消失。**v1.6.2 分级**：
+// 目标节点消失（应用静音，瞬态销毁）≠ 会话失败——保留会话与裸 capture 流、
+// 撤销 link_verified（PCM 随之静默）、以 ≤1s 节拍重扫；节点以新 id 再现
+// （同名 Chrome 也按新 global id 命中）→ 复用现有流直接重跑端口级建链。
+// 只有建链/连接真失败（connect_capture Err、重扫/重绑异常）才计入
+// reconnect_failures，连续达阈值才退回 waiting（不降级 monitor，应用重新
+// 出声由 waiting 重扫自动绑定，重绑同样走端口级首选）。应用**换流**（同级
+// 命中但 node id 变了）仍重连新节点，link 尝试/verified 计数随新绑定重置。
 // 全部重试有节流 + 指数退避（端口级建链未完成期间按 LINK_POLL_MS≈1s 固定
 // 节拍，不参与退避）。
 // 注意（本机 PipeWire 1.4 实测）：目标节点消失后 daemon 会把孤儿 capture
@@ -188,13 +233,30 @@ impl CaptureMode {
     }
 }
 
+/// 数据面内容归属硬门（v1.6.2 要害 C，落实裁决"未证明归属的 PCM 绝不
+/// 外发"）：per-app 会话里 Link 表验证通过（link_verified=yes，且验证
+/// 时我方 input 无外来源边）之前，process 回调收到的字节**不进远程
+/// 管道**——救援路径"出字节就发=整机混音外流"的形态从机制上不可能。
+/// 计数与断流判据（capture_events/last_data_at）不受门控影响；verified
+/// 置位当拍恢复投递。
+/// - MonitorFallback：手动通道唯一可达、抓的本就是整机混音（用户显式
+///   选择，语义如实）→ 放行；
+/// - Waiting：无流无回调 → 恒放行（no-op）。
+fn pcm_gate_open(mode: CaptureMode, link_verified: bool) -> bool {
+    match mode {
+        CaptureMode::PerApp => link_verified,
+        CaptureMode::MonitorFallback | CaptureMode::Waiting => true,
+    }
+}
+
 /// capture 流的建链方式（v1.7.0，见文件头连法裁决）。per-app 一律先走
 /// PortLink；target.object 只剩两处可达：pw-link 救援降级 + monitor 手动通道。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum BindVia {
     /// 裸 input 流（无 target.object、无 AUTOCONNECT）+ watchdog 里
-    /// `pw-link 目标output端口 我方input端口` 端口级直连。内容必为目标节点
-    /// 自身（fan-out，应用→sink 原连线不动）。
+    /// 会话内 link-factory "目标output端口→我方input端口" 端口级直连
+    /// （v1.6.2：非阻塞库 API 取代 pw-link CLI）。内容必为目标节点自身
+    /// （fan-out，应用→sink 原连线不动）。
     PortLink,
     /// target.object=<node id>+AUTOCONNECT（v1.6.0 及以前的主路径，v1.7.0 降为
     /// 救援/monitor 连法——router 可能把它退化为 sink monitor 直连，内容归属
@@ -219,11 +281,20 @@ const MAX_RECONNECT_FAILURES: u32 = 3;
 /// waiting 态重扫拓扑的节拍（~1s：应用一出声即绑，无节点时每拍只在
 /// verbose 档落一行候选摘要，默认档静默）
 const WAIT_SCAN_MS: u64 = 1_000;
-// ── v1.7.0 端口级首选连法时序 ─────────────────────────────────────
+// ── v1.7.0 端口级首选连法时序（v1.6.2 起建链走会话内 link-factory）────
 /// 裸流建立后等待双方 Port global 到齐（目标 output 端口 + 我方 input 端口）
 /// 的上限：超时说明端口枚举异常（daemon/版本问题）→ target.object+AUTOCONNECT
 /// 救援重建（见 perapp_link_round / BindVia）。
 const PORTS_WAIT_MS: u64 = 6_000;
+/// link-factory 建链请求发出后等待 Link 全局出现的重发间隔（幂等：已在
+/// Link 表中的端口对不再重复 create）。v1.6.2 取代"CLI 打一次成败各安天命"。
+const LINK_REISSUE_MS: u64 = 1_500;
+/// 同一绑定内 link-factory 建链最多发起次数，耗尽后转 target.object 救援
+/// （救援内容同样受 Link 表验证门控，见要害 C）。
+const MAX_LINK_ATTEMPTS: u32 = 3;
+/// 我方 capture 节点出现"非目标来源"的 input 边（router 把孤儿流接去
+/// sink monitor 等）时允许的重建净化次数；超出转救援并如实报告。
+const MAX_FOREIGN_REBUILDS: u32 = 2;
 /// per-app 链路未验证完成（等端口 / 等 Link 全局）期间的 watchdog 节拍——
 /// 建链动作与验证必须及时到达，不参与 stalled 指数退避。
 const LINK_POLL_MS: u64 = 1_000;
@@ -233,7 +304,9 @@ const REROUTE_WARN_MS: u64 = 3_000;
 /// 循环 timer 轮询周期（原 watchdog 线程的 500ms sleep 步长，行为一致）
 const TICK_MS: u64 = 500;
 /// start 后等待 registry 初始同步（core.done）的上限；超时用现有拓扑尽力开始
-const START_SYNC_BUDGET_MS: u64 = 1500;
+/// （v1.6.2：1500→2500——用户机 core.done 实测 >2s，"尽力开始"配残缺列表
+///  判定 NOMATCH 的窗口更宽；拓扑收录本身是事件增量的，超时不冻结推进）
+const START_SYNC_BUDGET_MS: u64 = 2_500;
 /// start 等 owner 线程就绪（boot）的上限
 const BOOT_BUDGET_MS: u64 = 10_000;
 /// start 等连接结果回执的上限（>= START_SYNC_BUDGET + pw 操作余量）
@@ -291,15 +364,36 @@ pub struct AudioCaptureState {
     pub bind_level: Option<String>,
     /// 最近一次绑定成功的时刻（端口级建链窗口 PORTS_WAIT_MS 基准）
     pub bound_at: Instant,
-    /// 端口级主连法：已对哪个目标节点执行过 pw-link CLI（防同节点反复 CLI；
-    /// 重绑/换节点由 connect_capture 重置为 0）
-    pub pwlink_tried_node: u32,
+    /// 端口级主连法：已对哪个目标节点发起过 link-factory 建链请求
+    /// （重发节流/幂等基准；重绑/换节点由 connect_capture 重置为 0）
+    pub link_issued_node: u32,
+    /// 本次绑定内 link-factory 建链已发起次数（>=MAX_LINK_ATTEMPTS 转救援）
+    pub link_attempts: u32,
+    /// 最近一次建链发起时刻（LINK_REISSUE_MS 重发节拍基准）
+    pub link_issued_at: Option<Instant>,
+    /// 我方 capture 节点出现"非目标来源" input 边后的重建净化次数
+    /// （跨 connect_capture 保留——同一绑定轮内累计，换目标/退回 waiting 清零）
+    pub foreign_rebuilds: u32,
+    /// "目标节点消失、等再现重绑"日志的去重位（绑定/重绑复位；防止每拍刷屏）
+    pub gone_logged: bool,
+    /// per-app 未验证期间被门控丢弃的 PCM 字节（要害 C：内容归属未证明前
+    /// 一律不交远程；验证当拍恢复并清零重计，计数透出状态 JSON）
+    pub gated_bytes: u64,
+    /// "PCM 门控生效"日志一次性标记（每绑定一次，防高频回调刷屏）
+    pub gate_logged: bool,
+    /// **交付**给远程管道的累计字节（门控丢弃不计）——与 total_bytes
+    /// （回调收到量）之差即"未验证而拦截"的量；FIRST delivered 判据用。
+    pub delivered_bytes: u64,
+    /// 本次绑定时的 delivered_bytes 基线（与 bind_events 同款：判断
+    /// "本绑定窗内首次交付"，重绑不清零累计值）。
+    pub bind_delivered: u64,
     /// 本次绑定时的 capture_events 基线（重连后旧字节不算本轮数据）
     pub bind_events: u64,
-    /// 实际生效的连接方式（v1.7.0 语义）：None=端口级建链进行中（pw-link 待
-    /// 执行/Link 全局未到齐）；Some("pw-link")=端口级直连且 Link 表验证通过
-    /// （内容必为目标节点）；Some("target.object")=救援/monitor 路径
-    /// （router 建链，内容归属看 link_verified，不可默认信任）。
+    /// 实际生效的连接方式（v1.7.0 语义，v1.6.2 主路径改库 API 建链）：
+    /// None=端口级建链进行中（建链请求待发起/Link 全局未到齐）；
+    /// Some("port-link")=端口级直连且 Link 表验证通过（内容必为目标节点）；
+    /// Some("target.object")=救援/monitor 路径（router 建链，内容归属看
+    /// link_verified，验证通过前 PCM 门控静默，不可默认信任）。
     pub link_method: Option<String>,
     /// Link 全局表确认存在"目标节点端口→我方节点端口"的有向边（内容归属
     /// 硬证据；进状态 JSON link_verified 与 BOUND/LINK INFO）。
@@ -365,7 +459,15 @@ impl AudioCaptureState {
             last_scan: None,
             bind_level: None,
             bound_at: now,
-            pwlink_tried_node: 0,
+            link_issued_node: 0,
+            link_attempts: 0,
+            link_issued_at: None,
+            foreign_rebuilds: 0,
+            gone_logged: false,
+            gated_bytes: 0,
+            gate_logged: false,
+            delivered_bytes: 0,
+            bind_delivered: 0,
             bind_events: 0,
             link_method: None,
             link_verified: false,
@@ -546,14 +648,26 @@ struct LinkEntry {
     input_port: u32,
 }
 
+/// Port global 条目（v1.6.2 起带 port.name——link-factory 四键需要 node id，
+/// channel 名配对需要 port.name；本机 pw-dump + registry global props 实测
+/// node.id / port.direction / port.name 三键在 global 阶段即可靠，无需 info）。
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+struct PortEntry {
+    /// owner node global id
+    node: u32,
+    /// port.direction == "out"
+    output: bool,
+    /// port.name（"output_FL"/"input_FL"/"playback_FR"/"monitor_FL"…；空=未收录）
+    name: String,
+}
+
 #[derive(Default, Clone)]
 struct PwTopology {
     pub nodes: HashMap<u32, NodeEntry>,
     pub clients: HashMap<u32, ClientEntry>,
-    /// port global id -> (owner node global id, is_output_port)：pw-link
-    /// 端口级直连的端口枚举源（证据：pw-dump 的 port props 有 node.id 与
-    /// port.direction，global 阶段即可靠收录，无需 info）。
-    pub ports: HashMap<u32, (u32, bool)>,
+    /// port global id -> PortEntry：端口级直连的端口枚举源（v1.6.2：含
+    /// port.name 用于按声道配对，取代旧"猜最小 id 单端口"）。
+    pub ports: HashMap<u32, PortEntry>,
     /// link global id -> 有向边两端（Link 全局收录，v1.7.0 link_verified 判据）
     pub links: HashMap<u32, LinkEntry>,
 }
@@ -566,6 +680,23 @@ fn link_entry_from_props(props: Option<&pw::spa::utils::dict::DictRef>) -> LinkE
         input_node: prop_u32(props, "link.input.node"),
         input_port: prop_u32(props, "link.input.port"),
     }
+}
+
+/// Port global props → PortEntry；node.id 缺失（0/非法）返回 None（该端口
+/// 无法归属节点，不可参与配对，收录只会让 plan 误把孤儿端口当目标）。
+fn port_entry_from_props(props: Option<&pw::spa::utils::dict::DictRef>) -> Option<PortEntry> {
+    let node = prop_u32(props, "node.id");
+    if node == 0 {
+        return None;
+    }
+    Some(PortEntry {
+        node,
+        output: port_is_output(props),
+        name: props
+            .and_then(|p| p.get("port.name"))
+            .unwrap_or("")
+            .to_string(),
+    })
 }
 
 /// 节点证据合并（global 回调与 node info 回调共用，v1.5.6 根因修复核心）。
@@ -678,6 +809,17 @@ struct Session {
     /// capture 会话对象（重连 = 在本线程 drop 旧的再建新的，复用 core）
     cap_stream: Option<pw::stream::Stream>,
     cap_listener: Option<pw::stream::StreamListener<()>>,
+    /// 本会话经 link-factory 发起的 Link proxy（保活 = 保链；drop 即向
+    /// daemon 发 destroy 拆链）。只在本线程增删，随流销毁一并清空。
+    /// 生命周期安全（2026-12-03 审查结论）：daemon 先行销毁链路（目标节点
+    /// 死亡 → done 事件）后再 drop 这里的 proxy 是安全的——libpipewire
+    /// 1.4.2 的 pw_proxy_destroy 按 proxy->flags（"本地已请求销毁"/"远端
+    /// 已 done"两位）做双方握手：任一侧先到只置位，真正的对象释放推迟到
+    /// 两位齐备；重复 destroy 幂等早退（本机反汇编 + proxy.h 文档
+    /// "destroyed automatically when the server removes the resource"
+    /// 证实）。与本模块 global_remove→bound.remove→drop 的既有用法同源，
+    /// transient/stress live 用例反复打此路径无崩溃。
+    created_links: Vec<pw::link::Link>,
     pending_start: Option<(u32, Sender<Result<(), String>>, Instant)>,
     quit: bool,
 }
@@ -718,6 +860,7 @@ fn session_main(
         _core_listener: None,
         cap_stream: None,
         cap_listener: None,
+        created_links: Vec::new(),
         pending_start: None,
         quit: false,
     }));
@@ -801,8 +944,10 @@ fn session_setup(
     //    pid=195961）。注意：pulse 代理应用的 client
     //    pid = pipewire-pulse（node 82 → client 83 pid=190），client 级落空
     //    属预期，由 name 级（binary↔comm）接住 Chrome。
-    //  - Port global（id→node.id+direction）供 pw-link 端口级直连枚举端口，
-    //    只记 props、不建 proxy（这两键 global 阶段即可靠，pw-dump 同源）。
+    //  - Port global（id→node.id+direction+name）供端口级建链枚举与声道配对
+    //    （v1.6.2：port.name 一并收录；link-factory 四键需要 node id +
+    //    port id），只记 props、不建 proxy（这些键 global 阶段即可靠，
+    //    pw-dump + registry 事件本机 1.4.2 实证）。
     //  - Link global（v1.7.0）记四键 link.{output,input}.{node,port} 进
     //    links 表：per-app 绑定后的内容归属验证（directed_link_present）
     //    就查这张表；同样只记 props 不建 proxy。
@@ -831,13 +976,35 @@ fn session_setup(
                     return;
                 }
                 pw::types::ObjectType::Port => {
-                    let node_id = prop_u32(global.props, "node.id");
-                    if node_id != 0 {
-                        topo_c
-                            .borrow_mut()
-                            .topo
-                            .ports
-                            .insert(global.id, (node_id, port_is_output(global.props)));
+                    if let Some(pe) = port_entry_from_props(global.props) {
+                        topo_c.borrow_mut().topo.ports.insert(global.id, pe);
+                    }
+                    return;
+                }
+                // v1.6.2：link-factory 的 Factory 对象 bind+激活保活。
+                // pw_core_create_object 按名字找**本地已绑**的 factory——
+                // 若 factory 从未 bind，client 侧 create 路径会隐式等待
+                // round-trip（正是 tick-30 停摆类风险）；bind 之后
+                // create_object 纯异步入队，owner 线程永不被 daemon
+                // 往返节奏劫持。
+                pw::types::ObjectType::Factory => {
+                    let is_link_factory = global
+                        .props
+                        .and_then(|p| p.get("factory.name"))
+                        .is_some_and(|n| n == "link-factory");
+                    // 先算好布尔再进体：if 条件里的 borrow() 临时量会活到整个
+                    // if 体结束，body 里 borrow_mut() 会触发 RefCell 双重借用
+                    // panic（发生在 pw FFI 回调 = UB，mainloop 静默停摆）。
+                    let already_bound = topo_c.borrow().bound.contains_key(&global.id);
+                    if is_link_factory && !already_bound {
+                        let fid = global.id;
+                        let Some(reg) = reg_weak.upgrade() else { return };
+                        if let Ok(factory) = reg.bind::<pw::factory::Factory, _>(global) {
+                            // 空回调 listener 仅用于保活 proxy（FactoryListener
+                            // 事件表按回调可选填充，注册无回调安全）
+                            let fl = factory.add_listener_local().register();
+                            topo_c.borrow_mut().bound.insert(fid, (Box::new(factory), Box::new(fl)));
+                        }
                     }
                     return;
                 }
@@ -941,6 +1108,12 @@ fn session_setup(
                 libc::write(wake_fd_raw, one.as_ptr().cast(), 8);
             }
         })
+        // v1.6.2：link-factory create 等异步请求的 daemon 端拒绝（EEXIST/
+        // 端口消失等）经 core error 事件回报——建链成败最终以 Link 表轮询
+        // 为准，这里只留痕诊断（低频失败行，非热路径）。
+        .error(|id, seq, res, msg| {
+            audio_log!("[audio] core error 事件: id={} seq={} res={} msg={}", id, seq, res, msg);
+        })
         .register();
 
     let mut sess = sess_rc.borrow_mut();
@@ -957,6 +1130,7 @@ fn session_setup(
 fn release_pw_objects(sess_rc: &Rc<RefCell<Session>>, topo_rc: &Rc<RefCell<TopoState>>) {
     {
         let mut sess = sess_rc.borrow_mut();
+        sess.created_links.clear();
         sess.cap_listener = None;
         sess.cap_stream = None;
         sess._registry_listener = None;
@@ -1007,7 +1181,7 @@ fn handle_commands(
                     sess.synced_flag.get()
                 };
                 if begin_now {
-                    try_begin_start(sess_rc, topo_rc);
+                    try_begin_start(sess_rc, topo_rc, true);
                 } else {
                     audio_log!(
                         "[audio] start 等待 registry 同步（core.done，上限 {}ms）",
@@ -1016,6 +1190,8 @@ fn handle_commands(
                 }
             }
             Command::Quit => {
+                // 分级=里程碑（会话生命周期边界；含通道断开等价 Quit）
+                audio_log!("[audio] handle_commands: Quit 收到（owner 线程收尾开始）");
                 {
                     let mut sess = sess_rc.borrow_mut();
                     sess.quit = true;
@@ -1039,23 +1215,46 @@ fn handle_commands(
 fn release_captured_stream(sess_rc: &Rc<RefCell<Session>>) {
     let shared = {
         let mut sess = sess_rc.borrow_mut();
-        sess.cap_listener = None; // 先注销 process 回调
-        sess.cap_stream = None; // 再销毁 stream
+        // 先拆本会话发起的 Link proxy（显式 destroy，避免孤儿链残留 sink
+        // monitor 接线；节点销毁本也会带走挂在其上的 link，这里双保险）
+        sess.created_links.clear();
+        sess.cap_listener = None; // 再注销 process 回调
+        sess.cap_stream = None; // 最后销毁 stream
         sess.shared.clone()
     };
     if let Ok(mut s) = shared.lock() {
         s.linked = false;
+        // v1.6.2 要害 C：流已不存在，链路/门控账本一并作废——绝不允许
+        // "旧 verified 真 + 新流未验证" 的组合放行未验证内容。
+        s.link_verified = false;
+        s.link_method = None;
+        s.link_issued_node = 0;
+        s.link_attempts = 0;
+        s.link_issued_at = None;
+        s.gate_logged = false;
+        s.stream_node = 0; // 旧流的 node id 已失效，端口/链路查询对 0 恒拒
     }
 }
 
 /// start 请求 → 选目标 → 建 capture 会话。仅在循环线程、registry 同步后
-/// （或同步预算超时后尽力）调用。
-fn try_begin_start(sess_rc: &Rc<RefCell<Session>>, topo_rc: &Rc<RefCell<TopoState>>) {
+/// （或同步预算超时后尽力）调用。`sync_complete=false`（超时尽力路径）时
+/// stage 1 日志如实标注"可能不完整"——v1.6.2 要害 D：判定不是一次性的，
+/// registry 事件仍在增量进表，boot NOMATCH 会由 waiting 重扫按拍补判，
+/// boot 命中但端口未齐由建链轮 WaitPorts 按拍补做。
+fn try_begin_start(
+    sess_rc: &Rc<RefCell<Session>>,
+    topo_rc: &Rc<RefCell<TopoState>>,
+    sync_complete: bool,
+) {
     let Some((pid, ack, _since)) = sess_rc.borrow_mut().pending_start.take() else {
         return;
     };
     let topo = topo_rc.borrow().topo.clone();
-    audio_log!("[audio] stage 1/4: registry 同步完成 — {} nodes", topo.nodes.len());
+    audio_log!(
+        "[audio] stage 1/4: {} — {} nodes",
+        if sync_complete { "registry 同步完成" } else { "registry 同步未完成（尽力开始，拓扑增量补判）" },
+        topo.nodes.len()
+    );
 
     audio_log!(
         "[audio] stage 2/4: 按 pid={} 匹配应用播放流节点（exact→client→tree→name→appname 五级）...",
@@ -1091,7 +1290,7 @@ fn try_begin_start(sess_rc: &Rc<RefCell<Session>>, topo_rc: &Rc<RefCell<TopoStat
                 }
                 _ => {}
             }
-            audio_log!("[audio] stage 3/4: 创建裸 capture stream（无 target.object/AUTOCONNECT，待端口级 pw-link）...");
+            audio_log!("[audio] stage 3/4: 创建裸 capture stream（无 target.object/AUTOCONNECT，待端口级 link-factory 直连）...");
             match connect_capture(sess_rc, CaptureMode::PerApp, *node_id, node_name, None, BindVia::PortLink) {
                 Ok(()) => {
                     log_bound_info(sess_rc, m);
@@ -1192,11 +1391,13 @@ fn connect_monitor_fallback(
 ///   - `BindVia::PortLink`：**裸流**——不设 target.object、connect 不带
 ///     AUTOCONNECT，只留裸 input 端口。router 无从"降级连 sink monitor"；
 ///     真正的连接由 watchdog 的 perapp_link_round 等双方 Port global 到齐后
-///     `pw-link 目标output端口 我方input端口` 建立（定向 fan-out，内容必为
-///     目标节点），Link 表验证后置 link_verified=yes。
-///   - `BindVia::TargetObject`：target.object+AUTOCONNECT（pw-link 救援备选
-///     与 monitor 手动通道）。router 建链后同样由 Link 表做有向验证，
-///     bytes>0 不再单独作为"绑定成功"的证据。
+///     会话内 `link-factory` 定向建边（按 channel 名配对，非阻塞；
+///     v1.6.2 取代 pw-link CLI），Link 表验证（有向边+无外来源边）后置
+///     link_verified=yes——在此之前 per-app 的 PCM 一律门控丢弃（要害 C）。
+///   - `BindVia::TargetObject`：target.object+AUTOCONNECT（建链重试耗尽/
+///     端口超窗的救援备选与 monitor 手动通道）。router 建链后同样由 Link
+///     表做有向验证，bytes>0 不再单独作为"绑定成功"的证据，更不再作为
+///     交付 PCM 的理由。
 fn connect_capture(
     sess_rc: &Rc<RefCell<Session>>,
     mode: CaptureMode,
@@ -1210,7 +1411,7 @@ fn connect_capture(
         mode.as_str(),
         target_id,
         target_name,
-        if via == BindVia::PortLink { "pw-link" } else { "target.object" },
+        if via == BindVia::PortLink { "link-factory" } else { "target.object" },
         reason.as_deref().map(|r| format!(" reason={r}")).unwrap_or_default()
     );
 
@@ -1265,36 +1466,56 @@ fn connect_capture(
                                 let mut s = shared_process.lock().unwrap();
                                 if s.active {
                                     let incoming = src.len();
-                                    let dropped = s.push_pcm(src);
                                     s.total_bytes += incoming as u64;
                                     s.capture_events += 1;
                                     // watchdog 的存活依据：收到数据的最新时刻
+                                    // （门控与否都记——"链路活着"与"内容
+                                    // 可信"是两回事，断流判据用前者）
                                     s.last_data_at = Instant::now();
-                                    if dropped > 0 && !s.pcm_overflow_logged {
-                                        // 分级=失败行（poll 停摆丢数据）：每次
-                                        // "溢出事件段"只报一行，poll 取空缓冲后复位。
-                                        s.pcm_overflow_logged = true;
-                                        log_line = Some(format!(
-                                            "[audio] PCM buffer overflow: dropped {} bytes this event, {} total (cap={} bytes, Java poll 停摆？) — 后续丢弃仅累计 pcm_overflow_drops",
-                                            dropped, s.pcm_overflow_drops, PCM_BUFFER_CAP_BYTES
-                                        ));
-                                    }
-                                    if s.capture_events == 1 {
-                                        // 分级=里程碑（首包 LIVE 证据，会话一次）：保留。
-                                        log_line = Some(format!(
-                                            "[audio] FIRST capture — {} bytes (process 回调 LIVE, mode={})",
-                                            src.len(),
-                                            s.mode.as_str()
-                                        ));
-                                    } else if s.capture_events % 2000 == 0
-                                        && crate::bridge::verbose_logging()
-                                    {
-                                        // 分级=细节（process 周期计数行）→ verbose 档，
-                                        // 判定在持锁热路径内联，跳过 format。
-                                        log_line = Some(format!(
-                                            "[audio] capture ongoing: {} events, {} bytes",
-                                            s.capture_events, s.total_bytes
-                                        ));
+                                    if pcm_gate_open(s.mode, s.link_verified) {
+                                        let delivered_first = s.delivered_bytes == s.bind_delivered;
+                                        s.delivered_bytes += incoming as u64;
+                                        let dropped = s.push_pcm(src);
+                                        if dropped > 0 && !s.pcm_overflow_logged {
+                                            // 分级=失败行（poll 停摆丢数据）：每次
+                                            // "溢出事件段"只报一行，poll 取空缓冲后复位。
+                                            s.pcm_overflow_logged = true;
+                                            log_line = Some(format!(
+                                                "[audio] PCM buffer overflow: dropped {} bytes this event, {} total (cap={} bytes, Java poll 停摆？) — 后续丢弃仅累计 pcm_overflow_drops",
+                                                dropped, s.pcm_overflow_drops, PCM_BUFFER_CAP_BYTES
+                                            ));
+                                        }
+                                        if delivered_first {
+                                            // 分级=里程碑（本绑定窗首个交付字节，
+                                            // 每绑定一次）：内容已验证的 LIVE 证据。
+                                            log_line = Some(format!(
+                                                "[audio] FIRST delivered — {} bytes (mode={}, link_verified=yes)",
+                                                incoming,
+                                                s.mode.as_str()
+                                            ));
+                                        } else if s.capture_events % 2000 == 0
+                                            && crate::bridge::verbose_logging()
+                                        {
+                                            // 分级=细节（process 周期计数行）→ verbose 档，
+                                            // 判定在持锁热路径内联，跳过 format。
+                                            log_line = Some(format!(
+                                                "[audio] capture ongoing: {} events, {} bytes",
+                                                s.capture_events, s.total_bytes
+                                            ));
+                                        }
+                                    } else {
+                                        // 要害 C：per-app 未验证（含救援混音形态）
+                                        // ——字节计数与断流判据照记，PCM **不进**
+                                        // 远程管道；验证当拍自动恢复。
+                                        s.gated_bytes += incoming as u64;
+                                        if !s.gate_logged {
+                                            s.gate_logged = true;
+                                            // 分级=里程碑（每绑定一次，防刷屏）
+                                            log_line = Some(format!(
+                                                "[audio] PCM gated: mode={} link_verified=no — 内容归属未证明，本回调起字节丢弃（不交远程，绝不外发混音）；Link 表验证通过当拍恢复",
+                                                s.mode.as_str()
+                                            ));
+                                        }
                                     }
                                 }
                             }
@@ -1365,7 +1586,8 @@ fn connect_capture(
     let mut params = [pw::spa::pod::Pod::from_bytes(&values).ok_or("pod from bytes")?];
 
     // PortLink：不带 AUTOCONNECT——router 不会自行连任何边（这正是目的：
-    // 杜绝"降级连 sink monitor"），入边只由 pw-link 显式指定。
+    // 杜绝"降级连 sink monitor"），入边只由 link 轮（会话内 link-factory）
+    // 显式建立，且 Link 表按"有向边存在+无外来源边"双判据验证。
     // TargetObject：维持 AUTOCONNECT（救援期望 router 至少连上点什么；
     // monitor 通道靠它连 sink monitor）。
     let flags = pw::stream::StreamFlags::MAP_BUFFERS
@@ -1378,11 +1600,18 @@ fn connect_capture(
         .connect(pw::spa::utils::Direction::Input, None, flags, &mut params)
         .map_err(|e| format!("connect: {}", e))?;
 
-    let stream_node = stream.node_id(); // 可能仍 u32::MAX，state_changed 会补
+    // 我方 node id 要等 daemon 往返（state_changed/watchdog 轮询补齐）；
+    // connect 刚返回时恒 u32::MAX——v1.6.2 用 0 作"未就位"哨兵（端口对/
+    // Link 查询对 0 恒拒绝，绝不拿 MAX 当真实 id 用），不再依赖一次性
+    // state_changed 回调送达（用户日志里 4294967295 停在状态里的形态）。
+    let stream_node = match stream.node_id() {
+        u32::MAX => 0,
+        id => id,
+    };
     audio_log!(
         "[audio] connect_capture: our capture node={}（{} target {}）",
-        stream_node,
-        if via == BindVia::PortLink { "裸 input 端口，待 pw-link →" } else { "AUTOCONNECT →" },
+        if stream_node == 0 { "pending".to_string() } else { stream_node.to_string() },
+        if via == BindVia::PortLink { "裸 input 端口，待 link-factory →" } else { "AUTOCONNECT →" },
         target_id
     );
 
@@ -1417,14 +1646,23 @@ fn connect_capture(
         // 新绑定归零）。capture_events 是会话累计值，记基线以判断
         // "**本轮**绑定后是否 0 字节"。
         s.bound_at = now;
-        s.pwlink_tried_node = 0;
+        s.link_issued_node = 0;
+        s.link_attempts = 0;
+        s.link_issued_at = None;
+        // foreign_rebuilds 有意不在这里重置——Rebuild 动作本身经
+        // connect_capture 重建净化，计数须跨重建累计（换目标/退回
+        // waiting 处显式清零），否则"劫持→重建→劫持"会无限循环。
+        s.gone_logged = false;
+        s.gated_bytes = 0;
+        s.gate_logged = false;
         s.bind_events = s.capture_events;
+        s.bind_delivered = s.delivered_bytes;
         s.link_verified = false;
         s.via_target_object = via == BindVia::TargetObject;
         s.link_method = if via == BindVia::TargetObject {
             Some("target.object".to_string())
         } else {
-            None // 端口级：pw-link 完成前不宣称任何连接方式
+            None // 端口级：Link 表验证通过前不宣称任何连接方式
         };
         s.monitor_reroute_warned = false;
         s.last_data_at = now;
@@ -1459,7 +1697,13 @@ fn enter_waiting(sess_rc: &Rc<RefCell<Session>>, reason: String) {
             s.waiting_since = Some(Instant::now());
         }
         s.bind_level = None;
-        s.pwlink_tried_node = 0;
+        s.link_issued_node = 0;
+        s.link_attempts = 0;
+        s.link_issued_at = None;
+        s.foreign_rebuilds = 0;
+        s.gone_logged = false;
+        s.gated_bytes = 0;
+        s.gate_logged = false;
         s.link_verified = false;
         s.via_target_object = false;
         s.monitor_reroute_warned = false;
@@ -1485,7 +1729,7 @@ fn log_bound_info(sess_rc: &Rc<RefCell<Session>>, m: &TieredMatch) {
         s.last_scan = None;
         let tag = format!(
             "link={} verified={}",
-            if s.via_target_object { "target.object(rescue)" } else { "pw-link(pending)" },
+            if s.via_target_object { "target.object(rescue)" } else { "port-link(pending)" },
             if s.link_verified { "yes" } else { "no" }
         );
         (waited, s.pid, tag)
@@ -1859,12 +2103,16 @@ pub fn get_audio_capture_status() -> String {
     } else if s.mode == CaptureMode::Waiting {
         // 等待窗口应用出声：无流无 PCM，watchdog 周期重扫（用户裁定 2026-11-30）
         "waiting"
-    } else if s.mode == CaptureMode::PerApp
-        && !s.link_verified
-        && !s.via_target_object
-        && s.capture_events == s.bind_events
-    {
-        // v1.7.0：裸流已建，端口级 pw-link/Link 表验证未完成——
+    } else if s.mode == CaptureMode::PerApp && s.target_node == 0 {
+        // v1.6.2 要害 B：瞬态目标节点已消失，会话与裸流保留，≤1s 节拍等
+        // 节点以新 id 再现（不计失败、不退避整机录音）
+        "target_reacquire"
+    } else if s.mode == CaptureMode::PerApp && !s.link_verified && s.capture_events > s.bind_events {
+        // 要害 C：字节在流但 Link 表尚未验证归属——PCM 正被门控丢弃，
+        // 远程侧此刻无声音（诚实态，v1.6.1 的混音外发形态）
+        "gated_unverified"
+    } else if s.mode == CaptureMode::PerApp && !s.link_verified {
+        // v1.7.0：裸流已建，端口级建链/Link 表验证未完成——
         // 链路尚未成立，不冒充 "linked"
         "pending_link"
     } else if s.capture_events == 0 {
@@ -1875,14 +2123,17 @@ pub fn get_audio_capture_status() -> String {
     // Java/UI 的 mode 态：per-app / waiting / monitor-fallback（仅手动）/ none
     let mode = if s.active { s.mode.as_str() } else { "none" };
 
+    let awaiting_target = s.mode == CaptureMode::PerApp && s.target_node == 0;
     format!(
         concat!(
             r#"{{"active":{},"stage":"{}","mode":"{}","pid":{},"#,
             r#""target_node":{},"target_name":"{}","fallback_reason":{},"#,
             r#""last_scan":{},"bind_level":{},"link_method":{},"#,
             r#""link_verified":{},"via_target_object":{},"#,
+            // v1.6.2 要害 B/C 观测字段：瞬态等再现窗标记、门控丢弃字节、建链发起次数
+            r#""awaiting_target":{},"pcm_gated_bytes":{},"link_attempts":{},"#,
             r#""sink_node":{},"sink_name":"{}","stream_node":{},"linked":{},"#,
-            r#""capture_events":{},"total_bytes":{},"pcm_overflow_drops":{},"#,
+            r#""capture_events":{},"total_bytes":{},"delivered_bytes":{},"pcm_overflow_drops":{},"#,
             r#""reconnects":{},"#,
             r#""sample_rate":{},"channels":{},"last_error":{}}}"#
         ),
@@ -1911,12 +2162,17 @@ pub fn get_audio_capture_status() -> String {
         // v1.7.0 内容归属两字段：Link 表有向验证结果 + 当前流是否 target.object 救援
         s.link_verified,
         s.via_target_object,
+        // v1.6.2：等再现窗标记 / 门控丢弃字节 / 建链发起次数
+        awaiting_target,
+        s.gated_bytes,
+        s.link_attempts,
         s.sink_node,
         s.sink_name.replace('"', "'"),
         s.stream_node,
         s.linked,
         s.capture_events,
         s.total_bytes,
+        s.delivered_bytes,
         s.pcm_overflow_drops,
         s.total_reconnects,
         s.sample_rate,
@@ -1963,12 +2219,19 @@ pub fn audio_capture_brief() -> CaptureBrief {
     );
     match s.mode {
         // v1.7.0：per-app 摘要带链路证据（link=方式 verified=yes/no——
-        // /wl audio status 一眼可辨"连的是不是窗口自己"）
+        // /wl audio status 一眼可辨"连的是不是窗口自己"）。v1.6.2：
+        // 瞬态等再现窗与 PCM 门控态显式可见。
         CaptureMode::PerApp => CaptureBrief::PerApp(format!(
-            "{} link={} verified={}",
+            "{} link={} verified={}{}{}",
             common,
-            s.link_method.as_deref().unwrap_or("pw-link(pending)"),
-            if s.link_verified { "yes" } else { "no" }
+            s.link_method.as_deref().unwrap_or("port-link(pending)"),
+            if s.link_verified { "yes" } else { "no" },
+            if s.target_node == 0 { " [目标流瞬态消失，等再现重绑]" } else { "" },
+            if !s.link_verified && s.gated_bytes > 0 {
+                format!(" [gated {}B 未验证不外发]", s.gated_bytes)
+            } else {
+                String::new()
+            }
         )),
         // kept: unused per user ruling 2026-11-30——monitor 仅手动通道可达
         CaptureMode::MonitorFallback => CaptureBrief::MonitorFallback(match &s.fallback_reason {
@@ -2022,16 +2285,30 @@ fn watchdog_tick(sess_rc: &Rc<RefCell<Session>>, topo_rc: &Rc<RefCell<TopoState>
     };
     if begin_now && !quit {
         if timed_out {
-            audio_log!("[audio] registry 同步等待超时，用现有拓扑尽力开始");
+            // v1.6.2 措辞如实：core.done 未到不代表事件没到——registry 是
+            // 事件增量的，boot 判定即便拿残缺列表，waiting/建链轮还会按拍
+            // 消费新到 global，不是"尽力一次定终身"。
+            audio_log!(
+                "[audio] registry 同步等待超时（{}ms），用现有拓扑开始——拓扑收录是事件增量的，未齐部分由重扫/建链轮按拍补判",
+                START_SYNC_BUDGET_MS
+            );
         }
-        try_begin_start(sess_rc, topo_rc);
+        try_begin_start(sess_rc, topo_rc, !timed_out);
     }
 
     // 2) 断流自愈轮次（锁的粒度：快照 + 计时推进；pw 操作全部在锁外/本线程）
     let snap = {
-        let (shared, quit) = {
+        // v1.6.2：我方 stream node id 每拍从会话自有 stream 轮询刷新——
+        // 不再只依赖可能迟到/丢失的 state_changed（用户日志里 connect 时
+        // 打印的 4294967295 之后无人兜底）。node_id() 是廉价 accessor，
+        // 读的是自有 proxy，owner 线程内合法。
+        let (shared, quit, stream_fresh) = {
             let sess = sess_rc.borrow();
-            (sess.shared.clone(), sess.quit)
+            let fresh = sess.cap_stream.as_ref().and_then(|st| match st.node_id() {
+                u32::MAX => None,
+                id => Some(id),
+            });
+            (sess.shared.clone(), sess.quit, fresh)
         };
         if quit {
             return;
@@ -2039,6 +2316,11 @@ fn watchdog_tick(sess_rc: &Rc<RefCell<Session>>, topo_rc: &Rc<RefCell<TopoState>
         let Ok(mut shared) = shared.lock() else { return };
         if !shared.active {
             return;
+        }
+        if let Some(id) = stream_fresh {
+            if shared.stream_node != id {
+                shared.stream_node = id;
+            }
         }
         let now = Instant::now();
         let stalled = now.duration_since(shared.last_data_at) >= Duration::from_millis(STALL_MS);
@@ -2181,46 +2463,155 @@ fn watchdog_waiting(
     }
 }
 
-/// per-app 重验（每轮都做）：应用重开流（节点 id 变了）→ 重连最新节点；
-/// 节点消失 → 计入失败，连续达阈值退回 waiting（不再降级 monitor，裁定
-/// 2026-11-30）；节点还在且 id 一致 → 链路有效（无数据只是静音）。
+/// "目标节点消失"的记账转换（纯函数，可单测，v1.6.2 要害 B）：
+/// Stream/Output 节点是瞬态的——应用暂停播放即销毁、重新播放以**新 id**
+/// 再现。这不是会话失败。转换：清 target 指向（进入"等再现"窗，由
+/// watchdog_perapp 的 target_node==0 分支按 ≤1s 节拍重扫）、撤销
+/// link_verified（目标没了，内容归属不再成立 → PCM 门控随之静默）、
+/// 复位建链账本但**保留 capture 流与会话**。gone 返回值=本拍是否需要打
+/// "已消失"日志（窗内只打一次）。
+fn target_gone_apply(s: &mut AudioCaptureState) -> bool {
+    let first = !s.gone_logged;
+    s.gone_logged = true;
+    s.target_node = 0;
+    s.target_name.clear();
+    s.link_verified = false;
+    s.link_method = None;
+    s.via_target_object = false;
+    s.link_issued_node = 0;
+    s.link_attempts = 0;
+    s.link_issued_at = None;
+    s.foreign_rebuilds = 0;
+    s.monitor_reroute_warned = false;
+    // target.object 救援流在目标死后可能被 daemon 续到 sink monitor 继续
+    // 灌混音——救援流不可信到能"等再现"，拆掉它；裸流（无 link）留着。
+    // （流的实际拆除在 owner 调用方做，这里只标记。bound_at 不动：等再现窗
+    //  由 watchdog_perapp 的 target_node==0 分支短路建链轮。）
+    first
+}
+
+/// "目标以新 id 再现 / 应用换流"的记账转换（纯函数，可单测，v1.6.2 要害 B/E）：
+/// 复用现有 capture 流（裸 input 端口还在，直接对新目标端口重跑建链），
+/// 建链账本整套归零重来；total_reconnects 计数、失败计数清零。
+fn rebind_target_apply(s: &mut AudioCaptureState, node_id: u32, node_name: &str, level: MatchLevel, now: Instant) {
+    s.target_node = node_id;
+    s.target_name = node_name.to_string();
+    s.bind_level = Some(level.as_str().to_string());
+    s.bound_at = now;
+    s.link_issued_node = 0;
+    s.link_attempts = 0;
+    s.link_issued_at = None;
+    s.foreign_rebuilds = 0;
+    s.link_verified = false;
+    s.link_method = None;
+    s.via_target_object = false;
+    s.monitor_reroute_warned = false;
+    s.gone_logged = false;
+    s.gate_logged = false;
+    s.bind_events = s.capture_events;
+    s.bind_delivered = s.delivered_bytes;
+    s.last_data_at = now;
+    s.next_check_at = now + Duration::from_millis(LINK_POLL_MS);
+    s.check_backoff = Duration::from_millis(CHECK_THROTTLE_MS);
+    s.reconnect_failures = 0;
+    s.total_reconnects += 1;
+    s.silence_logged = false;
+}
+
+/// per-app 重验轮（v1.6.2 要害 B 重构）：
+/// - target_node==0："等目标再现"窗（瞬态节点已消失）——**不拆会话、不拆
+///   裸流、不计失败**，每拍（LINK_POLL≈1s）五级重扫；命中即复用现有流
+///   重绑新 id、重跑端口级建链。
+/// - 目标还在但 id 变了（应用换流）→ 同走重绑路径。
+/// - 目标还在且 id 一致 → 静音判读（链路成立与否由 perapp_link_round 推进）。
+/// - 目标刚消失（本拍从非 0 变 0）→ 记账进窗，不计 reconnect_failures。
+/// 建链/验证轮（perapp_link_round）先于重验换节点判断执行。
 fn watchdog_perapp(
     sess_rc: &Rc<RefCell<Session>>,
     topo: &PwTopology,
     snap: WatchdogSnapshot,
 ) {
-    // v1.7.0 端口级建链/验证轮（per-app 主路径状态机，替代旧"3s 零字节
-    // 救援"）：等 Port 全局 → pw-link 目标→我方 → Link 表验证 link_verified；
-    // CLI 不可用/端口超时 → target.object 救援 + 改连嫌疑 WARN。
-    // 先于常规重验（重验换节点会重置整套建链状态）。
-    perapp_link_round(sess_rc, topo);
-    match find_app_stream_node(topo, snap.pid) {
-        Some((node_id, node_name, _)) if node_id != snap.target_node => {
-            audio_log!(
-                "[audio] watchdog: per-app 节点更新 {} → {}（应用重开流），重连",
-                snap.target_node,
-                node_id
-            );
-            // 重绑新 node id：connect_capture 内 pwlink/link_verified 计数
-            // 整套重置，重新走端口级首选（裸流 + pw-link + Link 验证）
-            match connect_capture(sess_rc, CaptureMode::PerApp, node_id, &node_name, None, BindVia::PortLink) {
-                Ok(()) => {
-                    with_shared(sess_rc, |s| {
-                        s.reconnect_failures = 0;
-                        s.total_reconnects += 1;
-                    });
-                    audio_log!("[audio] watchdog: per-app 重连成功 node={}（端口级建链重启）", node_id);
-                }
-                Err(e) => note_reconnect_failure(sess_rc, format!("per-app reconnect: {}", e)),
+    // 一次五级重扫拿全证据（node id + 命中级别）——find_app_stream_node
+    // 只是它的薄包装，瞬态窗与换流分支都需要级别信息记 bind_level。
+    let matched = find_app_stream_tiered(
+        topo,
+        snap.pid,
+        crate::utils::read_proc_ppid,
+        crate::utils::read_proc_comm,
+    );
+
+    if snap.target_node == 0 {
+        // ── 瞬态节点"等再现"窗（用户日志 04:02:25.884 起形态的正确处理）──
+        match matched {
+            Some(m) => {
+                audio_log!(
+                    "[audio] watchdog: pid {} 播放流再现 node={}（新 id，level={}）— 重跑端口级建链",
+                    snap.pid, m.node.0, m.level.as_str()
+                );
+                // 本拍新节点端口多半未到齐（global 事件在途），下一拍
+                // link 轮按 WaitPorts→Link 节拍自然接力
+                rebind_target(sess_rc, &m, "再现");
+            }
+            None => {
+                audio_log_v!(
+                    "[audio] watchdog: 等目标再现 pid={} playback_nodes={}",
+                    snap.pid,
+                    topo.nodes.values().filter(|n| is_playback_stream_class(&n.media_class)).count()
+                );
             }
         }
-        Some((_, _, _)) => {
+        return;
+    }
+
+    // 节点本拍已不在表中：直接进"等再现"窗——不在本拍对（global_remove
+    // 在途、随时可能被 daemon 回收的）旧端口再发一轮 link-factory 请求。
+    if matched.is_none() {
+        // v1.6.2 要害 B：目标节点消失 = 应用静音（瞬态销毁），**不是**
+        // 会话失败——拆记账、进"等再现"窗，裸流与会话保留；只有救援
+        // 流（内容可能被 daemon 续去 sink monitor）拆流。
+        // 真失败（connect/link 异常）另走 note_reconnect_failure。
+        let rescue_via = with_shared(sess_rc, |s| s.via_target_object);
+        let first = with_shared(sess_rc, |s| target_gone_apply(s));
+        if first {
+            audio_log!(
+                "[audio] watchdog: pid {} 播放流节点已消失（瞬态）— 保留会话{}，等节点以新 id 再现（≤1s 节拍重扫，不计失败、不退避整机录音）",
+                snap.pid,
+                if rescue_via { "并拆除不可信的救援流" } else { "与裸 capture 流" }
+            );
+        }
+        if rescue_via {
+            // 救援流的 target.object 指向已死节点，daemon 可能把它续到
+            // sink monitor 上灌混音——拆流（窗内 verified 已清零，门控
+            // 已静默，这里只是断源）
+            release_captured_stream(sess_rc);
+        } else {
+            // 裸流保留：但目标节点已死，本会话为它发起的 Link proxy 全部
+            // 随之失效（daemon 节点销毁带走挂在其上的 link）——就地丢弃
+            // proxy，长会话高频瞬态下不留死对象累积。此刻在 owner 线程
+            // 循环回调内，drop 合法。
+            sess_rc.borrow_mut().created_links.clear();
+        }
+        return;
+    }
+
+    perapp_link_round(sess_rc, topo);
+
+    match matched {
+        Some(m) if m.node.0 != snap.target_node => {
+            audio_log!(
+                "[audio] watchdog: per-app 节点更新 {} → {}（应用重开流，level={}）",
+                snap.target_node, m.node.0, m.level.as_str()
+            );
+            rebind_target(sess_rc, &m, "换流");
+        }
+        Some(_) => {
             // 节点还在、id 没变 → 重绑不必要。"应用静音"的结论只在链路已
             // 成立（Link 表验证过，或救援路径由 router 建链）时才允许播报——
             // 端口级建链未完成期间本来就不该有字节，不是静音。
             // 目标有效即清零失败计数；静音只播报一次。
             let silence_note = with_shared(sess_rc, |s| {
                 s.reconnect_failures = 0;
+                s.gone_logged = false;
                 if snap.stalled
                     && (s.link_verified || s.via_target_object)
                     && !s.silence_logged
@@ -2238,11 +2629,46 @@ fn watchdog_perapp(
                 );
             }
         }
-        None => {
-            // 应用节点消失（进程退了/流关了）→ 计入失败，达阈值降级
-            audio_log!("[audio] watchdog: pid {} 播放流节点已消失", snap.pid);
-            note_reconnect_failure(sess_rc, "app stream node gone".to_string());
+        // None 分支已在前置块处理（本 match 到达时 matched 必为 Some）
+        None => {}
+    }
+}
+
+/// 目标重绑执行器（要害 B）：capture 流还活着 → 复用（只重记账，input
+/// 端口集合没变，直接对新目标的 output 端口建链）；流没了（救援拆除/异常）
+/// → connect_capture 重建裸流。换目标/退窗时 foreign_rebuilds 显式清零
+/// （connect_capture 故意不清，见其注释）。
+fn rebind_target(
+    sess_rc: &Rc<RefCell<Session>>,
+    m: &TieredMatch,
+    why: &str,
+) {
+    let (node_id, node_name) = (m.node.0, m.node.1.clone());
+    let stream_alive = sess_rc.borrow().cap_stream.is_some();
+    if stream_alive {
+        let shared = sess_rc.borrow().shared.clone();
+        if let Ok(mut s) = shared.lock() {
+            rebind_target_apply(&mut s, node_id, &node_name, m.level, Instant::now());
         }
+        audio_log!(
+            "[audio] watchdog: per-app 重绑 node={}（{}）— 复用现有 capture 流，建链账本重置",
+            node_id, why
+        );
+        return;
+    }
+    match connect_capture(sess_rc, CaptureMode::PerApp, node_id, &node_name, None, BindVia::PortLink) {
+        Ok(()) => {
+            with_shared(sess_rc, |s| {
+                s.foreign_rebuilds = 0;
+                s.reconnect_failures = 0;
+                s.total_reconnects += 1;
+            });
+            audio_log!(
+                "[audio] watchdog: per-app 重绑 node={}（{}）— 重建裸 capture 流（端口级建链重启）",
+                node_id, why
+            );
+        }
+        Err(e) => note_reconnect_failure(sess_rc, format!("per-app rebind: {}", e)),
     }
 }
 
@@ -2419,13 +2845,8 @@ fn enumerate_topology(collect_ms: u64) -> Result<PwTopology, String> {
                     return;
                 }
                 pw::types::ObjectType::Port => {
-                    let node_id = prop_u32(global.props, "node.id");
-                    if node_id != 0 {
-                        topo_ref
-                            .borrow_mut()
-                            .topo
-                            .ports
-                            .insert(global.id, (node_id, port_is_output(global.props)));
+                    if let Some(pe) = port_entry_from_props(global.props) {
+                        topo_ref.borrow_mut().topo.ports.insert(global.id, pe);
                     }
                     return;
                 }
@@ -2718,38 +3139,110 @@ where
         .or_else(|| appname_best.map(|node| TieredMatch { level: MatchLevel::Appname, node }))
 }
 
-/// pw-link 端口配对（纯函数，可单测）：目标播放节点的**输出端口**
-/// × 我方 capture 节点的**输入端口**。
+/// 端口声道键（纯函数，可单测）：从 port.name 提取声道标识。
+/// PipeWire 惯例 `<direction>_<CHANNEL>`：output_FL / input_FR / playback_LFE /
+/// monitor_FL / capture_MONO → "FL"/"FR"/"LFE"/"MONO"。无下划线或下划线后
+/// 为空（"in"/"out"/Midi 长名）→ None（无法按声道配对，交给位置兜底）。
+fn port_channel_key(name: &str) -> Option<&str> {
+    let (_, rest) = name.split_once('_')?;
+    (!rest.is_empty()).then_some(rest)
+}
+
+/// 端口级建链计划（纯函数，可单测；v1.6.2 取代旧 find_port_pair 的
+/// "猜最小 id 单对"）：目标播放节点的 output 端口 × 我方 capture 节点的
+/// input 端口，按 **channel 名配对**（output_FL→input_FL、output_FR→
+/// input_FR…），保证多声道不错位（L 灌进 R 比缺一路更糟）。
 ///
-/// PipeWire 里播放流（Stream/Output）把 PCM 从它的 output port 推向下游；
-/// 我方 capture stream（Stream/Input）从它的 input port 拉。v1.7.0 首选连法
-/// 就是显式建这一条边：裸流建好后 `pw-link <out_port> <in_port>` 定向强连
-/// （fan-out——应用→sink 原连线不动、本机照常外放，我方只是旁路分一路，
-/// 链路内容必为目标节点自身；v0.8.4 即此路径，本机验证可行）。
-/// 同级取 id 最小（端口枚举序稳定；多声部取第一对即可先通）。
-fn find_port_pair(topo: &PwTopology, target_node: u32, our_node: u32) -> Option<(u32, u32)> {
+/// 规则：
+/// 1. 双方端口集按 port id 升序稳定；任一为空 → 空计划（WaitPorts）。
+/// 2. 第一遍：声道键相等的配对（5.1 目标 → 我方 2ch 只取 FL/FR 两路，
+///    其余目标端口不连——我方只有两个 input 端口）。
+/// 3. 第二遍：双方各恰好剩一个未配对端口 → 直接配（单声道应用
+///    output_MONO→input_FL 这类命名差异场景）。
+/// 4. 兜底：第一遍产出为零（双方声道键全不同/缺失）→ 按位置顺序配
+///    min(len) 对——最坏 L/R 错位，好过永远连不上；内容归属仍由
+///    Link 表 + 外边审计把关（要害 C）。
+fn port_link_plan(topo: &PwTopology, target_node: u32, our_node: u32) -> Vec<(u32, u32)> {
     if target_node == 0 || our_node == 0 {
-        return None;
+        return Vec::new();
     }
-    let mut out_port: Option<u32> = None;
-    let mut in_port: Option<u32> = None;
-    for (port_id, (node_id, is_output)) in &topo.ports {
-        if *node_id == target_node && *is_output {
-            out_port = Some(match out_port {
-                Some(best) => best.min(*port_id),
-                None => *port_id,
-            });
-        } else if *node_id == our_node && !*is_output {
-            in_port = Some(match in_port {
-                Some(best) => best.min(*port_id),
-                None => *port_id,
-            });
+    let mut touts: Vec<(u32, Option<&str>)> = Vec::new();
+    let mut ums: Vec<(u32, Option<&str>)> = Vec::new();
+    for (pid, p) in &topo.ports {
+        if p.node == target_node && p.output {
+            touts.push((*pid, port_channel_key(&p.name)));
+        } else if p.node == our_node && !p.output {
+            ums.push((*pid, port_channel_key(&p.name)));
         }
     }
-    match (out_port, in_port) {
-        (Some(o), Some(i)) => Some((o, i)),
-        _ => None,
+    touts.sort_by_key(|(id, _)| *id);
+    ums.sort_by_key(|(id, _)| *id);
+    if touts.is_empty() || ums.is_empty() {
+        return Vec::new();
     }
+    let mut pairs: Vec<(u32, u32)> = Vec::new();
+    let mut used_t = vec![false; touts.len()];
+    let mut used_u = vec![false; ums.len()];
+    // 第一遍：声道名配对
+    for (ui, &(in_id, ik)) in ums.iter().enumerate() {
+        let Some(k) = ik else { continue };
+        for (ti, &(out_id, tk)) in touts.iter().enumerate() {
+            if !used_t[ti] && tk == Some(k) {
+                pairs.push((out_id, in_id));
+                used_t[ti] = true;
+                used_u[ui] = true;
+                break;
+            }
+        }
+    }
+    // 第二遍：各剩一个 → 直接配（mono/命名差异兜底）
+    let free_t: Vec<usize> = (0..touts.len()).filter(|i| !used_t[*i]).collect();
+    let free_u: Vec<usize> = (0..ums.len()).filter(|i| !used_u[*i]).collect();
+    if free_t.len() == 1 && free_u.len() == 1 {
+        pairs.push((touts[free_t[0]].0, ums[free_u[0]].0));
+    }
+    // 兜底：一名未配（双方声道键体系完全不同）→ 按位置配对
+    if pairs.is_empty() {
+        for ti in 0..touts.len().min(ums.len()) {
+            pairs.push((touts[ti].0, ums[ti].0));
+        }
+    }
+    pairs.sort_by_key(|(o, i)| (*i, *o));
+    pairs
+}
+
+/// 我方 capture 节点上的"非目标来源" input 边（纯函数，可单测，要害 C）：
+/// 所有进入 our_node 的 Link 中，输出端不属于 target_node 的边。
+/// 非空 = 我们的 input 端口还接着别人的 PCM（router 把孤儿流接去 sink
+/// monitor / 别的节点），内容与"仅该应用"不再等价——verified 必须撤销，
+/// link_verified 判据 = 有向目标边存在 **且** 外边数为 0。
+/// our_node 未就位（0）→ 恒空（不误报，也无从审计）。
+fn foreign_input_edges(topo: &PwTopology, our_node: u32, target_node: u32) -> Vec<u32> {
+    if our_node == 0 {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for (id, l) in &topo.links {
+        let in_node = link_side_node(topo, l.input_node, l.input_port);
+        if in_node != our_node {
+            continue;
+        }
+        let src = link_side_node(topo, l.output_node, l.output_port);
+        if src != target_node {
+            out.push(*id);
+        }
+    }
+    out.sort_unstable();
+    out
+}
+
+/// 该端口对（目标 output → 我方 input）是否已在 Link 表（幂等重发过滤：
+/// 已在表中的对不重复 create_object，防 -EEXIST 错误事件刷屏；端口 id
+/// 全局唯一，按两端 port id 匹配即可）。
+fn link_pair_present(topo: &PwTopology, out_port: u32, in_port: u32) -> bool {
+    topo.links
+        .values()
+        .any(|l| l.output_port == out_port && l.input_port == in_port)
 }
 
 /// Link 表有向边检查（纯函数，可单测）：存在一条 target_node 的端口 →
@@ -2781,55 +3274,99 @@ fn link_side_node(topo: &PwTopology, node_from_props: u32, port_id: u32) -> u32 
     if node_from_props != 0 {
         return node_from_props;
     }
-    topo.ports.get(&port_id).map(|(n, _)| *n).unwrap_or(0)
+    topo.ports.get(&port_id).map(|p| p.node).unwrap_or(0)
 }
 
-/// per-app 建链/验证轮决策（纯函数，可单测；v1.7.0 主路径状态机，替代旧
-/// "3s 零字节救援"语义）。执行动作（端口枚举/CLI/重建流）由
-/// perapp_link_round 完成。
+/// per-app 建链/验证轮决策（纯函数，可单测；v1.6.2 状态机：link-factory
+/// 幂等重发 + verified 降级 + 外边净化 + 救援兜底）。执行动作（端口枚举/
+/// create_object/重建流）由 perapp_link_round 完成。
 #[derive(Debug, PartialEq, Eq)]
 enum PwlinkStep {
-    /// 不动作：已记账验证 / CLI 后等 Link 全局 / 救援路径等 router 建链
+    /// 不动作：已记账验证 / 救援路径等 router 建链（改连嫌疑 WARN 归调用方）
     Idle,
-    /// 端口对已齐且未执行过 → `pw-link <目标output端口> <我方input端口>`
-    /// （主连接动作，内容归属的构造性保证）
+    /// 发起 link-factory 建链（首次或按 LINK_REISSUE_MS 幂等重发——
+    /// 已在 Link 表中的端口对由调用方过滤，不重复 create）
     Link,
+    /// 建链已发起、Link 全局未到齐且未到重发间隔 → 下一拍再看
+    VerifyWait,
     /// Port 全局未到齐且窗口未超 → 下一拍重试（不消耗额度）
     WaitPorts,
-    /// 等端口超 PORTS_WAIT_MS 窗口 → target.object+AUTOCONNECT 救援重建
+    /// 我方 input 端口出现非目标来源边（或目标边脏化）→ 重建裸流净化，
+    /// 不计入 reconnect_failures（不是"绑定失败"，是被 router 动过手脚）
+    Rebuild,
+    /// 建链重试耗尽 / 等端口超 PORTS_WAIT_MS → target.object+AUTOCONNECT
+    /// 救援重建（救援内容在 Link 表验证通过前一律 PCM 门控静默）
     Fallback,
-    /// Link 表出现"目标→我方"有向边 → 记账 link_verified=yes/link_method
-    /// （成功 INFO，本轮绑定一次）
+    /// Link 表"目标→我方"有向边存在且我方 input 无外来源边 → 记账
+    /// link_verified=yes/link_method（成功 INFO + 门控恢复，本轮绑定一次）
     Verified,
 }
 
-/// - `link_seen`：directed_link_present 命中——有向边存在即归属证据，不论
-///   谁建（pw-link / 救援后 router / 外部 pw-link 手工）；
+/// 判据参数（v1.6.2 全部由 perapp_link_round 从实时拓扑算出）：
+/// - `link_seen`：directed_link_present 命中——有向边存在即归属候选证据，
+///   不论谁建（link-factory / 救援后 router / 外部手工 pw-link）；
+/// - `foreign`：foreign_input_edges 计数——我方 input 还接着别的源，
+///   有向边存在也不 clean（内容=目标+混音）；
 /// - `verified`：link_verified 已记账（防成功 INFO 每拍重复）；
-/// - `via_target_object`：当前流是救援/monitor 连法——不主动建链，只等
-///   link_seen；"字节在流而无有向边"的嫌疑 WARN 由调用方负责；
-/// - `cli_done`：本目标节点已执行过 pw-link CLI（等 Link 全局到达；换节点/
-///   重绑由 connect_capture 重置）；
-/// - `ports_ready`：find_port_pair 双边齐；
-/// - `bound_ago_ms`：绑定后经过时长（PORTS_WAIT_MS 判据）。
+/// - `via_target_object`：当前流是救援/monitor 连法——不主动建链；
+/// - `issued_ago_ms`：本目标节点已发起过建链请求 → Some(距上次发起 ms)；
+///   None=本轮绑定还没发起；
+/// - `attempts`：本轮绑定已发起次数（>=MAX_LINK_ATTEMPTS 耗尽 → Fallback）；
+/// - `plan_len`：port_link_plan 端口对数（0=双边未齐）；
+/// - `bound_ago_ms`：绑定后经过时长（PORTS_WAIT_MS 判据）；
+/// - `rebuilds`：本轮绑定净化重建已用次数。
 fn pwlink_step(
     link_seen: bool,
+    foreign: usize,
     verified: bool,
     via_target_object: bool,
-    cli_done: bool,
-    ports_ready: bool,
+    issued_ago_ms: Option<u64>,
+    attempts: u32,
+    plan_len: usize,
     bound_ago_ms: u64,
+    rebuilds: u32,
 ) -> PwlinkStep {
-    if link_seen {
-        // 有向边存在：首次 Verified，之后 Idle
+    let clean_edge = link_seen && foreign == 0;
+    if clean_edge {
+        // clean 有向边存在：首次 Verified，之后 Idle
         return if verified { PwlinkStep::Idle } else { PwlinkStep::Verified };
     }
-    if verified || via_target_object || cli_done {
-        // verified 而有向边又消失（端口重建竞态/手工 unlink）：罕见，交给
-        // 重验轮处理（节点变化→重绑重建流即整套重置）；本轮不重复 CLI。
+    if link_seen || foreign > 0 {
+        // 我方 input 端口有边但不 clean：有向目标边被外来源边污染（目标+
+        // 混音求和），或裸流被 router 单方面接去别处（sink monitor）。
+        // 内容归属被破坏 → 重建裸流净化重走端口级（不计失败）；救援流
+        // 劫持也重建（给端口级再一次机会）；额度耗尽：主路径转救援
+        // （仍过门控），救援流维持 Idle 诚实报告，绝不发未验证内容。
+        if rebuilds >= MAX_FOREIGN_REBUILDS {
+            return if via_target_object {
+                PwlinkStep::Idle
+            } else {
+                PwlinkStep::Fallback
+            };
+        }
+        return PwlinkStep::Rebuild;
+    }
+    if via_target_object {
+        // 救援/monitor 且无边：建链交给 router——不主动叠边（叠了就是
+        // 目标+混音求和，更糟）。"字节在流而无 clean 边"的嫌疑 WARN 与
+        // PCM 门控归调用方（要害 C）。
         return PwlinkStep::Idle;
     }
-    if ports_ready {
+    // verified 后 clean 边又消失（罕见：手工 unlink/端口重建竞态）：调用方
+    // 已降级 link_verified=false 再来这里——无残留边时按未绑定流程重发建链。
+    if let Some(ago) = issued_ago_ms {
+        // 已发起过建链：等 Link 全局到达；超时未达按 LINK_REISSUE_MS 幂等
+        // 重发（端口集可能已换新 id），次数耗尽转救援。
+        if attempts >= MAX_LINK_ATTEMPTS {
+            return PwlinkStep::Fallback;
+        }
+        return if ago >= LINK_REISSUE_MS {
+            PwlinkStep::Link
+        } else {
+            PwlinkStep::VerifyWait
+        };
+    }
+    if plan_len > 0 {
         return PwlinkStep::Link;
     }
     if bound_ago_ms >= PORTS_WAIT_MS {
@@ -2838,70 +3375,108 @@ fn pwlink_step(
     PwlinkStep::WaitPorts
 }
 
-/// pw-link CLI 错误分类（v1.7.0 救援决策依据）：Unavailable=pw-link 无法
-/// 启动（pipewire-utils 未装）；Failed=执行报错（端口消失/daemon 拒绝）。
-/// 两种都立即转 target.object 救援，但日志分开留痕（排障语义不同）。
-enum PwCliError {
-    Unavailable(String),
-    Failed(String),
+/// owner 线程内发起一次端口级定向建链（v1.6.2，取代 pw-link CLI——
+/// CLI 同步 `Command::output()` 曾把整个 pw 事件循环冻 10s+ 且端口 id
+/// 经第二条连接的视角解析，瞬态竞态直接 EINVAL，见文头要害 A）：
+/// `core.create_object::<Link>("link-factory", 四键)`——pipewire-rs 0.8
+/// 文档示例同款，pw-link 工具在 1.4 daemon 上走的也是 link-factory
+/// （本机实测同形状边秒建）。
+/// 返回的 Link proxy **必须保活**（调用方存入 Session.created_links）：
+/// proxy drop = 向 daemon 发 destroy = 链路被拆。daemon 端的拒绝
+/// （EEXIST/端口消失等）经 core 的 error 事件回报，由 link round 的
+/// "Link 表未到齐 → 幂等重发 → 救援" 状态机兜底，不阻塞不等回执。
+fn core_link_pair(
+    core: &pw::core::Core,
+    out_node: u32,
+    out_port: u32,
+    in_node: u32,
+    in_port: u32,
+) -> Result<pw::link::Link, String> {
+    core.create_object::<pw::link::Link>(
+        "link-factory",
+        &pw::properties::properties! {
+            "link.output.node" => out_node.to_string(),
+            "link.output.port" => out_port.to_string(),
+            "link.input.node" => in_node.to_string(),
+            "link.input.port" => in_port.to_string(),
+        },
+    )
+    .map_err(|e| format!("link-factory create: {}", e))
 }
 
-/// owner 线程执行的端口级定向强连（v0.8.4 已在本机验证可行的路径，
-/// v1.7.0 升为主连接动作）：`pw-link <target 输出端口 id> <我方输入端口 id>`。
-/// CLI 短暂阻塞主循环（pw-link 只做一次 registry 往返，毫秒级），每目标
-/// 节点至多一次——不在每拍热路径。
-fn pw_cli_link(out_port: u32, in_port: u32) -> Result<(), PwCliError> {
-    let out = std::process::Command::new("pw-link")
-        .arg(out_port.to_string())
-        .arg(in_port.to_string())
-        .output()
-        .map_err(|e| {
-            PwCliError::Unavailable(format!(
-                "pw-link 不可执行（pipewire-utils 未装？）: {}",
-                e
-            ))
-        })?;
-    if !out.status.success() {
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        return Err(PwCliError::Failed(format!("pw-link failed: {}", stderr.trim())));
-    }
-    Ok(())
-}
-
-/// per-app 建链/验证轮（v1.7.0 主路径；watchdog_perapp 每拍调用）：
-/// - Link：双方 Port 全局齐 → pw-link 目标→我方。CLI 失败（不可用/报错）
-///   → 立即 target.object 救援重建（同节点不反复重试）。
-/// - Verified：Link 表确认"目标节点端口→我方节点端口"有向边 →
-///   link_verified=yes + link_method 记账 + LINK INFO（内容归属证明）。
+/// per-app 建链/验证轮（v1.6.2 主路径；watchdog_perapp 每拍调用）：
+/// - Link：双方 Port 全局到齐（或 LINK_REISSUE_MS 到点幂等重发）→
+///   会话内 link-factory 建"目标 output 端口 → 我方 input 端口"的定向边
+///   （按声道名配对，已在 Link 表的端口对跳过）——非阻塞、同连接视角。
+/// - VerifyWait：请求已发、Link 全局未到齐 → 下一拍核对。
+/// - Verified：Link 表确认"目标→我方"有向边且我方 input 无外来源边 →
+///   link_verified=yes + link_method 记账 + LINK INFO + **PCM 门控恢复**。
+/// - Rebuild：我方 input 出现外来源边（router 劫持）→ 重建裸流净化，
+///   不计入 reconnect_failures。
 /// - WaitPorts：端口时序未到 → 下拍（watchdog_tick 建链期固定 ~1s 节拍）。
-/// - Fallback：等端口窗口超时 → target.object 救援重建。
-/// - 救援路径 Idle：字节在流、窗口超、Link 表仍无目标→我方边 →
-///   monitor 改连嫌疑 WARN 一行（v1.6.0 假阳性的现场直证，每绑定一次）。
+/// - Fallback：建链重试耗尽 / 等端口窗口超时 → target.object 救援重建
+///   （救援内容在验证通过前一律门控）。
+/// - 救援路径 Idle：字节在流、窗口超、Link 表仍无 clean 有向边 →
+///   monitor 改连嫌疑 WARN 一行（每绑定一次）。
 fn perapp_link_round(sess_rc: &Rc<RefCell<Session>>, topo: &PwTopology) {
-    let (step, bind_level) = with_shared(sess_rc, |s| {
-        let cli_done = s.pwlink_tried_node != 0 && s.pwlink_tried_node == s.target_node;
+    let (step, bind_level, demoted) = with_shared(sess_rc, |s| {
+        // "等再现"窗（target=0）：建链轮无事可做，重绑分支接手
+        if s.mode != CaptureMode::PerApp || s.target_node == 0 {
+            return (PwlinkStep::Idle, s.bind_level.clone(), false);
+        }
+        let seen = directed_link_present(topo, s.target_node, s.stream_node).is_some();
+        let foreign = foreign_input_edges(topo, s.stream_node, s.target_node).len();
+        // verified 之后链路被改（边拆了/外来源边出现）：内容归属不再成立，
+        // 立即撤销记账——PCM 门控当拍生效，绝不让"曾经验证过"放行后续混音。
+        let demoted = if s.link_verified && !(seen && foreign == 0) {
+            s.link_verified = false;
+            s.link_method = None;
+            s.link_issued_node = 0;
+            s.link_attempts = 0;
+            s.link_issued_at = None;
+            true
+        } else {
+            false
+        };
+        let issued = s.link_issued_node != 0 && s.link_issued_node == s.target_node;
+        let issued_ago = if issued { s.link_issued_at.map(|t| t.elapsed().as_millis() as u64) } else { None };
+        let attempts = if issued { s.link_attempts } else { 0 };
         (
             pwlink_step(
-                directed_link_present(topo, s.target_node, s.stream_node).is_some(),
+                seen,
+                foreign,
                 s.link_verified,
                 s.via_target_object,
-                cli_done,
-                find_port_pair(topo, s.target_node, s.stream_node).is_some(),
+                issued_ago,
+                attempts,
+                port_link_plan(topo, s.target_node, s.stream_node).len(),
                 s.bound_at.elapsed().as_millis() as u64,
+                s.foreign_rebuilds,
             ),
             s.bind_level.clone(),
+            demoted,
         )
     });
+
+    if demoted {
+        let (target, our) = with_shared(sess_rc, |s| (s.target_node, s.stream_node));
+        // 分级=失败行（内容归属被破坏）：保留。
+        audio_log!(
+            "[audio] WARN link 验证撤销：node {} → 我方 {} 的有向边消失或我方 input 出现外来源边（router 改连？）— 门控重新生效，重验链路",
+            target, our
+        );
+    }
 
     match step {
         PwlinkStep::Idle => {
             // 救援路径的改连嫌疑：出字节（本轮基线后有 process 回调）且
-            // 窗口已过，Link 表却没有"目标→我方"的边。
+            // 窗口已过，Link 表却没有 clean 的"目标→我方"边。
             let warn = with_shared(sess_rc, |s| {
                 if s.mode != CaptureMode::PerApp
                     || !s.via_target_object
                     || s.link_verified
                     || s.monitor_reroute_warned
+                    || s.target_node == 0
                 {
                     return false;
                 }
@@ -2916,80 +3491,136 @@ fn perapp_link_round(sess_rc: &Rc<RefCell<Session>>, topo: &PwTopology) {
             });
             if warn {
                 let (target, our) = with_shared(sess_rc, |s| (s.target_node, s.stream_node));
-                // 分级=失败行（假阳性直证——旧版此形态被当"捕获正常"）：保留。
+                // 分级=失败行（假阳性直证——v1.6.1 此形态曾把混音外发）：保留。
                 audio_log!(
-                    "[audio] WARN target.object 救援路径：字节在流但 Link 表无 node {} → 我方 capture 节点 {} 的有向边——router 很可能把流接去了 sink monitor（内容=整机混音），link_verified=no 维持诚实",
+                    "[audio] WARN target.object 救援路径：字节在流但 Link 表无 node {} → 我方 capture 节点 {} 的 clean 有向边——router 很可能把流接去了 sink monitor（内容=整机混音）；link_verified=no，PCM 已门控不外发",
                     target, our
                 );
             }
         }
+        PwlinkStep::VerifyWait => {
+            let (target, our, attempts) = with_shared(sess_rc, |s| (s.target_node, s.stream_node, s.link_attempts));
+            audio_log_v!(
+                "[audio] 建链请求已发（第 {} 次）：等 Link 全局 target={} our={} links_in_topo={}（{}ms 未达则幂等重发）",
+                attempts, target, our, topo.links.len(), LINK_REISSUE_MS
+            );
+        }
         PwlinkStep::WaitPorts => {
             let (target, our) = with_shared(sess_rc, |s| (s.target_node, s.stream_node));
             audio_log_v!(
-                "[audio] pw-link 等待端口枚举：target={} our_stream={} ports_in_topo={} links_in_topo={}（{}ms 后转 target.object 救援）",
+                "[audio] 等待端口枚举：target={} our_stream={} ports_in_topo={} links_in_topo={}（{}ms 后转 target.object 救援）",
                 target, our, topo.ports.len(), topo.links.len(), PORTS_WAIT_MS
             );
         }
         PwlinkStep::Verified => {
-            let (via_to, target, our) = with_shared(sess_rc, |s| {
+            let (via_to, target, our, gated) = with_shared(sess_rc, |s| {
                 s.link_verified = true;
                 if s.link_method.is_none() {
-                    s.link_method = Some(if s.pwlink_tried_node == s.target_node {
-                        "pw-link".to_string()
+                    s.link_method = Some(if s.link_issued_node == s.target_node {
+                        "port-link".to_string()
                     } else {
-                        // CLI 没打过却出现有向边：外部工具/桌面策略替我们连的
-                        // ——归属同样成立，但方式必须如实记
+                        // 我们没发过建链请求却出现有向边：外部工具/桌面策略
+                        // 替我们连的——归属同样成立，但方式必须如实记
                         "external".to_string()
                     });
                 }
-                (s.via_target_object, s.target_node, s.stream_node)
+                let gated = s.gated_bytes;
+                s.gated_bytes = 0;
+                (s.via_target_object, s.target_node, s.stream_node, gated)
             });
             let link_id = directed_link_present(topo, target, our).unwrap_or(0);
             // 分级=里程碑（内容归属验证，每轮绑定一次）：保留。
             audio_log!(
-                "[audio] LINK verified: node {} -> 我方 capture 节点 {} 有向 Link（link global id={}，link={}，level={}）— link_verified=yes",
+                "[audio] LINK verified: node {} -> 我方 capture 节点 {} 有向 Link（link global id={}，link={}，level={}）— link_verified=yes，PCM 门控恢复（本绑定窗已丢弃未验证 {} bytes，不交远程）",
                 target, our, link_id,
-                if via_to { "target.object" } else { "pw-link" },
-                bind_level.as_deref().unwrap_or("?")
+                if via_to { "target.object" } else { "port-link" },
+                bind_level.as_deref().unwrap_or("?"),
+                gated
             );
         }
         PwlinkStep::Link => {
             let (target, our) = with_shared(sess_rc, |s| (s.target_node, s.stream_node));
-            let Some((out_port, in_port)) = find_port_pair(topo, target, our) else {
-                // 本轮内端口消失（应用重开流竞态）：下一拍重验轮会处理
+            let plan = port_link_plan(topo, target, our);
+            let total = plan.len();
+            let pending: Vec<(u32, u32)> = plan
+                .into_iter()
+                .filter(|(o, i)| !link_pair_present(topo, *o, *i))
+                .collect();
+            if pending.is_empty() && total > 0 {
+                // 端口对都已在 Link 表——clean 判定下一拍处理（seen 分支）
+                return;
+            }
+            let Some(core) = sess_rc.borrow().core.clone() else {
+                with_shared(sess_rc, |s| s.last_error = Some("link round: session core gone".to_string()));
                 return;
             };
-            match pw_cli_link(out_port, in_port) {
-                Ok(()) => {
-                    with_shared(sess_rc, |s| s.pwlink_tried_node = s.target_node);
-                    // 分级=里程碑（主连接动作，每节点一次）：保留。
-                    audio_log!(
-                        "[audio] pw-link 主连接执行：pw-link {} {}（target {} 输出端口 → 我方 {} 输入端口）— 等 Link 全局验证",
-                        out_port, in_port, target, our
-                    );
+            let mut created = 0usize;
+            let mut errs: Vec<String> = Vec::new();
+            for (out_port, in_port) in &pending {
+                let (out_node, in_node) = match (topo.ports.get(out_port), topo.ports.get(in_port)) {
+                    (Some(o), Some(i)) => (o.node, i.node),
+                    _ => continue, // 端口在 plan 后消失（瞬态竞态）：下拍重算
+                };
+                match core_link_pair(&core, out_node, *out_port, in_node, *in_port) {
+                    Ok(link) => {
+                        sess_rc.borrow_mut().created_links.push(link);
+                        created += 1;
+                    }
+                    Err(e) => errs.push(format!("{}→{}: {}", out_port, in_port, e)),
                 }
-                Err(e) => {
-                    let (kind, msg) = match e {
-                        PwCliError::Unavailable(m) => ("不可执行", m),
-                        PwCliError::Failed(m) => ("执行失败", m),
-                    };
-                    with_shared(sess_rc, |s| {
-                        s.pwlink_tried_node = s.target_node; // 同节点不每拍重试
-                        s.last_error = Some(format!("pw-link {}: {}", kind, msg));
-                    });
-                    audio_log!(
-                        "[audio] pw-link {}：{} — 降级 target.object+AUTOCONNECT 救援",
-                        kind, msg
-                    );
-                    target_object_rescue(sess_rc, target);
+            }
+            with_shared(sess_rc, |s| {
+                s.link_issued_node = s.target_node;
+                s.link_attempts += 1;
+                s.link_issued_at = Some(Instant::now());
+                if !errs.is_empty() {
+                    s.last_error = Some(format!("link-factory: {}", errs.join("; ")));
                 }
+            });
+            // 分级=里程碑（主连接动作，发起/重发各一次）：保留。
+            audio_log!(
+                "[audio] 端口级建链发起：link-factory 定向 {} 对（target {} 输出端口 → 我方 {} 输入端口，含声道名配对）— 等 Link 全局验证{}",
+                created, target, our,
+                if errs.is_empty() { String::new() } else { format!("，{} 对同步报错: {}", errs.len(), errs.join("; ")) }
+            );
+        }
+        PwlinkStep::Rebuild => {
+            let (target, our, name, rebuilds) = with_shared(sess_rc, |s| {
+                s.foreign_rebuilds += 1;
+                (s.target_node, s.stream_node, s.target_name.clone(), s.foreign_rebuilds)
+            });
+            let fids = foreign_input_edges(topo, our, target);
+            // 分级=失败行（router 劫持实证，要害 C 的净化动作）：保留。
+            audio_log!(
+                "[audio] WARN 我方 capture 节点 {} 的 input 出现非目标来源边（link ids={:?}，目标 {}）— 内容=目标+混音求和，不可交付；重建裸流净化（第 {}/{} 次，不计失败）",
+                our, fids, target, rebuilds, MAX_FOREIGN_REBUILDS
+            );
+            // 重建 = connect_capture 拆旧流+旧 links（release_captured_stream
+            // 内做），新流新端口，建链账本由本函数重置（foreign_rebuilds
+            // 已在上面 +1 且 connect_capture 有意不清零）
+            if let Err(e) = connect_capture(sess_rc, CaptureMode::PerApp, target, &name, None, BindVia::PortLink) {
+                note_reconnect_failure(sess_rc, format!("foreign purge rebuild: {}", e));
             }
         }
         PwlinkStep::Fallback => {
-            let (target, our) = with_shared(sess_rc, |s| (s.target_node, s.stream_node));
+            let (target, our, attempts_exhausted, rebuild_exhausted) = with_shared(sess_rc, |s| {
+                (
+                    s.target_node,
+                    s.stream_node,
+                    s.link_issued_node == s.target_node && s.link_attempts >= MAX_LINK_ATTEMPTS,
+                    s.foreign_rebuilds >= MAX_FOREIGN_REBUILDS,
+                )
+            });
+            let why = if attempts_exhausted {
+                format!("link-factory 建链 {} 次仍未在 Link 表得到 clean 有向边", MAX_LINK_ATTEMPTS)
+            } else if rebuild_exhausted {
+                format!("外来源边净化 {} 次仍未恢复 clean 链路", MAX_FOREIGN_REBUILDS)
+            } else {
+                format!("端口 {}ms 未齐", PORTS_WAIT_MS)
+            };
             audio_log!(
-                "[audio] 端口 {}ms 未齐（target={} our={} ports_in_topo={}）— 降级 target.object+AUTOCONNECT 救援",
-                PORTS_WAIT_MS, target, our, topo.ports.len()
+                "[audio] {}（target={} our={} ports_in_topo={}）— 降级 target.object+AUTOCONNECT 救援（诊断/备选：PCM 在 Link 表验证通过前门控静默）",
+                why, target, our, topo.ports.len()
             );
             target_object_rescue(sess_rc, target);
         }
@@ -3101,8 +3732,8 @@ mod tests {
         entries: &[(u32, &str, u32, &str)],
         binaries: &[&str],
         app_names: &[&str],
-        clients: &[(u32, (u32, u32))], // node_id → (client_id, client pid)
-        ports: &[(u32, (u32, bool))],  // port_id → (node_id, is_output)
+        clients: &[(u32, (u32, u32))],           // node_id → (client_id, client pid)
+        ports: &[(u32, (u32, bool, &str))],      // port_id → (node_id, is_output, port.name)
     ) -> PwTopology {
         let mut nodes = HashMap::new();
         let mut clients_map = HashMap::new();
@@ -3132,7 +3763,13 @@ mod tests {
         PwTopology {
             nodes,
             clients: clients_map,
-            ports: ports.iter().copied().collect(),
+            ports: ports
+                .iter()
+                .map(|(id, (node, out, name))| (
+                    *id,
+                    PortEntry { node: *node, output: *out, name: (*name).to_string() },
+                ))
+                .collect(),
             links: HashMap::new(),
         }
     }
@@ -3456,60 +4093,320 @@ mod tests {
     #[test]
     fn port_pair_finds_target_output_and_our_input() {
         // 目标播放节点 85 的 output 端口 (96,97)、我方 capture 节点 100 的
-        // input 端口 (101,102)；其它节点/方向的端口不参与
+        // input 端口 (101,102)；其它节点/方向的端口不参与。
+        // v1.6.2：按声道名配对——FL→FL、FR→FR（旧版"最小 id 单对"升级）。
         let t = topo_c(
             &[],
             &[],
             &[],
             &[],
             &[
-                (97u32, (85u32, true)),   // target out
-                (96u32, (85u32, true)),   // target out（更小 id 优先）
-                (98u32, (85u32, false)),  // target in（播放流无 input 端口，不参与）
-                (101u32, (100u32, false)), // our capture in
-                (102u32, (100u32, false)), // our capture in
-                (103u32, (100u32, true)),  // our monitor out（不参与）
-                (110u32, (70u32, true)),   // 别的节点（不参与）
+                (97u32, (85u32, true, "output_FR")),  // target out
+                (96u32, (85u32, true, "output_FL")),  // target out
+                (98u32, (85u32, false, "input_X")),   // target in（播放流无 input 端口，不参与）
+                (101u32, (100u32, false, "input_FL")), // our capture in
+                (102u32, (100u32, false, "input_FR")), // our capture in
+                (103u32, (100u32, true, "monitor_FL")), // our monitor out（不参与）
+                (110u32, (70u32, true, "output_FL")),  // 别的节点（不参与）
             ],
         );
-        assert_eq!(find_port_pair(&t, 85, 100), Some((96, 101)));
-        // 目标/我方任一端口未收录 → None（救援轮稍后重试，不消耗额度）
-        assert_eq!(find_port_pair(&t, 85, 0), None);
-        assert_eq!(find_port_pair(&t, 85, 999), None);
+        assert_eq!(port_link_plan(&t, 85, 100), vec![(96, 101), (97, 102)]);
+        // 目标/我方任一端口未收录 → 空计划（救援轮稍后重试，不消耗额度）
+        assert!(port_link_plan(&t, 85, 0).is_empty());
+        assert!(port_link_plan(&t, 85, 999).is_empty());
+    }
+
+    #[test]
+    fn port_channel_key_semantics() {
+        assert_eq!(port_channel_key("output_FL"), Some("FL"));
+        assert_eq!(port_channel_key("input_FR"), Some("FR"));
+        assert_eq!(port_channel_key("playback_LFE"), Some("LFE"));
+        assert_eq!(port_channel_key("capture_MONO"), Some("MONO"));
+        assert_eq!(port_channel_key("in"), None); // 无下划线
+        assert_eq!(port_channel_key("output_"), None); // 下划线后为空
+        assert_eq!(port_channel_key(""), None);
+    }
+
+    #[test]
+    fn port_link_plan_pairs_by_channel_and_bounds() {
+        // 5.1 目标 × 我方 2ch：只取 FL/FR 两路（目标多出的 LFE/SL/SR 不连——
+        // 我方只有两个 input 端口，多连也无从谈起）
+        let t = topo_c(
+            &[],
+            &[],
+            &[],
+            &[],
+            &[
+                (10u32, (5u32, true, "output_FL")),
+                (11u32, (5u32, true, "output_FR")),
+                (12u32, (5u32, true, "output_FC")),
+                (13u32, (5u32, true, "output_LFE")),
+                (14u32, (5u32, true, "output_SL")),
+                (15u32, (5u32, true, "output_SR")),
+                (20u32, (9u32, false, "input_FL")),
+                (21u32, (9u32, false, "input_FR")),
+            ],
+        );
+        assert_eq!(port_link_plan(&t, 5, 9), vec![(10, 20), (11, 21)]);
+
+        // 单声道目标（output_MONO）× 我方 2ch：name 一级全 miss，第二遍
+        // "各剩一个直接配"——MONO→FL 接住，FR 无源保持静默
+        let t2 = topo_c(
+            &[],
+            &[],
+            &[],
+            &[],
+            &[
+                (10u32, (5u32, true, "output_MONO")),
+                (20u32, (9u32, false, "input_FL")),
+                (21u32, (9u32, false, "input_FR")),
+            ],
+        );
+        assert_eq!(port_link_plan(&t2, 5, 9), vec![(10, 20)]);
+
+        // 双方声道体系完全不同（目标 output_L/R vs 我方 FL/FR）：第一遍零
+        // 配对 → 位置兜底 L→FL、R→FR（id 升序对齐），好过连不上
+        let t3 = topo_c(
+            &[],
+            &[],
+            &[],
+            &[],
+            &[
+                (30u32, (5u32, true, "output_L")),
+                (31u32, (5u32, true, "output_R")),
+                (20u32, (9u32, false, "input_FL")),
+                (21u32, (9u32, false, "input_FR")),
+            ],
+        );
+        assert_eq!(port_link_plan(&t3, 5, 9), vec![(30, 20), (31, 21)]);
+
+        // 端口名全缺失（异常 daemon 变体）：位置兜底仍给出配对
+        let t4 = topo_c(
+            &[],
+            &[],
+            &[],
+            &[],
+            &[
+                (40u32, (5u32, true, "")),
+                (41u32, (5u32, true, "")),
+                (42u32, (9u32, false, "")),
+                (43u32, (9u32, false, "")),
+            ],
+        );
+        assert_eq!(port_link_plan(&t4, 5, 9), vec![(40, 42), (41, 43)]);
+
+        // 声道错位红线：绝不把 L 灌进 R（同名优先压过位置）
+        let t5 = topo_c(
+            &[],
+            &[],
+            &[],
+            &[],
+            &[
+                (50u32, (5u32, true, "output_FR")), // 只有 FR，且 id 更小
+                (51u32, (5u32, true, "output_FL")),
+                (60u32, (9u32, false, "input_FL")),
+                (61u32, (9u32, false, "input_FR")),
+            ],
+        );
+        assert_eq!(port_link_plan(&t5, 5, 9), vec![(51, 60), (50, 61)]);
+    }
+
+    #[test]
+    fn foreign_input_edges_only_counts_other_sources() {
+        // 我方 100 的 input 边：目标 85→我方 clean；40(sink)→我方 是外来源
+        let mut t = topo_c(&[], &[], &[], &[], &[(96, (85, true, "output_FL")), (101, (100, false, "input_FL")), (41, (40, true, "monitor_FL"))]);
+        t.links.insert(210, LinkEntry { output_node: 85, output_port: 96, input_node: 100, input_port: 101 });
+        assert!(foreign_input_edges(&t, 100, 85).is_empty(), "clean 目标边不算外来源");
+        t.links.insert(211, LinkEntry { output_node: 40, output_port: 41, input_node: 100, input_port: 101 });
+        assert_eq!(foreign_input_edges(&t, 100, 85), vec![211], "sink monitor 边=外来源");
+        // 出向边（我方→别处）不参与；our_node 未就位（0）恒空
+        let mut t2 = topo_c(&[], &[], &[], &[], &[]);
+        t2.links.insert(212, LinkEntry { output_node: 100, output_port: 101, input_node: 85, input_port: 96 });
+        assert!(foreign_input_edges(&t2, 100, 85).is_empty());
+        assert!(foreign_input_edges(&t2, 0, 85).is_empty());
+    }
+
+    #[test]
+    fn link_pair_present_idempotency_filter() {
+        let mut t = topo_c(&[], &[], &[], &[], &[]);
+        t.links.insert(210, LinkEntry { output_node: 85, output_port: 96, input_node: 100, input_port: 101 });
+        assert!(link_pair_present(&t, 96, 101));
+        assert!(!link_pair_present(&t, 96, 102), "同 out 不同 in 不算");
+        assert!(!link_pair_present(&t, 97, 101), "同 in 不同 out 不算");
+        assert!(!link_pair_present(&t, 0, 0));
+    }
+
+    #[test]
+    fn pcm_gate_matrix() {
+        // 要害 C：per-app 未验证 = 关；验证后 = 开；monitor（手动通道）
+        // 恒开（用户显式选择整机）；waiting 无流恒开（no-op）
+        assert!(!pcm_gate_open(CaptureMode::PerApp, false));
+        assert!(pcm_gate_open(CaptureMode::PerApp, true));
+        assert!(pcm_gate_open(CaptureMode::MonitorFallback, false));
+        assert!(pcm_gate_open(CaptureMode::Waiting, false));
     }
 
     #[test]
     fn pwlink_step_state_machine() {
-        // 主路径（v1.7.0）：端口对一齐立刻 pw-link——不再"等 3s 零字节"
-        assert_eq!(pwlink_step(false, false, false, false, true, 10), PwlinkStep::Link);
+        // 主路径（v1.6.2）：端口对一齐（plan_len>0）且未发起过 → Link
+        assert_eq!(
+            pwlink_step(false, 0, false, false, None, 0, 2, 10, 0),
+            PwlinkStep::Link
+        );
         // 端口未到齐、窗口未超 → WaitPorts（~1s 节拍重试，不消耗额度）
         assert_eq!(
-            pwlink_step(false, false, false, false, false, PORTS_WAIT_MS - 1),
+            pwlink_step(false, 0, false, false, None, 0, 0, PORTS_WAIT_MS - 1, 0),
             PwlinkStep::WaitPorts
         );
-        // 端口等待超窗 → target.object 救援
+        // 端口等待超 PORTS_WAIT_MS 窗口 → target.object 救援
         assert_eq!(
-            pwlink_step(false, false, false, false, false, PORTS_WAIT_MS),
+            pwlink_step(false, 0, false, false, None, 0, 0, PORTS_WAIT_MS, 0),
             PwlinkStep::Fallback
         );
-        // CLI 已打过：等 Link 全局到达期间不再重复打
-        assert_eq!(pwlink_step(false, false, false, true, true, 10_000), PwlinkStep::Idle);
-        // Link 表出现有向边：首次 Verified（INFO 一次），之后 Idle
-        assert_eq!(pwlink_step(true, false, false, true, false, 10_000), PwlinkStep::Verified);
-        assert_eq!(pwlink_step(true, true, false, true, false, 20_000), PwlinkStep::Idle);
-        // 救援路径（target.object）的有向边同样 Verified——内容归属看 Link 表，
-        // 不看连法宣称
-        assert_eq!(pwlink_step(true, false, true, false, false, 10_000), PwlinkStep::Verified);
-        // 救援路径字节在流但无有向边：状态机不干预（改连嫌疑由调用方 WARN）
-        assert_eq!(pwlink_step(false, false, true, false, true, 10_000), PwlinkStep::Idle);
-        // verified 后有向边又消失（unlink/端口重建竞态）：不重复 CLI、不重建
-        assert_eq!(pwlink_step(false, true, false, true, true, 30_000), PwlinkStep::Idle);
+        // 已发起、Link 全局未到齐、未到重发间隔 → VerifyWait（不空转 CLI）
+        assert_eq!(
+            pwlink_step(false, 0, false, false, Some(LINK_REISSUE_MS - 1), 1, 2, 3_000, 0),
+            PwlinkStep::VerifyWait
+        );
+        // 已发起、到重发间隔、额度未耗尽 → Link 幂等重发
+        assert_eq!(
+            pwlink_step(false, 0, false, false, Some(LINK_REISSUE_MS), 1, 2, 4_000, 0),
+            PwlinkStep::Link
+        );
+        // 重发额度耗尽 → 救援（要害 A 的"发起即完事"不再成立）
+        assert_eq!(
+            pwlink_step(false, 0, false, false, Some(30_000), MAX_LINK_ATTEMPTS, 2, 30_000, 0),
+            PwlinkStep::Fallback
+        );
+        // Link 表出现 clean 有向边：首次 Verified（INFO 一次），之后 Idle
+        assert_eq!(
+            pwlink_step(true, 0, false, false, Some(100), 1, 0, 10_000, 0),
+            PwlinkStep::Verified
+        );
+        assert_eq!(
+            pwlink_step(true, 0, true, false, Some(100), 1, 0, 20_000, 0),
+            PwlinkStep::Idle
+        );
+        // 有向边存在但被我方 input 的外来源边污染（目标+混音求和）→ 净化重建
+        assert_eq!(
+            pwlink_step(true, 1, false, false, Some(100), 1, 0, 10_000, 0),
+            PwlinkStep::Rebuild
+        );
+        // verified 之后边被污染（调用方已先降级再进来）：同样 Rebuild
+        assert_eq!(
+            pwlink_step(true, 2, false, false, Some(100), 1, 0, 30_000, 1),
+            PwlinkStep::Rebuild
+        );
+        // 重建额度耗尽（主路径流）→ 救援重建（内容仍过门控）
+        assert_eq!(
+            pwlink_step(true, 1, false, false, Some(100), 1, 0, 30_000, MAX_FOREIGN_REBUILDS),
+            PwlinkStep::Fallback
+        );
+        // 救援路径（target.object）的 clean 边同样 Verified——内容归属看
+        // Link 表，不看连法宣称
+        assert_eq!(
+            pwlink_step(true, 0, false, true, None, 0, 0, 10_000, 0),
+            PwlinkStep::Verified
+        );
+        // 救援路径无干净边：不叠端口级动作（改连嫌疑 WARN + 门控归调用方）
+        assert_eq!(
+            pwlink_step(false, 0, false, true, None, 0, 2, 10_000, 0),
+            PwlinkStep::Idle
+        );
+        // 救援流被劫持出现外来源边：额度内净化重建（v1.6.1 的混音形态
+        // 正是这条都不做——门控之外再多一次找回真窗口的机会）
+        assert_eq!(
+            pwlink_step(false, 1, false, true, None, 0, 2, 10_000, 0),
+            PwlinkStep::Rebuild
+        );
+        // 救援流劫持且额度耗尽 → Idle 诚实等待（门控保证不外发）
+        assert_eq!(
+            pwlink_step(false, 1, false, true, None, 0, 2, 10_000, MAX_FOREIGN_REBUILDS),
+            PwlinkStep::Idle
+        );
+        // verified=true 但 clean 边又消失且无残留：按未绑定流程走重发逻辑
+        assert_eq!(
+            pwlink_step(false, 0, false, false, Some(LINK_REISSUE_MS + 1), 1, 2, 30_000, 0),
+            PwlinkStep::Link
+        );
+    }
+
+    #[test]
+    fn target_gone_apply_marks_window_and_revokes_verification() {
+        // 要害 B：瞬态节点消失 = 等再现窗（target 清零、账本重置、
+        // verified 撤销），会话与裸流保留——不是失败
+        let mut s = AudioCaptureState::new(100);
+        s.mode = CaptureMode::PerApp;
+        s.target_node = 86;
+        s.target_name = "Google Chrome".to_string();
+        s.stream_node = 100;
+        s.link_verified = true;
+        s.link_method = Some("port-link".to_string());
+        s.link_issued_node = 86;
+        s.link_attempts = 2;
+        s.link_issued_at = Some(Instant::now());
+        s.gated_bytes = 555;
+        assert!(target_gone_apply(&mut s), "首次消失必须打日志");
+        assert_eq!(s.target_node, 0, "等再现窗以 target=0 标记");
+        assert!(!s.link_verified, "目标没了内容不再可证，verified 撤销（门控随之生效）");
+        assert_eq!(s.link_method, None);
+        assert_eq!(s.link_issued_node, 0);
+        assert_eq!(s.link_attempts, 0);
+        assert!(s.link_issued_at.is_none());
+        // 窗内重复应用（防御：正常流不会到这，重验分支 target=0 先行）
+        assert!(!target_gone_apply(&mut s), "窗内不重复打日志");
+        // reconnect_failures 不受影响——消失不是失败
+        assert_eq!(s.reconnect_failures, 0);
+    }
+
+    #[test]
+    fn rebind_target_apply_reuses_stream_and_resets_ledger() {
+        // 要害 B/E：节点以新 id 再现 → 复用流重绑，建链账本整套归零，
+        // 失败计数清零、重连计数 +1、外边净化额度清零（新目标新账）
+        let mut s = AudioCaptureState::new(100);
+        s.mode = CaptureMode::PerApp;
+        s.target_node = 0;
+        s.link_issued_node = 86; // 旧目标残留
+        s.link_attempts = 3;
+        s.link_issued_at = Some(Instant::now());
+        s.foreign_rebuilds = 1;
+        s.reconnect_failures = 2;
+        s.link_verified = false;
+        s.total_bytes = 1234;
+        s.capture_events = 42;
+        s.gate_logged = true;
+        let now = Instant::now();
+        rebind_target_apply(&mut s, 99, "Google Chrome", MatchLevel::Name, now);
+        assert_eq!(s.target_node, 99);
+        assert_eq!(s.target_name, "Google Chrome");
+        assert_eq!(s.bind_level.as_deref(), Some("name"));
+        assert_eq!(s.link_issued_node, 0, "新目标重新发起");
+        assert_eq!(s.link_attempts, 0);
+        assert!(s.link_issued_at.is_none());
+        assert_eq!(s.foreign_rebuilds, 0, "新目标净化额度重置");
+        assert_eq!(s.reconnect_failures, 0);
+        assert_eq!(s.total_reconnects, 1);
+        assert_eq!(s.bind_events, 42, "交付基线跟到当前事件数");
+        assert!(!s.gate_logged, "新的门控日志窗口");
+        assert!(!s.link_verified);
+    }
+
+    #[test]
+    fn new_state_fields_default_sane_for_gate_and_ledger() {
+        let s = AudioCaptureState::new(7);
+        assert_eq!(s.link_issued_node, 0);
+        assert_eq!(s.link_attempts, 0);
+        assert!(s.link_issued_at.is_none());
+        assert_eq!(s.foreign_rebuilds, 0);
+        assert!(!s.gone_logged);
+        assert_eq!(s.gated_bytes, 0);
+        assert!(!s.gate_logged);
     }
 
     #[test]
     fn directed_link_present_semantics() {
         // 正常有向边（link props 四键齐）：target 85 output → our 100 input
-        let mut t = topo_c(&[], &[], &[], &[], &[(96, (85, true)), (101, (100, false))]);
+        let mut t = topo_c(&[], &[], &[], &[], &[(96, (85, true, "output_FL")), (101, (100, false, "input_FL"))]);
         t.links.insert(
             210,
             LinkEntry { output_node: 85, output_port: 96, input_node: 100, input_port: 101 },
@@ -3523,7 +4420,7 @@ mod tests {
         );
         assert_eq!(directed_link_present(&rev, 85, 100), None);
         // node 键缺席（global props 稀疏变体）：经 ports 表反查补齐
-        let mut byport = topo_c(&[], &[], &[], &[], &[(96, (85, true)), (101, (100, false))]);
+        let mut byport = topo_c(&[], &[], &[], &[], &[(96, (85, true, "output_FL")), (101, (100, false, "input_FL"))]);
         byport.links.insert(
             212,
             LinkEntry { output_node: 0, output_port: 96, input_node: 0, input_port: 101 },
@@ -3705,15 +4602,15 @@ mod tests {
         // node 90 pid=222(pipewire-pulse)、client 87→222、binary=chrome、
         // node.name="Google Chrome"；目标窗口 pid=196793 comm=chrome，
         // 与 222 无树关系。端到端顺序 waiting 重扫 → Bind(name, node 90)
-        // → connect_capture(裸流, v1.7.0 主路径) → find_port_pair 必须给出
-        // pw-link 主建链端口对（node 90 output × 我方 capture input）——
+        // → connect_capture(裸流, v1.7.0 主路径) → port_link_plan 必须给出
+        // 主建链端口对（node 90 output × 我方 capture input）——
         // 端口级直连是首选连法，Link 表随后验证 link_verified。
         let t = topo_c(
             &[(90, "Stream/Output/Audio", 222, "Google Chrome")],
             &["chrome"],
             &["Google Chrome"],
             &[(90u32, (87u32, 222u32))],
-            &[(93u32, (90u32, true)), (101u32, (777u32, false))],
+            &[(93u32, (90u32, true, "output_FL")), (101u32, (777u32, false, "input_FL"))],
         );
         match waiting_scan_once(&t, 196793, |_| None, |p| {
             if p == 196793 { Some("chrome".to_string()) } else { None }
@@ -3721,7 +4618,7 @@ mod tests {
             WaitingEvent::Bind(m) => {
                 assert_eq!(m.level, MatchLevel::Name);
                 assert_eq!(m.node.0, 90, "binary==comm 必须 name 级命中 node 90");
-                assert_eq!(find_port_pair(&t, m.node.0, 777), Some((93, 101)), "救援端口对必须在");
+                assert_eq!(port_link_plan(&t, m.node.0, 777), vec![(93, 101)], "主建链端口对必须在");
             }
             WaitingEvent::Stay => panic!("binary=chrome 场景绝不再四级全 miss"),
         }
@@ -4009,26 +4906,52 @@ mod repro_tests {
         let want_target = format!("\"target_node\":{},", node_id);
         assert!(status0.contains(&want_target), "target 应为应用节点: {status0}");
 
-        // 等 process 回调产数据（最多 4s）
-        let deadline = std::time::Instant::now() + Duration::from_secs(4);
+        // 等"验证 + 交付"：v1.6.2 起 PCM 只在 Link 表验证通过后交付，
+        // 观察窗放宽到 10s（等端口 global→建链→Link 全局三拍）。
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
         let mut got = 0usize;
+        let mut status1 = get_audio_capture_status();
         while std::time::Instant::now() < deadline {
             if let Some(p) = poll_audio_capture() {
                 got += p.len().saturating_sub(8);
-                if got > 4096 {
-                    break;
-                }
+            }
+            status1 = get_audio_capture_status();
+            if got > 4096 && status1.contains(r#""link_verified":true"#) {
+                break;
             }
             std::thread::sleep(Duration::from_millis(200));
         }
-        let status1 = get_audio_capture_status();
         eprintln!("status@data: {status1}");
+        let verified = status1.contains(r#""link_verified":true"#);
+        // 交付后独立枚举对拍：Link 表里必须真实存在"目标→我方"有向边
+        // （会话状态自说自话不算数，daemon 视角为准——验收现场形态）
+        let chk = enumerate_topology(400).expect("enum");
+        let (target_n, our_n) = (
+            status1
+                .split("\"target_node\":")
+                .nth(1)
+                .and_then(|r| r.split(',').next())
+                .and_then(|s| s.parse::<u32>().ok())
+                .unwrap_or(0),
+            status1
+                .split("\"stream_node\":")
+                .nth(1)
+                .and_then(|r| r.split(',').next())
+                .and_then(|s| s.parse::<u32>().ok())
+                .unwrap_or(0),
+        );
+        let edge = directed_link_present(&chk, target_n, our_n);
         stop_audio_capture();
         let _ = child.kill();
         let _ = child.wait();
         let _ = std::fs::remove_file(&wav);
 
-        assert!(got > 0, "per-app 捕获 process 回调无数据（status: {status1}）");
+        assert!(verified, "per-app 交付时 link_verified 必须为 yes（门控契约）: {status1}");
+        assert!(got > 0, "per-app 捕获无交付（status: {status1}）");
+        assert!(
+            edge.is_some(),
+            "daemon 枚举须见 node {target_n} → 我方 {our_n} 有向 Link（独立对拍）: {status1}"
+        );
         assert!(
             status1.contains(r#""mode":"per-app""#),
             "捕获中 mode 应稳定为 per-app: {status1}"
@@ -4048,9 +4971,10 @@ mod repro_tests {
     }
 
     /// watchdog 生命周期 live 验证（本机 PipeWire，全程 ~40s）：
-    /// 1. per-app 捕获有数据；
-    /// 2. 杀掉应用 → 节点消失 → 连续失败后自动退回 waiting（带 reason，
-    ///    绝不进 monitor——用户裁定 2026-11-30）；
+    /// 1. per-app 捕获交付有数据（先过 Link 表验证，v1.6.2 门控）；
+    /// 2. 杀掉应用 → 瞬态节点消失 → **会话保留**进 target_reacquire 等
+    ///    再现窗，门控内零交付，绝不进 monitor（v1.6.2 要害 B/C；旧形态
+    ///    "3 次失败退回 waiting"已按 2026-12-03 报障#2 修复）；
     /// 3. 会话启动时应用还没有节点（sh sleep→exec paplay，pid 不变）→
     ///    启动即 waiting，节点出现后 watchdog 自动绑定 per-app。
     /// 跑法：cargo test -- --ignored --test-threads=1 watchdog_fallback_promotion_live
@@ -4096,28 +5020,56 @@ mod repro_tests {
         }
         eprintln!("[test] stage1 per-app streaming OK");
 
-        // ── 2. 应用消失 → 自动退回 waiting（不再 monitor，裁定 2026-11-30）─
+        // ── 2. 应用消失（瞬态节点销毁）→ **不拆会话**，进 target_reacquire 等
+        //    再现窗（v1.6.2 要害 B）；绝不进 monitor。旧版此段等的是
+        //    "3/3 失败退回 waiting"——正是要修的形态。
         let _ = child.kill();
         let _ = child.wait();
-        let deadline = std::time::Instant::now() + Duration::from_secs(20);
-        let mut degraded = String::new();
+        let deadline = std::time::Instant::now() + Duration::from_secs(15);
+        let mut reacquire = String::new();
         while std::time::Instant::now() < deadline {
             let st = get_audio_capture_status();
             eprintln!("[test] stage2 poll: {st}");
-            if st.contains(r#""mode":"monitor-fallback""#) {
-                panic!("绝不允许自动进 monitor-fallback（录整机）: {st}");
-            }
-            if st.contains(r#""mode":"waiting""#) {
-                degraded = st;
+            assert!(
+                !st.contains(r#""mode":"monitor-fallback""#),
+                "绝不允许自动进 monitor-fallback（录整机）: {st}"
+            );
+            // 瞬态消失要么进等再现窗（stage=target_reacquire，会话存活），
+            // 要么（极端 daemon 时序）短暂显示 gated/pending，都不得退 monitor。
+            if st.contains(r#""stage":"target_reacquire""#) {
+                reacquire = st;
                 break;
             }
-            std::thread::sleep(Duration::from_millis(1000));
+            std::thread::sleep(Duration::from_millis(500));
         }
         assert!(
-            !degraded.is_empty() && degraded.contains("fallback_reason"),
-            "应用消失后应退回 waiting（带 reason）: {degraded}"
+            !reacquire.is_empty() && reacquire.contains(r#""mode":"per-app""#),
+            "应用消失后应保留会话进 target_reacquire 等再现（mode 仍 per-app）: {reacquire}"
         );
-        eprintln!("[test] stage2 degraded-to-waiting OK: {degraded}");
+        assert!(
+            reacquire.contains(r#""awaiting_target":true"#),
+            "awaiting_target 标记必须为 true: {reacquire}"
+        );
+        // 拆掉前段已交付缓冲后，确认瞬态窗内不再交付新 PCM（要害 C：无
+        // clean 链路 = 门控静默）
+        let _ = poll_audio_capture();
+        let st_after_drain = get_audio_capture_status();
+        let d0: u64 = st_after_drain
+            .split("\"delivered_bytes\":")
+            .nth(1)
+            .and_then(|r| r.split(',').next())
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(0);
+        std::thread::sleep(Duration::from_millis(2500));
+        let st_now = get_audio_capture_status();
+        let d1: u64 = st_now
+            .split("\"delivered_bytes\":")
+            .nth(1)
+            .and_then(|r| r.split(',').next())
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(0);
+        assert_eq!(d0, d1, "瞬态窗内不得有新 PCM 交付（门控）：d0={d0} d1={d1}");
+        eprintln!("[test] stage2 target_reacquire-hold OK: {st_now}");
 
         // ── 3. 节点后到 → waiting 自动绑定 per-app ─────────────
         stop_audio_capture();
@@ -4723,16 +5675,20 @@ mod repro_tests {
             let t0 = std::time::Instant::now();
             let mut got: usize = 0;
             let mut curve: Vec<(u64, usize)> = Vec::new(); // (ms, 累计字节) 采样
-            // 观察 8s：v1.7.0 端口级主链路——裸流 ~1s 内端口齐即 pw-link，
-            // Link 验证随后；target.object 救援仅在 CLI/端口异常时兜底
-            for _ in 0..40 {
+            let mut verified = false;
+            // 观察 12s：v1.6.2 端口级主链路——裸流端口齐即 link-factory 建链
+            // （非阻塞、按 ~1s 拍幂等推进），Link 表验证当拍门控开放才计交付；
+            // target.object 救援仅在建链额度耗尽时兜底（交付同样过门控）。
+            for _ in 0..60 {
                 if let Some(p) = poll_audio_capture() {
                     got += p.len().saturating_sub(8);
                 }
+                let stw = get_audio_capture_status();
+                verified = stw.contains(r#""link_verified":true"#);
                 if curve.last().is_none_or(|(_, g)| *g != got) {
                     curve.push((t0.elapsed().as_millis() as u64, got));
                 }
-                if got > 4096 || t0.elapsed() >= Duration::from_secs(8) {
+                if (got > 4096 && verified) || t0.elapsed() >= Duration::from_secs(12) {
                     break;
                 }
                 std::thread::sleep(Duration::from_millis(200));
@@ -4751,17 +5707,464 @@ mod repro_tests {
                 .unwrap_or("null(target.object)")
                 .to_string();
             eprintln!(
-                "[live:{comm}] 绑定后 bytes={got} bind_level={bl} link_method={lm} curve={curve:?}"
+                "[live:{comm}] 绑定后 delivered={got} verified={verified} bind_level={bl} link_method={lm} curve={curve:?}"
             );
-            eprintln!("[live:{comm}] status@end: {st1}");
+            let st_end = get_audio_capture_status();
+            eprintln!("[live:{comm}] status@end: {st_end}");
             stop_audio_capture();
             let _ = child.kill();
             let _ = child.wait();
             assert!(
+                verified,
+                "[live:{comm}] 12s 内 Link 表未验证出 clean 有向边（v1.6.2 门控契约：无验证必无交付）: {st_end}"
+            );
+            assert!(
                 got > 0,
-                "[live:{comm}] 8s 内无字节：pw-link 端口级主连接与 target.object 救援都没通（status: {st1}）"
+                "[live:{comm}] 已 verified 但无交付字节（异常：门控应已开）: {st_end}"
             );
         }
         let _ = std::fs::remove_file(&wav);
     }
+
+    // ── v1.6.2 验收 live 用例：瞬态节点重绑 + 门控 ──────────────────────
+
+    /// agent 命令（测试线程 → 声源线程）：Play=起一轮播放流，Quit=退出。
+    #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+    enum AgentCmd {
+        Play,
+        Quit,
+    }
+
+    /// 瞬态声源 agent（agent 线程 own 全部 pw 对象，单所有者纪律同
+    /// session_main）：由测试线程命令通道驱动，每轮 Play 建一条本进程
+    /// （pid 恒定）的 Stream/Output/Audio 播放流；drop_flag/stop 置位即
+    /// 拆流并停在原地，直到下一个 Play——**瞬态窗内节点确定缺席**（无
+    /// 固定 gap 竞态），完全等价 Chrome 暂停/恢复播放（节点销毁、以新
+    /// id 再现、进程 pid 不变）。
+    /// phase 协议：1=本轮 Ready（已 connect），2=本轮 Gone（节点已拆）。
+    /// 每轮节点名 wc-transient-src-{round}：即便 daemon 复用 global id，
+    /// 测试仍能分辨"重绑到新节点"。
+    fn transient_source_agent(
+        cmd_rx: Receiver<AgentCmd>,
+        phase_tx: Sender<u32>,
+        drop_flag: Arc<std::sync::atomic::AtomicBool>,
+        stop: Arc<std::sync::atomic::AtomicBool>,
+    ) {
+        pw::init();
+        let mut round = 0u32;
+        loop {
+            match cmd_rx.recv() {
+                Ok(AgentCmd::Play) => {}
+                Ok(AgentCmd::Quit) | Err(_) => break,
+            }
+            if stop.load(std::sync::atomic::Ordering::SeqCst) {
+                break;
+            }
+            let name = format!("wc-transient-src-{round}");
+            match agent_round_play(&name, &phase_tx, &drop_flag, &stop) {
+                Ok(()) => {
+                    let _ = phase_tx.send(2);
+                }
+                Err(e) => {
+                    eprintln!("[agent] 轮 {round} 异常: {e}");
+                    let _ = phase_tx.send(9);
+                    break;
+                }
+            }
+            round += 1;
+        }
+    }
+
+    /// 一轮播放：建流 → Ready → mainloop.run（quiter 线程轮询 drop/stop，
+    /// 到点 quit）→ 拆流（listener/stream 显式先 drop，client 断开时 daemon
+    /// 兜底清节点）→ Gone。全部 pw 对象只在本线程创建/销毁。
+    fn agent_round_play(
+        node_name: &str,
+        phase_tx: &Sender<u32>,
+        drop_flag: &Arc<std::sync::atomic::AtomicBool>,
+        stop: &Arc<std::sync::atomic::AtomicBool>,
+    ) -> Result<(), String> {
+        let mainloop = pw::main_loop::MainLoop::new(None).map_err(|e| e.to_string())?;
+        let context = pw::context::Context::new(&mainloop).map_err(|e| e.to_string())?;
+        let core = context.connect(None).map_err(|e| e.to_string())?;
+        // 声源内容无所谓（Link 归属验证与交付看拓扑/字节存在性）：推静音帧
+        // 保持 graph 激活，我方 capture 才有真实 process 回调。
+        let props = pw::properties::properties! {
+            *pw::keys::MEDIA_TYPE => "Audio",
+            *pw::keys::MEDIA_CATEGORY => "Playback",
+            *pw::keys::MEDIA_ROLE => "Game",
+            "node.name" => node_name,
+        };
+        let stream = pw::stream::Stream::new(&core, node_name, props).map_err(|e| e.to_string())?;
+        let listener = stream
+            .add_local_listener::<()>()
+            .process(|s, _| {
+                while let Some(mut b) = s.dequeue_buffer() {
+                    let datas = b.datas_mut();
+                    let Some(d) = datas.first_mut() else { break };
+                    let n = {
+                        let Some(buf) = d.data() else { break };
+                        (1024usize * 4).min(buf.len())
+                    };
+                    {
+                        let c = d.chunk_mut();
+                        *c.size_mut() = n as u32;
+                        *c.offset_mut() = 0;
+                    }
+                    if let Some(buf) = d.data() {
+                        buf[..n].fill(0);
+                    }
+                }
+            })
+            .register()
+            .map_err(|e| e.to_string())?;
+        // S16LE / 48k / 2ch——与 connect_capture 的接收侧约定一致
+        let format_obj = pw::spa::pod::object!(
+            pw::spa::utils::SpaTypes::ObjectParamFormat,
+            pw::spa::param::ParamType::EnumFormat,
+            pw::spa::pod::property!(
+                pw::spa::param::format::FormatProperties::MediaType,
+                Id,
+                pw::spa::param::format::MediaType::Audio
+            ),
+            pw::spa::pod::property!(
+                pw::spa::param::format::FormatProperties::MediaSubtype,
+                Id,
+                pw::spa::param::format::MediaSubtype::Raw
+            ),
+            pw::spa::pod::property!(
+                pw::spa::param::format::FormatProperties::AudioFormat,
+                Id,
+                pw::spa::param::audio::AudioFormat::S16LE
+            ),
+            pw::spa::pod::property!(
+                pw::spa::param::format::FormatProperties::AudioRate,
+                Int,
+                48000
+            ),
+            pw::spa::pod::property!(
+                pw::spa::param::format::FormatProperties::AudioChannels,
+                Int,
+                2
+            ),
+        );
+        let values = pw::spa::pod::serialize::PodSerializer::serialize(
+            std::io::Cursor::new(Vec::new()),
+            &pw::spa::pod::Value::Object(format_obj),
+        )
+        .map_err(|e| e.to_string())?
+        .0
+        .into_inner();
+        let mut params = [pw::spa::pod::Pod::from_bytes(&values).ok_or("pod from bytes")?];
+        stream
+            .connect(
+                pw::spa::utils::Direction::Output,
+                None,
+                pw::stream::StreamFlags::MAP_BUFFERS | pw::stream::StreamFlags::AUTOCONNECT,
+                &mut params,
+            )
+            .map_err(|e| e.to_string())?;
+        let _ = phase_tx.send(1);
+        let (q_tx, q_rx) = mpsc::channel();
+        let ml = MainLoopPtr(mainloop.as_raw_ptr());
+        let drop_w = drop_flag.clone();
+        let stop_w = stop.clone();
+        let quiter = std::thread::Builder::new()
+            .name(format!("wc-agent-quit-{node_name}"))
+            .spawn(move || agent_quit_watcher(ml, 60_000, drop_w, stop_w, q_tx))
+            .map_err(|e| e.to_string())?;
+        mainloop.run();
+        let _ = q_rx.recv_timeout(Duration::from_secs(5));
+        let _ = quiter.join();
+        // run 已返回：本线程显式拆 stream（client 尚在，daemon 即时销毁
+        // 节点并广播 global_remove——瞬态窗口的"销毁"事件源），context/
+        // mainloop 随作用域逆序释放。
+        drop(listener);
+        drop(stream);
+        Ok(())
+    }
+
+    /// drop/stop 看护线程：100ms 轮询，任一置位或到 max_ms 即 quit
+    /// （跨线程 pw_main_loop_quit 为 libpipewire 文档保证的安全用法，
+    /// 同 mainloop_quit_after）。
+    fn agent_quit_watcher(
+        ml: MainLoopPtr,
+        max_ms: u64,
+        drop_flag: Arc<std::sync::atomic::AtomicBool>,
+        stop: Arc<std::sync::atomic::AtomicBool>,
+        ack: Sender<()>,
+    ) {
+        use std::sync::atomic::Ordering;
+        let t0 = Instant::now();
+        while t0.elapsed() < Duration::from_millis(max_ms) {
+            if drop_flag.load(Ordering::SeqCst) || stop.load(Ordering::SeqCst) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        unsafe { pw::sys::pw_main_loop_quit(ml.0) };
+        let _ = ack.send(());
+    }
+
+    fn json_num(st: &str, key: &str) -> u64 {
+        st.split(&format!("\"{key}\":"))
+            .nth(1)
+            .and_then(|r| r.split(',').next())
+            .map(|s| s.trim_end_matches('}').trim())
+            .and_then(|s| s.parse::<u64>().ok())
+            .unwrap_or(u64::MAX)
+    }
+
+    fn wait_status(pred: impl Fn(&str) -> bool, secs: u64) -> Option<String> {
+        let dl = Instant::now() + Duration::from_secs(secs);
+        while Instant::now() < dl {
+            let st = get_audio_capture_status();
+            if pred(&st) {
+                return Some(st);
+            }
+            std::thread::sleep(Duration::from_millis(250));
+        }
+        None
+    }
+
+    /// 轮询枚举直到指定名字的播放流节点出现（≤6s），返回 node id。
+    fn wait_src_node_named(want: &str) -> Option<u32> {
+        let dl = Instant::now() + Duration::from_secs(6);
+        while Instant::now() < dl {
+            if let Ok(t) = enumerate_topology(300) {
+                if let Some((id, _)) = t
+                    .nodes
+                    .iter()
+                    .find(|(_, n)| n.name == want && is_playback_stream_class(&n.media_class))
+                {
+                    return Some(*id);
+                }
+            }
+            std::thread::sleep(Duration::from_millis(300));
+        }
+        None
+    }
+
+    /// v1.6.2 验收 live 用例（对应用户 2026-12-03 报障#2 的现场形态逐项复现，
+    /// 确定性协议：节点缺席窗内保持缺席直到显式再 Play）：
+    /// 1. 绑定后 ≤14s link_verified=yes；独立枚举（pw-dump 同源）确认
+    ///    Link 表存在"目标 output 端口 → 我方 input 端口"有向边、
+    ///    我方节点 input 无外来源边；随后交付字节 >0
+    ///    （门控契约：先验证后交付）；
+    /// 2. 节点销毁（agent 拆流并驻留）→ 会话不拆：mode 仍 per-app、
+    ///    stage=target_reacquire、awaiting_target=true；瞬态窗内
+    ///    delivered_bytes 零增长（门控静默）、reconnects 不因消失增长、
+    ///    绝不进 waiting/monitor；
+    /// 3. 同 pid 新节点再现（新名字/新或复用 id）→ ≤14s 自动重绑并
+    ///    重验证（端口级建链重跑），交付恢复。
+    /// 全程 ~40-60s。跑法：
+    ///   cargo test -- --ignored --test-threads=1 port_link_transient_rebind_live
+    #[test]
+    #[ignore = "需要运行中的 PipeWire 守护（agent 线程制造确定性瞬态播放流）"]
+    fn port_link_transient_rebind_live() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let stop = Arc::new(AtomicBool::new(false));
+        let drop_flag = Arc::new(AtomicBool::new(false));
+        let (cmd_tx, cmd_rx) = mpsc::channel::<AgentCmd>();
+        let (phase_tx, phase_rx) = mpsc::channel::<u32>();
+        let stop_a = stop.clone();
+        let drop_a = drop_flag.clone();
+        let agent = std::thread::Builder::new()
+            .name("wc-transient-src".to_string())
+            .spawn(move || transient_source_agent(cmd_rx, phase_tx, drop_a, stop_a))
+            .expect("spawn agent");
+        let my_pid = std::process::id();
+
+        // ── 轮1：起流 → 绑定 → 验证（独立枚举对拍）→ 交付 ────────────────
+        cmd_tx.send(AgentCmd::Play).expect("send Play r1");
+        assert_eq!(
+            phase_rx.recv_timeout(Duration::from_secs(10)).ok(),
+            Some(1),
+            "agent 轮1 未 Ready"
+        );
+        let id1 = wait_src_node_named("wc-transient-src-0").expect("轮1 节点未出现");
+        eprintln!("[live] 轮1: src node={id1} pid={my_pid}（pid 恒定、node 瞬态——Chrome 等价形态）");
+        start_audio_capture(my_pid).expect("start");
+        let st1 = wait_status(|s| s.contains(r#""link_verified":true"#), 14)
+            .unwrap_or_else(|| panic!("轮1 绑定后 14s 内未 link_verified: {}", get_audio_capture_status()));
+        assert_eq!(json_num(&st1, "target_node"), id1 as u64, "target 应为轮1节点: {st1}");
+        assert!(st1.contains(r#""mode":"per-app""#), "mode 应为 per-app: {st1}");
+        let our1 = json_num(&st1, "stream_node") as u32;
+        assert!(our1 != 0 && our1 != u32::MAX, "我方 stream node 应已就位: {st1}");
+        let chk1 = enumerate_topology(400).expect("enum1");
+        let edge1 = directed_link_present(&chk1, id1, our1);
+        assert!(edge1.is_some(), "pw-dump 同源枚举必须见 {id1} → {our1} 有向 Link");
+        let f1 = foreign_input_edges(&chk1, our1, id1);
+        assert!(f1.is_empty(), "我方 capture 节点 input 不应有外来源边（混音入侵）: {f1:?}");
+        let st1d = wait_status(|s| json_num(s, "delivered_bytes") > 0, 8)
+            .expect("verified 后 8s 内交付仍为 0（门控未开？异常）");
+        eprintln!("[live] 轮1 verified OK edge={:?} status={}", edge1, st1d);
+
+        // ── 判别性（用户裁决 2026-12-03 第3条）：另一个**合成**声源 B
+        //    （独立进程、440Hz 大音量正弦）起播后，我方交付字节里绝不能
+        //    出现 B 的成分——我方目标 A 是 agent 的静音流，任何显著能量
+        //    都意味着 router 把混音（sink monitor）灌了进来（要害 C 的
+        //    内容级实证，拓扑断言之外的数据面防线）。
+        let tone_b = std::env::temp_dir().join(format!("wc-noise-b-{}.wav", std::process::id()));
+        write_test_wav(&tone_b).expect("write tone B");
+        let mut loud_b = std::process::Command::new("pw-play")
+            .arg(&tone_b)
+            .stdin(std::process::Stdio::null())
+            .spawn()
+            .expect("spawn pw-play (synthetic source B)");
+        let bid = (0..12)
+            .find_map(|_| {
+                enumerate_topology(300)
+                    .ok()
+                    .and_then(|t| {
+                        t.nodes.iter().find(|(_, n)| {
+                            n.name == "pw-play" && is_playback_stream_class(&n.media_class)
+                        })
+                        .map(|(id, _)| *id)
+                    })
+            })
+            .expect("合成声源 B 的节点未出现");
+        std::thread::sleep(Duration::from_millis(1500)); // 让 B 真正进入图
+        let chk_b = enumerate_topology(400).expect("enumB");
+        assert!(
+            directed_link_present(&chk_b, bid, our1).is_none(),
+            "B({bid}) 绝不允许被连到我方 capture({our1})——判别性拓扑红线"
+        );
+        assert!(
+            foreign_input_edges(&chk_b, our1, id1).is_empty(),
+            "B 起播后我方 input 仍不得出现外来源边"
+        );
+        // 能量检查：采集 2s 交付 PCM，S16LE 峰值必须远低于 440Hz 正弦的
+        // 12000 量级（agent A 是静音源；若混音入侵此值会是数千量级）
+        let mut peak: i32 = 0;
+        let dl_e = Instant::now() + Duration::from_secs(2);
+        let mut sampled = 0usize;
+        while Instant::now() < dl_e {
+            if let Some(pcm) = poll_audio_capture() {
+                for chunk in pcm[8..].chunks_exact(2) {
+                    // i32 域取绝对值：i16::MIN.abs() 在 debug 断言下会溢出 panic
+                    let v = i16::from_le_bytes([chunk[0], chunk[1]]) as i32;
+                    let av = if v < 0 { -v } else { v };
+                    if av > peak {
+                        peak = av;
+                    }
+                    sampled += 1;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(150));
+        }
+        let _ = loud_b.kill();
+        let _ = loud_b.wait();
+        let _ = std::fs::remove_file(&tone_b);
+        eprintln!("[live] 判别性: B={bid} 起播 2s 采样 {} 帧，交付峰值={}", sampled, peak);
+        assert!(
+            peak < 512,
+            "交付字节出现显著音频能量（peak={peak}）而目标 A 是静音流——疑似混音入侵，违反要害 C"
+        );
+
+        // ── 瞬态窗：显式拆流，节点保持缺席直到轮2 Play ───────────────────
+        drop_flag.store(true, Ordering::SeqCst);
+        assert_eq!(
+            phase_rx.recv_timeout(Duration::from_secs(10)).ok(),
+            Some(2),
+            "agent 轮1 未按时 Gone"
+        );
+        let st2 = wait_status(|s| s.contains(r#""stage":"target_reacquire""#), 8)
+            .expect("节点销毁后 8s 内未进 target_reacquire（会话不应拆！）");
+        assert!(
+            st2.contains(r#""mode":"per-app""#) && st2.contains(r#""awaiting_target":true"#),
+            "瞬态窗应保留会话（mode=per-app + awaiting_target）: {st2}"
+        );
+        assert!(
+            !st2.contains(r#""mode":"waiting""#) && !st2.contains("monitor-fallback"),
+            "绝不该因瞬态消失退 waiting/monitor: {st2}"
+        );
+        let reconnects_at_gone = json_num(&st2, "reconnects");
+        let delivered_at_gone = json_num(&st2, "delivered_bytes");
+        let _ = poll_audio_capture(); // 排空已交付缓冲
+        std::thread::sleep(Duration::from_millis(3000));
+        let st3 = get_audio_capture_status();
+        assert!(
+            st3.contains(r#""stage":"target_reacquire""#),
+            "3s 后应仍在等再现窗（agent 驻留，节点缺席是确定性的）: {st3}"
+        );
+        assert_eq!(
+            json_num(&st3, "delivered_bytes"),
+            delivered_at_gone,
+            "瞬态窗内不得有新交付（要害 C 门控）"
+        );
+        assert_eq!(
+            json_num(&st3, "reconnects"),
+            reconnects_at_gone,
+            "瞬态消失不应触发重连计数（要害 B）"
+        );
+        assert!(
+            wait_src_node_named("wc-transient-src-0").is_none(),
+            "前置校验：窗内轮1节点必须仍缺席"
+        );
+        eprintln!("[live] 瞬态窗 OK: {st3}");
+
+        // ── 轮2：同 pid 新节点再现 → 自动重绑 + 重验证 + 恢复交付 ────────
+        drop_flag.store(false, Ordering::SeqCst);
+        cmd_tx.send(AgentCmd::Play).expect("send Play r2");
+        assert_eq!(
+            phase_rx.recv_timeout(Duration::from_secs(10)).ok(),
+            Some(1),
+            "agent 轮2 未 Ready"
+        );
+        let id2 = wait_src_node_named("wc-transient-src-1").expect("轮2 节点未出现");
+        eprintln!("[live] 轮2: src node={id2}（轮1={id1}；id 可能被 daemon 复用——按新名字定位）");
+        let st4 = wait_status(
+            |s| s.contains(r#""link_verified":true"#) && json_num(s, "target_node") == id2 as u64,
+            14,
+        )
+        .unwrap_or_else(|| panic!("轮2 再现后 14s 内未重绑+重验证: {}", get_audio_capture_status()));
+        let our2 = json_num(&st4, "stream_node") as u32;
+        let chk2 = enumerate_topology(400).expect("enum2");
+        assert!(
+            directed_link_present(&chk2, id2, our2).is_some(),
+            "轮2 枚举必须见 {id2} → {our2} 有向 Link"
+        );
+        assert!(
+            foreign_input_edges(&chk2, our2, id2).is_empty(),
+            "轮2 我方 input 不应有外来源边"
+        );
+        let st5 = wait_status(|s| json_num(s, "delivered_bytes") > delivered_at_gone, 10)
+            .expect("轮2 重绑后 10s 内交付未恢复（门控应已开）");
+        eprintln!("[live] 轮2 rebound+verified OK: {st5}");
+
+        // ── 收尾：停 agent、停会话 ─────────────────────────────────────
+        stop.store(true, Ordering::SeqCst);
+        let _ = cmd_tx.send(AgentCmd::Quit);
+        if !join_timeout(agent, Duration::from_secs(15)) {
+            eprintln!("[live] WARN: agent join 超时（仅诊断线程未收敛，不影响断言结论）");
+        }
+        stop_audio_capture();
+        let final_st = get_audio_capture_status();
+        assert!(final_st.contains(r#""stage":"idle""#), "stop 后应为 idle: {final_st}");
+
+        // ── 用户裁决 2026-12-03 第2/4条：stop 必须真正销毁 capture 流与
+        //    本测试创建的全部声源节点——pw-dump 同源枚举复查零残留
+        //    （不留"隐身节点"，不在用户机器上留实验痕迹）。
+        let dl_r = Instant::now() + Duration::from_secs(8);
+        let mut residue: Vec<u32> = Vec::new();
+        while Instant::now() < dl_r {
+            let t = enumerate_topology(400).expect("enum residue");
+            residue = t
+                .nodes
+                .iter()
+                .filter(|(_, n)| {
+                    n.name == "wc-audio-capture" || n.name.starts_with("wc-transient-src")
+                })
+                .map(|(id, _)| *id)
+                .collect();
+            if residue.is_empty() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(300));
+        }
+        assert!(residue.is_empty(), "stop 后仍有残留 capture/声源节点: {residue:?}");
+        eprintln!("[live] 零残留复查 OK — port_link_transient_rebind_live 全部通过");
+    }
+
 }

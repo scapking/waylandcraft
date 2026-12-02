@@ -174,4 +174,89 @@ class ImeCandidateWorldTest {
 		// 窗口不在场 → 绝不补显。
 		assertFalse(ImeCandidateLayout.shouldReshowCurrentWorld(false, null, false, vis));
 	}
+
+	// ═══ v1.6.2 报障①：候选 rect → 整窗弧参数（贴弧渲染 ↔ 命中还原一致性）═══
+
+	@Test
+	void rectToArcBoxAlignsWithBufferWhenOffsetsZero() {
+		// 最简帧：geometry=(0,0)、xoff=yoff=0、buffer 1920x1080。
+		// 候选 rect 与 buffer 完全重合 → u/v 恰 [0,1]。
+		ImeCandidateLayout.ArcBox b = ImeCandidateLayout.rectToArcBox(
+				new Rect(0, 0, 1920, 1080), 0, 0, 0, 0, 1920, 1080);
+		assertNotNull(b);
+		assertEquals(0.0, b.u0(), 1e-12);
+		assertEquals(1.0, b.u1(), 1e-12);
+		assertEquals(0.0, b.v0(), 1e-12);
+		assertEquals(1.0, b.v1(), 1e-12);
+	}
+
+	@Test
+	void rectToArcBoxAccountsGeometryAndFbOffsets() {
+		// 窗口像素空间：geometry.x()=−7、xoff=3（buffer 图像相对平面原点偏移
+		// = −(geom+xoff)）；候选左上角平面 px (100,138) → 图像 px = 100−7+3=96。
+		// u0 = (p + geomOff + fbOff)/buf = (100 + (−7) + 3)/1920 = 96/1920 = 0.05。
+		ImeCandidateLayout.ArcBox b = ImeCandidateLayout.rectToArcBox(
+				new Rect(100, 138, 120, 30), -7, 5, 3, -2, 1920, 1080);
+		assertNotNull(b);
+		assertEquals(96.0 / 1920.0, b.u0(), 1e-12);
+		assertEquals(216.0 / 1920.0, b.u1(), 1e-12);
+		// v0 = (138 + 5 − 2)/1080；v1 = 再 +30
+		assertEquals(141.0 / 1080.0, b.v0(), 1e-12);
+		assertEquals(171.0 / 1080.0, b.v1(), 1e-12);
+	}
+
+	@Test
+	void rectToArcBoxRoundTripsWithHitRestore() {
+		// hitPopup 展开系一致性锁死：命中链还原（WindowDisplay.intersectCurved /
+		// intersectUnwrappedLocal 用的 imageFractionToPlaneLocal）与候选渲染映射
+		//（rectToArcBox 用的 planeLocalToImageFraction）必须互逆——弧上任何一点的
+		// 平面 px 经两条路径回到同一 u，所见候选即所点候选。
+		int geomX = -7, geomY = 5, xoff = 3, yoff = -2, bufW = 1920, bufH = 1080;
+		Rect r = new Rect(100, 138, 120, 30);
+		ImeCandidateLayout.ArcBox b = ImeCandidateLayout.rectToArcBox(r, geomX, geomY, xoff, yoff, bufW, bufH);
+		assertNotNull(b);
+		double gx = dev.evvie.waylandcraft.render.WindowSurfaceGeometry
+				.imageFractionToPlaneLocal(b.u0(), geomX, xoff, bufW);
+		double gy = dev.evvie.waylandcraft.render.WindowSurfaceGeometry
+				.imageFractionToPlaneLocal(b.v0(), geomY, yoff, bufH);
+		assertEquals(100.0, gx, 1e-9);
+		assertEquals(138.0, gy, 1e-9);
+		gx = dev.evvie.waylandcraft.render.WindowSurfaceGeometry
+				.imageFractionToPlaneLocal(b.u1(), geomX, xoff, bufW);
+		gy = dev.evvie.waylandcraft.render.WindowSurfaceGeometry
+				.imageFractionToPlaneLocal(b.v1(), geomY, yoff, bufH);
+		assertEquals(220.0, gx, 1e-9);
+		assertEquals(168.0, gy, 1e-9);
+
+		// 命中点（候选中心 px）→ 世界形态回传像素（worldHitToPopupLocal）与弧
+		// 参数中心 u 同址：u=center 时还原的 g 落在 rect 正中。
+		double uMid = (b.u0() + b.u1()) / 2.0;
+		double gMid = dev.evvie.waylandcraft.render.WindowSurfaceGeometry
+				.imageFractionToPlaneLocal(uMid, geomX, xoff, bufW);
+		int[] popupLocal = ImeCandidateLayout.worldHitToPopupLocal(r, gMid, 153.0);
+		assertNotNull(popupLocal);
+		assertEquals(60, popupLocal[0]); // 候选宽 120 的中点
+	}
+
+	@Test
+	void rectToArcBoxAllowsExtrapolationOutsideBuffer() {
+		// 回退锚（窗口底部之下）与候选比窗口宽：v1>1、u0<0 —— 贴弧沿圆柱延伸面
+		// 外推（与窗口边缘连续），不钳制（钳制会让候选在弧边缘被截断/错位）。
+		ImeCandidateLayout.ArcBox b = ImeCandidateLayout.rectToArcBox(
+				new Rect(-50, 1084, 2020, 30), 0, 0, 0, 0, 1920, 1080);
+		assertNotNull(b);
+		assertTrue(b.u0() < 0);
+		assertTrue(b.u1() > 1);
+		assertTrue(b.v0() > 1); // 1084/1080
+		assertEquals((1084.0 + 30) / 1080.0, b.v1(), 1e-12);
+	}
+
+	@Test
+	void rectToArcBoxRejectsInvalidBuffer() {
+		// buffer 尺寸 ≤0（无缓冲/未就绪）→ null：调用方回退平面渲染（红线分支）。
+		assertNull(ImeCandidateLayout.rectToArcBox(new Rect(0, 0, 10, 10), 0, 0, 0, 0, 0, 100));
+		assertNull(ImeCandidateLayout.rectToArcBox(new Rect(0, 0, 10, 10), 0, 0, 0, 0, 100, -1));
+		assertNull(ImeCandidateLayout.rectToArcBox(null, 0, 0, 0, 0, 100, 100));
+		assertNull(ImeCandidateLayout.rectToArcBox(new Rect(0, 0, 0, 10), 0, 0, 0, 0, 100, 100));
+	}
 }

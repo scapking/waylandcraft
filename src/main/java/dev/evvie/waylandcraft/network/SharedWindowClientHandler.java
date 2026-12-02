@@ -308,8 +308,10 @@ public class SharedWindowClientHandler {
 	 */
 	private static void handleWindowListUpdate(SharedWindowListPayload payload) {
 		List<SharedWindowListPayload.WindowInfo> windowList = payload.windows();
-		
-		LOGGER.info("Received window list update: {} windows", windowList.size());
+
+		// v1.6.2（审计 P2）：逐条 INFO 降 debug——列表广播已被 P1-7 改为 tick 合并，
+		// 但窗口增删频繁时仍是高频行（server 侧同款已降，客户端漏网）。
+		LOGGER.debug("Received window list update: {} windows", windowList.size());
 		
 		// 清理已注销/消失窗口的纹理与解码队列（避免残留纹理与队列泄漏）
 		WaylandCraft instance = WaylandCraft.instance;

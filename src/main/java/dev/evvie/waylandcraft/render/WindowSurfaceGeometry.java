@@ -194,6 +194,114 @@ public final class WindowSurfaceGeometry {
 	 */
 	public record ArcHit(double u, double v, double dist, Vec3 world) {}
 
+	// ═════════════ v1.6.2 报障①：整窗弧参数对象 + 子弧带（候选窗贴弧） ═════════════
+
+	/**
+	 * 整窗圆柱弧的参数对象（v1.6.2）：与 {@link #quadStrip}/{@link #hitArc} 同一
+	 * 公式族的锚/尺寸/角度快照——渲染候选 quad、命中还原、单测都从同一个对象出发，
+	 * 杜绝"窗口内容弯了、候选窗还在平面系"的分叉（IME 候选曲面归属的单一事实源）。
+	 *
+	 * center/normal/down 为世界坐标（或同一 pose 平移系下的相对坐标——调用方保证
+	 * 与 quadStrip 的传入系一致）；width/height 为**整窗缓冲面**的世界单位尺寸
+	 * （不是候选尺寸：u/v 分数以整窗为分母，候选只是其中一个参数窗口）。
+	 */
+	public record ArcFrame(Vec3 center, Vec3 normal, Vec3 down, double width, double height, double angleDeg) {
+
+		/** 平移到另一参考系（origin 相对 ↔ 世界绝对换算，尺寸/角度不变）。 */
+		public ArcFrame translated(Vec3 delta) {
+			return new ArcFrame(center.add(delta), normal, down, width, height, angleDeg);
+		}
+
+		/**
+		 * 弧参数 (u,v) → 圆柱面上的世界点，沿该处内凹面法线向观看者抬升 lift。
+		 * u 线性于弧长（u=0.5 ⇔ 中心、a=0），允许越出 [0,1]——候选窗浮到窗口
+		 * 外侧时沿**同一圆柱的延伸面**继续铺（弧外推 ≡ 角度外推，a=θ·(u−0.5)
+		 * 对任意 u 有定义），观感与窗口边缘连续。
+		 * flat（angleDeg ≤ 0）退化：x 线性铺宽、深度恒 0、lift 沿 normal——
+		 * 与现行平面 quad + 法线抬升逐值等价（红线由调用方分支保证不走此路径，
+		 * 本退化仅作公式极限/单测锚点）。
+		 */
+		public Vec3 arcPoint(double u, double v, double lift) {
+			Vec3 rgt = normal.cross(down);
+			double y = (v - 0.5) * height;
+			if(angleDeg <= 0 || Double.isNaN(angleDeg)) {
+				return center.add(rgt.scale((u - 0.5) * width)).add(normal.scale(lift)).add(down.scale(y));
+			}
+			double theta = Math.toRadians(clampAngle(angleDeg));
+			double R = width / theta;
+			double a = theta * (u - 0.5);
+			double sin = Math.sin(a);
+			double cos = Math.cos(a);
+			// 弧点 = center + rgt·R·sin a + nrm·R(1−cos a)；抬升沿内凹面法线
+			// （弧点指向轴心的方向 = nrm·cos a − rgt·sin a，与 hitArc 的面朝向同式）
+			return center
+					.add(rgt.scale(R * sin)).add(normal.scale(R * (1.0 - cos)))
+					.add(normal.scale(cos * lift)).add(rgt.scale(-sin * lift))
+					.add(down.scale(y));
+		}
+	}
+
+	/**
+	 * 子弧带 quad 生成（v1.6.2）：在整窗弧 {@code frame} 的同一圆柱上，取参数
+	 * 窗口 [u0,u1]×[v0,v1]、沿局部面法线抬升 lift 的弧面片，写入 out（容量
+	 * ≥ segments((u1−u0)·θ)·SEG_STRIDE），返回段数。纹理 u 线性铺满**本片自身**
+	 * （i/n→(i+1)/n）——即贴到弧上的候选窗纹理映射与其平面版同款，几何换弧。
+	 *
+	 * 段数按**子弧张角** Δθ=(u1−u0)·clampAngle(angle) 走 {@link #segments}：
+	 * 窄候选（Δu≈0.1、θ=45° → Δθ≈4.5°）自动取小档，不借整窗段数浪费 quad。
+	 * u1 ≤ u0（退化片）→ 0 段（调用方跳过提交）；angleDeg ≤ 0 → flat 退化带
+	 * （几何等价平面矩形，同 arcPoint；渲染调用方在 angle≤0 时本就走原路径）。
+	 */
+	public static int stripWindow(ArcFrame frame, double u0, double u1, double v0, double v1, double lift, double[] out) {
+		double du = u1 - u0;
+		if(du <= 0) return 0;
+		// 段数按子弧张角：全部坐标公式内聚在 ArcFrame.arcPoint（单一实现）
+		int n = segments(du * clampAngle(frame.angleDeg()));
+		for(int i = 0; i < n; i++) {
+			double ua = u0 + du * i / n;
+			double ub = u0 + du * (i + 1) / n;
+			Vec3 tl = frame.arcPoint(ua, v0, lift);
+			Vec3 bl = frame.arcPoint(ua, v1, lift);
+			Vec3 br = frame.arcPoint(ub, v1, lift);
+			Vec3 tr = frame.arcPoint(ub, v0, lift);
+			int b = i * SEG_STRIDE;
+			putCornerVec(out, b + SEG_OFF_TL, tl);
+			putCornerVec(out, b + SEG_OFF_BL, bl);
+			putCornerVec(out, b + SEG_OFF_BR, br);
+			putCornerVec(out, b + SEG_OFF_TR, tr);
+			out[b + SEG_OFF_U0] = (double) i / n;
+			out[b + SEG_OFF_U1] = (double) (i + 1) / n;
+		}
+		return n;
+	}
+
+	private static void putCornerVec(double[] out, int o, Vec3 p) {
+		out[o] = p.x;
+		out[o + 1] = p.y;
+		out[o + 2] = p.z;
+	}
+
+	/**
+	 * 平面局部 px ↔ 弧参数（u/v 分数）换算的单一实现（v1.6.2）：
+	 * 图像像素 q 与平面局部 p 的关系 q = p + geomOff + fbOff（WindowAimMap 帧
+	 * A→帧 B 口径），u = q/bufSize。命中还原（intersectCurved 的
+	 * u·bufW − geomX − xoff）与锚定映射（候选 rect → 子弧窗口）必须共用这组
+	 * 互逆函数——否则又造出"渲染一套、命中一套"的分叉（报障①根因模式）。
+	 *
+	 * @param planePx 平面局部 px（候选 rect 边角 / intersect local）
+	 * @param geomOff geometry.x()/y()（平面原点相对 geometry 左上角的偏移）
+	 * @param fbOff   framebuffer xOff/yOff（buffer 图像相对 geometry 的偏移）
+	 * @param bufSize buffer 宽/高（px，调用方保证 > 0）
+	 */
+	public static double planeLocalToImageFraction(double planePx, int geomOff, int fbOff, double bufSize) {
+		return (planePx + geomOff + fbOff) / bufSize;
+	}
+
+	/** {@link #planeLocalToImageFraction} 的逆：u·bufW − geomOff − fbOff。 */
+	public static double imageFractionToPlaneLocal(double fraction, int geomOff, int fbOff, double bufSize) {
+		return fraction * bufSize - geomOff - fbOff;
+	}
+
 	/**
 	 * 射线 ∩ 圆柱弧（竖直轴）。角度带（|a| ≤ θ/2）或高度带（v∈[0,1]）越界
 	 * 即 miss（返回 null）；两个圆柱解按 t 升序取首个带内命中。

@@ -22,18 +22,25 @@ public class ServerEventHandler {
 	 * 注册服务器事件处理器
 	 */
 	public static void register() {
-		// 玩家加入服务器
+		// v1.6.2（审计 P0#3）：Fabric 的 ServerPlayConnectionEvents JOIN/DISCONNECT
+		// 在 **netty 线程**触发，而 handlePlayerJoin/Disconnect 整段触碰服务端线程
+		// 独占的可变状态——SharedWindowManager 窗口表、ServerPlayerHandler.send、
+		// 以及 DISCONNECT 里对 server.getPlayerList().getPlayers() 的迭代（服务端
+		// tick 线程可同时增删该列表 = ConcurrentModificationException 风险）。
+		// 统一包 server.execute 挪回服务端主线程执行（Fabric 自身文档要求的模式）。
+		// 事件入参 player/server 在 lambda 外先捕获（netty 时刻对象引用有效），
+		// 逻辑本体零改动。
 		ServerPlayConnectionEvents.JOIN.register((handler, sender, server) -> {
 			ServerPlayer player = handler.getPlayer();
-			handlePlayerJoin(player);
+			server.execute(() -> handlePlayerJoin(player));
 		});
-		
+
 		// 玩家离开服务器
 		ServerPlayConnectionEvents.DISCONNECT.register((handler, server) -> {
 			ServerPlayer player = handler.getPlayer();
-			handlePlayerDisconnect(player, server);
+			server.execute(() -> handlePlayerDisconnect(player, server));
 		});
-		
+
 		LOGGER.info("Server event handlers registered");
 	}
 	

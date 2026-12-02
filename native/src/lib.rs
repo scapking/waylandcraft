@@ -442,10 +442,19 @@ pub(crate) fn wlc_init(
     ev_handle
         .insert_source(socket, |stream, _, state| {
             let client = WLCClient::new();
-            state
+            // v1.6.2 panic=abort 收口：客户端版本/握手被 daemon 拒绝
+            // （异常或不兼容的 wayland 客户端连入 socket）时 insert_client
+            // 返回 Err——旧版 .unwrap() 直接 panic abort 整个 MC 宿主。
+            // 拒绝一个连接不该拖垮合成器：丢弃连接（stream 随作用域关闭）。
+            if let Err(e) = state
                 .display_handle
                 .insert_client(stream, Arc::new(client))
-                .unwrap();
+            {
+                eprintln!(
+                    "[waylandcraft] wayland 客户端接入被拒（版本/握手失败，连接已丢弃）: {e:?}"
+                );
+                crate::status::note_error("warn", "[lib] insert_client refused");
+            }
         })
         .unwrap();
 
@@ -456,8 +465,24 @@ pub(crate) fn wlc_init(
     );
     ev_handle
         .insert_source(display_source, |_, display_io, state| {
-            unsafe {
-                display_io.get_mut().dispatch_clients(state).unwrap();
+            // v1.6.2：dispatch_clients 在任一连接读写出错（客户端中途暴毙
+            // 的 EPIPE/ECANCELED 等）返回 Err——v1.4.4 只收了外层 dispatch，
+            // 这个 socket 源回调仍 .unwrap()，panic=abort 即全宿主死。改
+            // 2s 节流记录并继续：死连接由 smithay 在后续轮清理（同外层
+            // flush_clients 的 if-let-Err 范式，见本文件 tick 路径）。
+            if let Err(e) =
+                unsafe { display_io.get_mut().dispatch_clients(state) }
+            {
+                use std::sync::atomic::{AtomicU64, Ordering};
+                static LAST_LOG: AtomicU64 = AtomicU64::new(0);
+                let now = crate::utils::get_time() as u64;
+                if now.saturating_sub(LAST_LOG.load(Ordering::Relaxed)) > 2000 {
+                    LAST_LOG.store(now, Ordering::Relaxed);
+                    eprintln!(
+                        "[waylandcraft] dispatch_clients error: {e}（继续运行；同类日志 2s 节流）"
+                    );
+                }
+                crate::status::note_error("warn", &format!("[lib] dispatch_clients: {e}"));
             }
             Ok(calloop::PostAction::Continue)
         })

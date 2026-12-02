@@ -165,6 +165,8 @@ public class WindowShareManager {
 		
 		// ⑧ 音频捕获意图更新（executor 内实际应用，见 syncAudioState）。
 		// appId 解析留在主线程：一次廉价 JNI 查表，重活（X11 枚举 + PipeWire 会话）在 executor。
+		// v1.6.2（审计 P0#2）：快照也在主线程解析完成（含 toplevelPid/satellite
+		// display 两处合成器 JNI），executor 只消费值对象。
 		if(WaylandCraft.instance != null && WaylandCraft.instance.audioCaptureManager != null) {
 			audioCapture = WaylandCraft.instance.audioCaptureManager;
 			long prevAudioHandle = audioWindowHandle;
@@ -172,7 +174,14 @@ public class WindowShareManager {
 			audioCapture.setActiveWindow(windowHandle);
 			WLCToplevel toplevel = getLocalWindow(windowHandle);
 			String appId = toplevel != null ? toplevel.appID : null;
-			requestAudioSync(windowHandle, prevAudioHandle, windowTitle, appId);
+			AudioCaptureManager.WindowAudioInfo target =
+				audioCapture.snapshotWindow(windowHandle, windowTitle, appId);
+			// prev 的快照供 start 失败回滚重投（审计 P2）：拿不到（窗口已不在
+			// 共享表）时传 null，回滚退化为仅修正归属（旧行为）。
+			AudioCaptureManager.WindowAudioInfo prevInfo =
+				prevAudioHandle != 0 && shareStates.containsKey(prevAudioHandle)
+						? snapshotForAudio(prevAudioHandle) : null;
+			requestAudioSync(target, prevAudioHandle, prevInfo);
 		}
 		
 		LOGGER.info("Started sharing window 0x{}: {}", Long.toHexString(windowHandle), windowTitle);
@@ -245,7 +254,14 @@ public class WindowShareManager {
 			long prevAudioHandle = audioWindowHandle;
 			audioWindowHandle = xid;
 			audioCapture.setActiveWindow(xid);
-			requestAudioSync(xid, prevAudioHandle, title, appId);
+			// v1.6.2（审计 P0#2）：主线程快照。X11 句柄 toplevelPid 恒查不到（0），
+			// executor 侧自然走 _NET_WM_PID 枚举——与旧路径逐值一致。
+			AudioCaptureManager.WindowAudioInfo target =
+				audioCapture.snapshotWindow(xid, title, appId);
+			AudioCaptureManager.WindowAudioInfo prevInfo =
+				prevAudioHandle != 0 && shareStates.containsKey(prevAudioHandle)
+						? snapshotForAudio(prevAudioHandle) : null;
+			requestAudioSync(target, prevAudioHandle, prevInfo);
 		}
 
 		LOGGER.info("Started sharing X11 window 0x{}: {} ({}x{} on {})",
@@ -267,7 +283,7 @@ public class WindowShareManager {
 		if(audioWindowHandle == windowHandle) {
 			audioWindowHandle = 0;
 			if(audioCapture != null) {
-				requestAudioSync(0, 0, null, null);
+				requestAudioSync(null, 0, null);
 			}
 			// P2-18：跟随窗口停止后回落到仍在共享的"最近一个"窗口继续捕获；
 			// 没有候选时明确提示（旧实现直接置 0，其余共享窗口从此无声且无日志线索）。
@@ -924,14 +940,17 @@ public class WindowShareManager {
 			WLCToplevel t = getLocalWindow(next.windowHandle);
 			appId = t != null ? t.appID : null;
 		}
-		requestAudioSync(next.windowHandle, 0, next.windowTitle, appId);
+		// v1.6.2（审计 P0#2）：主线程快照后交给 executor（零合成器句柄 JNI）。
+		// 回落起点无"更早跟随目标"可回滚（prev=0），失败即维持无音频（旧行为）。
+		requestAudioSync(audioCapture.snapshotWindow(next.windowHandle, next.windowTitle, appId), 0, null);
 		LOGGER.info("Audio follow falls back to shared window 0x{} (async start scheduled)",
 			Long.toHexString(next.windowHandle));
 	}
 	
 	// ===== ⑧ v1.4.8 音频意图合并 reconcile（executor 单线程串行） =====
 	
-	/** 惰性创建/重建音频同步 executor（断线 shutdownNow 后再次共享可恢复） */
+	/** 惰性创建音频同步 executor。本 executor 现无 shutdown 调用点（repo 内
+	 *  shutdownNow 仅 relay/decode 池使用）；isShutdown 分支为防御性重建路径。 */
 	private java.util.concurrent.ExecutorService ensureAudioSyncExecutor() {
 		synchronized(audioExecLock) {
 			if(audioSyncExecutor == null || audioSyncExecutor.isShutdown() || audioSyncExecutor.isTerminated()) {
@@ -946,18 +965,45 @@ public class WindowShareManager {
 	}
 	
 	/**
-	 * 提交一次音频意图 reconcile。target=0 表示"应无捕获"；
+	 * 提交一次音频意图 reconcile。target=null（handle 0）表示"应无捕获"；
 	 * prev 为该意图生效前的跟随目标（start 失败回滚语义，P2-18）。
+	 *
+	 * v1.6.2（审计 P0#2）：入参从 (handle,title,appId) 三元组升级为
+	 * **主线程解析的 WindowAudioInfo 快照**——executor 线程不得再触碰合成器
+	 * 句柄 JNI（UAF 窗口）。prevInfo 同为快照：start 失败回滚后可立即重投
+	 * prev 的 reconcile（见 syncAudioState / 审计 P2 回滚重投修复）。
+	 * 调用方必须在客户端（渲染）线程执行（snapshotForAudio 内含 JNI）。
 	 */
-	private void requestAudioSync(long target, long prev, @Nullable String title, @Nullable String appId) {
+	private void requestAudioSync(@Nullable AudioCaptureManager.WindowAudioInfo target, long prev,
+			@Nullable AudioCaptureManager.WindowAudioInfo prevInfo) {
 		if(audioCapture == null) return;
+		long targetHandle = target == null ? 0 : target.handle();
 		try {
-			ensureAudioSyncExecutor().submit(() -> syncAudioState(target, prev, title, appId));
+			ensureAudioSyncExecutor().submit(() -> syncAudioState(target, prev, prevInfo));
 		} catch(java.util.concurrent.RejectedExecutionException e) {
 			// 关停风暴（断线竞态）：意图已入 volatile，下一次 start/stop 会再提交 reconcile
 			LOGGER.debug("Audio sync executor rejected (target 0x{}), deferred to next sync",
-				Long.toHexString(target));
+				Long.toHexString(targetHandle));
 		}
+	}
+
+	/**
+	 * v1.6.2（审计 P0#2）：主线程把共享窗口解析为音频源快照（title/appId 取自
+	 * 共享表既有归属逻辑，PID/satellite display 走 bridge 的客户端线程 JNI）。
+	 * 不在共享表且无法解析时返回 null（= stop 意图）。
+	 */
+	private @Nullable AudioCaptureManager.WindowAudioInfo snapshotForAudio(long handle) {
+		if(handle == 0 || audioCapture == null) return null;
+		ShareState s = shareStates.get(handle);
+		String title = s != null ? s.windowTitle : null;
+		String appId;
+		if(s != null && s.source == ShareState.Source.X11) {
+			appId = s.x11AppId;
+		} else {
+			WLCToplevel t = getLocalWindow(handle);
+			appId = t != null ? t.appID : null;
+		}
+		return audioCapture.snapshotWindow(handle, title, appId);
 	}
 	
 	/** ⑧ reconcile 单任务动作（decideAudioSync 返回值） */
@@ -982,12 +1028,22 @@ public class WindowShareManager {
 	 * 去抖关键：audioWindowHandle != target 的任务直接 no-op——start all 连发 N 个
 	 * 意图时只有最后一个真正执行 PipeWire 会话建立（旧实现 N 次全套同步 stop+boot，
 	 * 每次最坏 25s 预算）；重复提交天然幂等（已应用且仍在运行则跳过）。
+	 *
+	 * v1.6.2（审计 P0#2）：target/prevInfo 为主线程快照值对象，本线程零合成器
+	 * 句柄 JNI。
+	 * v1.6.2（审计 P2 回滚重投）：AudioCaptureManager.start 对已有会话**先 stop
+	 * 再 boot**——失败的 start 同样已把 prev 的旧会话拆掉，旧实现回滚归属后不
+	 * 重投 → prev 窗口恒无声（"共享多窗口后偶发整体无声"的 Java 侧第二根因，
+	 * 与 Rust 侧无关）。现在回滚后若 prev 仍在共享，立即以 prevInfo 重做一轮
+	 * reconcile（单层递归：prev 再失败回滚到 0，不再重投）。
 	 */
-	private void syncAudioState(long target, long prev, @Nullable String title, @Nullable String appId) {
+	private void syncAudioState(@Nullable AudioCaptureManager.WindowAudioInfo target, long prev,
+			@Nullable AudioCaptureManager.WindowAudioInfo prevInfo) {
 		AudioCaptureManager capture = audioCapture;
 		if(capture == null) return;
+		long t = target == null ? 0 : target.handle();
 		// 以执行时刻的意图为准（coalesce）——见 decideAudioSync 裁决表
-		switch(decideAudioSync(audioWindowHandle, target, audioAppliedHandle, capture.isStarted())) {
+		switch(decideAudioSync(audioWindowHandle, t, audioAppliedHandle, capture.isStarted())) {
 			case SKIP:
 			case ALREADY:
 				return;
@@ -997,20 +1053,27 @@ public class WindowShareManager {
 				return;
 			}
 			case START: {
-				boolean ok = capture.start(target, title, appId);
+				boolean ok = capture.start(target);
 				if(ok) {
-					audioAppliedHandle = target;
-					LOGGER.info("Audio sharing enabled for 0x{}", Long.toHexString(target));
+					audioAppliedHandle = t;
+					LOGGER.info("Audio sharing enabled for 0x{}", Long.toHexString(t));
 				}
 				else {
 					// P2-18 语义（start 失败回滚跟随目标）平移进 executor。
-					// 旧实现回滚后并不重启捕获，语义保持：回滚仅修正归属，不做第二次 boot。
-					if(audioWindowHandle == target) {
+					if(audioWindowHandle == t) {
 						audioWindowHandle = prev;
 					}
 					audioAppliedHandle = 0;
 					LOGGER.info("Audio capture start failed for 0x{} (audio stays on 0x{})",
-						Long.toHexString(target), Long.toHexString(prev));
+						Long.toHexString(t), Long.toHexString(prev));
+					// 回滚重投（见方法注释）：仅当 prev 仍是当前意图、有主线程快照
+					// 且仍在共享表时执行；prevInfo 由发起方在主线程备好。
+					if(prev != 0 && prevInfo != null && audioWindowHandle == prev
+							&& shareStates.containsKey(prev)) {
+						LOGGER.info("Audio re-sync back to 0x{} after failed start (previous session was torn down)",
+							Long.toHexString(prev));
+						syncAudioState(prevInfo, 0, null);
+					}
 				}
 				return;
 			}
@@ -1026,11 +1089,17 @@ public class WindowShareManager {
 	}
 	
 	private void handleDisconnect() {
-		// v1.6.1（退出加固 a）：owner 侧共享 teardown 分阶段留痕。顺序依赖审计：
-		// 先停"发帧/发包"源头（shareStates → 各 tick 源），再清派生缓存
-		// （diff/fps/ImageCapture 资源），最后投递音频停会话（executor 异步，
-		// PipeWire 流必须活着时停——放最尾，防止 executor 任务在纹理/状态已拆后
-		// 还回调进 shareStates）。幂等：全部为 clear/置 0，重复调用无副作用。
+		// v1.6.1（退出加固 a）→ v1.6.2（审计 P0#1）：owner 侧共享 teardown **两段式**。
+		// DISCONNECT 事件在 netty 线程触发——旧实现在此直接调
+		// ImageCapture.cleanupAllWindowResources()（glDeleteBuffers/glDeleteFramebuffers，
+		// netty 线程无 current GL context）：驱动若抛异常会把 teardown 打断在中段
+		// （stage 31 之后不再执行 → 音频停会话永不投递 = PipeWire 会话泄漏不投递），
+		// 最坏驱动 UB。现在照抄观众侧 SharedWindowClientHandler（v1.6.1）成熟范式：
+		//  段一（本线程）：纯 Java 状态/派生缓存（shareStates/diff/fps/ImageCapture
+		//    的 map 表）——立即清，杜绝 cleared 后仍有帧入队（幂等：全为 clear/置 0）。
+		//  段二（客户端/渲染线程，经 Minecraft.execute 投递）：GL 资源释放 + 音频
+		//    停会话投递（executor 异步）。任务因进程退出未执行：泄漏随进程消亡，
+		//    远好于错误线程释放。execute 投递失败（无客户端）时同步兜底执行。
 		dev.evvie.waylandcraft.utils.ShutdownTrace.stage(30, "owner 侧共享 teardown 进入 shares="
 				+ shareStates.size());
 		shareStates.clear();
@@ -1039,18 +1108,59 @@ public class WindowShareManager {
 		adaptiveFpsFactor = 1.0f;
 		bytesSentThisSecond = 0;
 		ImageCapture.clearAllDiffCaches();
-		ImageCapture.cleanupAllWindowResources();
 		ImageCapture.cleanupAllRawSlots();
-		dev.evvie.waylandcraft.utils.ShutdownTrace.stage(31, "共享状态/编码缓存/ImageCapture 资源已清");
 		audioWindowHandle = 0;
-		if(audioCapture != null) {
-			// ⑧ 断线时的 PipeWire 停会话同样走 executor（旧实现在客户端网络线程同步 join，
-			// 卡顿断线界面）。audioCapture 不再置 null：置 null 会让 executor 里的
-			// stop 任务读到 null 而跳过，PipeWire 会话泄漏——幂等 stop 由 isStarted 把关。
-			requestAudioSync(0, 0, null, null);
+		dev.evvie.waylandcraft.utils.ShutdownTrace.stage(31, "共享状态/派生缓存已清（netty 线程，未触碰 GL）");
+		Minecraft mc = Minecraft.getInstance();
+		boolean posted = false;
+		if(mc != null) {
+			try {
+				mc.execute(this::finishDisconnectClientThread);
+				posted = true;
+			} catch(Throwable t) {
+				// 主循环已停（退出风暴）：下面同步兜底
+				LOGGER.debug("Disconnect GL cleanup post failed, running inline: {}", t.toString());
+			}
 		}
-		dev.evvie.waylandcraft.utils.ShutdownTrace.stage(32, "音频停会话已投递 executor（异步有界）");
+		if(!posted) {
+			finishDisconnectClientThread();
+		}
+		dev.evvie.waylandcraft.utils.ShutdownTrace.stage(33, "owner 侧 teardown 状态段完成（GL/音频段已安排）");
 		LOGGER.info("Cleared all share states due to disconnect");
+	}
+
+	/**
+	 * handleDisconnect 段二（渲染线程）：GL 资源释放 + 音频停会话投递。
+	 * 各步独立 try/catch——GL 释放失败绝不阻断音频停投递（PipeWire 流必须活着时停，
+	 * 这是原泄漏的修复点）；audioCapture 不置 null：置 null 会让 executor 里的
+	 * stop 任务读到 null 而跳过（幂等 stop 由 isStarted 把关）。幂等：重复调用皆 no-op。
+	 *
+	 * 线程守卫：BlockableEventLoop.submit 在**主循环已停**（退出风暴）时会在调用
+	 * 线程内联执行任务——若发生在 netty 线程，又回到"无 GL context 调 glDelete*"
+	 * 的原缺陷。这里显式验线程：非客户端线程则跳过 GL（泄漏随进程消亡，与观众侧
+	 * v1.6.1 纪律一致），音频停投递走 executor 与线程无关、照常。
+	 */
+	private void finishDisconnectClientThread() {
+		Minecraft mc = Minecraft.getInstance();
+		if(mc != null && !mc.isSameThread()) {
+			dev.evvie.waylandcraft.utils.ShutdownTrace.stage(32,
+					"ImageCapture GL 释放被投递到非客户端线程（" + Thread.currentThread().getName()
+							+ "），跳过——泄漏随进程消亡");
+			if(audioCapture != null) {
+				requestAudioSync(null, 0, null);
+			}
+			return;
+		}
+		try {
+			ImageCapture.cleanupAllWindowResources();
+			dev.evvie.waylandcraft.utils.ShutdownTrace.stage(32, "ImageCapture GL 资源已释放（渲染线程）");
+		} catch(Throwable t) {
+			dev.evvie.waylandcraft.utils.ShutdownTrace.stage(32, "ImageCapture GL 释放异常（继续音频停投递）: " + t);
+			LOGGER.warn("[shutdown] owner 侧 ImageCapture GL 释放失败（音频停投递继续）: {}", t.toString());
+		}
+		if(audioCapture != null) {
+			requestAudioSync(null, 0, null);
+		}
 	}
 	
 	@Nullable

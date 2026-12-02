@@ -4,6 +4,7 @@ import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.util.List;
 
+import org.jetbrains.annotations.Nullable;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -98,23 +99,70 @@ public class AudioCaptureManager {
 	}
 	
 	/**
+	 * v1.6.2（审计 P0#2）：窗口 → 音频源**快照值对象**。
+	 *
+	 * 根因：WindowShareManager 的 share-audio executor 线程旧版直调
+	 * bridge.toplevelPid/getSatelliteDisplay——native 侧 jptr_to_instance! 对
+	 * 合成器对象裸指针**无校验**，而渲染线程可同时 free 同一句柄（窗口销毁/
+	 * surface 树重建）= UAF 窗口（崩溃主嫌家族）。修法：**主线程**发起
+	 * requestAudioSync 时就把 handle→(pid/satelliteDisplay/title/appId) 解析成
+	 * 本不可变值对象传进 executor，executor 只消费值；X11 枚举/锁文件读取是
+	 * 独立的 socket/file IO（不触碰合成器指针），留在 executor 无碍。
+	 */
+	public record WindowAudioInfo(long handle, int waylandPid, @Nullable String satelliteDisplay,
+			@Nullable String title, @Nullable String appId) {}
+
+	/**
+	 * 主线程（客户端/渲染线程）把窗口解析为音频源快照：仅有的两处合成器句柄
+	 * JNI（toplevelPid/getSatelliteDisplay）在这里执行，之后一切跨线程传递
+	 * 都是纯值。失败按 0/null 快照（executor 侧走 X11 枚举回退，语义同旧）。
+	 */
+	public WindowAudioInfo snapshotWindow(long windowHandle, @Nullable String title, @Nullable String appId) {
+		String satelliteDisplay = null;
+		int pid = 0;
+		if(clientMod != null && clientMod.bridge != null) {
+			try {
+				String d = clientMod.bridge.getSatelliteDisplay();
+				if(d != null && !d.isEmpty()) satelliteDisplay = d;
+			} catch(Throwable t) {
+				LOGGER.debug("Failed to query satellite display", t);
+			}
+			// 1. 原生 wayland 窗口：直接问 compositor（SO_PEERCRED）；
+			//    xid（X11 共享句柄）查不到返回 0，自然落到 executor 侧 X11 枚举。
+			if(windowHandle != 0) {
+				try {
+					pid = clientMod.bridge.toplevelPid(windowHandle);
+				} catch(Throwable t) {
+					LOGGER.debug("Audio capture: toplevelPid failed for window '{}'", title, t);
+				}
+			}
+		}
+		return new WindowAudioInfo(windowHandle, pid, satelliteDisplay, title, appId);
+	}
+
+	/**
 	 * 启动音频捕获（窗口 → PID → native）。
-	 * 
+	 *
+	 * v1.6.2（审计 P0#2）：入参改为**主线程快照**（WindowAudioInfo）——executor
+	 * 线程不再触碰任何合成器句柄 JNI。
+	 *
 	 * @return true 表示成功启动（捕获到音频）；false 表示无法定位进程（无声）
 	 */
-	public boolean start(long windowHandle, String title, String appId) {
+	public boolean start(WindowAudioInfo info) {
+		String title = info.title();
+		String appId = info.appId();
 		if(clientMod == null || clientMod.bridge == null) {
 			return false;
 		}
 		if(started) {
 			stop();
 		}
-		
+
 		// ⑦ per-app 捕获下 pid 是捕获目标本身（native 按 pid 直连该应用的
 		// PipeWire 播放流节点）。PID 解析失败不放弃启动：native 以 pid=0 进入
 		// waiting——会话存活但无从匹配绑定（pid 未知），没有声音就是没有
 		// 声音，绝不录整机（用户裁定 2026-11-30）。
-		int pid = findPidForWindow(windowHandle, title, appId);
+		int pid = findPidForWindow(info);
 		if(pid <= 0) {
 			LOGGER.info("Audio capture: cannot resolve PID for window '{}' (appId={}) — native mode=waiting (never machine-wide recording)",
 				title, appId);
@@ -371,42 +419,38 @@ public class AudioCaptureManager {
 	 * 
 	 * @return PID；找不到返回 0
 	 */
-	private int findPidForWindow(long windowHandle, String title, String appId) {
-		// B4①（issue9 配套，native A1 契约）：先取 satellite pid——X display 锁文件是
-		// satellite 进程自己写的（native satellite.rs try_lock_display），零新 JNI。
+	private int findPidForWindow(WindowAudioInfo info) {
+		long windowHandle = info.handle();
+		String title = info.title();
+		String appId = info.appId();
+		// v1.6.2（审计 P0#2）：本函数在 share-audio executor 线程运行，**不得**
+		// 触碰合成器句柄 JNI——waylandPid/satelliteDisplay 已是主线程快照值。
+		// 剩余的锁文件读取（readSatellitePid）与 /proc/comm（readProcComm）、X11
+		// 枚举（X11WindowLister）都是独立 file/socket IO，任意线程安全。
+		//
+		// B4①（issue9 配套，native A1 契约）：satellite pid 取自 X display 锁文件
+		// （satellite 进程自己写的，native satellite.rs try_lock_display），零 JNI。
 		// 命中 satellite 自身的 pid 不是窗口的真实音频源（per-app 直连会抓到
 		// satellite/Xwayland 自己的流或空流），按未知处理进 waiting（裁定
 		// 2026-11-30 后不再 monitor-fallback）。
-		String satelliteDisplay = null;
-		if(clientMod != null && clientMod.bridge != null) {
-			try {
-				String d = clientMod.bridge.getSatelliteDisplay();
-				if(d != null && !d.isEmpty()) satelliteDisplay = d;
-			} catch(Throwable t) {
-				LOGGER.debug("Failed to query satellite display", t);
-			}
-		}
+		String satelliteDisplay = info.satelliteDisplay();
 		int satellitePid = readSatellitePid(satelliteDisplay);
 
-		// 1. 原生 wayland 窗口：直接问 compositor（SO_PEERCRED）
-		if(clientMod != null && clientMod.bridge != null && windowHandle != 0) {
-			try {
-				int pid = clientMod.bridge.toplevelPid(windowHandle);
-				// B4①r 红线（用户裁定 2026-11-30）：原生 wayland 窗口的 SO_PEERCRED
-				// 真实 pid 绝不被 satellite 自检误清零——自检仅在 comm 命中
-				// Xwayland/satellite 名单（窗口实为 X 桥接路径、旧 .so 未归零）时生效。
-				if(pid > 0 && distrustWaylandPeerPid(pid, satellitePid, readProcComm(pid))) {
-					// 旧 .so / 未升级 native 对 X 窗口仍可能回传 Xwayland/satellite pid——
-					// 不采信，落 X11 枚举拿真实应用 pid（新契约下 native 已回 0，这里不触发）
-					LOGGER.warn("Audio capture: toplevelPid({})={} is the satellite itself (X-bridge comm) — not a real app pid, falling through to X11 enumeration",
-						Long.toHexString(windowHandle), pid);
-				} else if(pid > 0) {
-					sourceStage = "wayland(SO_PEERCRED)";
-					LOGGER.info("Audio capture: wayland client pid={} for window '{}'", pid, title);
-					return pid;
-				}
-			} catch(Throwable t) {
-				LOGGER.debug("Audio capture: toplevelPid failed for window '{}'", title, t);
+		// 1. 原生 wayland 窗口：主线程已问 compositor（SO_PEERCRED）取回纯值 pid
+		{
+			int pid = info.waylandPid();
+			// B4①r 红线（用户裁定 2026-11-30）：原生 wayland 窗口的 SO_PEERCRED
+			// 真实 pid 绝不被 satellite 自检误清零——自检仅在 comm 命中
+			// Xwayland/satellite 名单（窗口实为 X 桥接路径、旧 .so 未归零）时生效。
+			if(pid > 0 && distrustWaylandPeerPid(pid, satellitePid, readProcComm(pid))) {
+				// 旧 .so / 未升级 native 对 X 窗口仍可能回传 Xwayland/satellite pid——
+				// 不采信，落 X11 枚举拿真实应用 pid（新契约下 native 已回 0，这里不触发）
+				LOGGER.warn("Audio capture: toplevelPid({})={} is the satellite itself (X-bridge comm) — not a real app pid, falling through to X11 enumeration",
+					Long.toHexString(windowHandle), pid);
+			} else if(pid > 0) {
+				sourceStage = "wayland(SO_PEERCRED)";
+				LOGGER.info("Audio capture: wayland client pid={} for window '{}'", pid, title);
+				return pid;
 			}
 		}
 		List<X11WindowLister.WindowInfo> windows = X11WindowLister.getDesktopWindows(satelliteDisplay);

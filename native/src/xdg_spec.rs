@@ -78,7 +78,11 @@ impl XDGSpecHelper {
             keywords,
             categories,
             visible,
-            icon_path: icon.map(|p| p.into_os_string().into_string().unwrap()),
+            // v1.6.2 panic=abort 收口：desktop 数据库里的图标路径不保证
+            // UTF-8（半外部输入）——旧版 into_string().unwrap() 会让 JNI
+            // 应用列表刷新（get_raw_entries，运行期）直接 abort 宿主。
+            // lossy 转换保可显示；图标渲染顶多失败，宿主无恙。
+            icon_path: icon.map(|p| icon_path_string(p.into_os_string())),
         }
     }
 
@@ -334,4 +338,34 @@ fn unpercent(arg: &str) -> Result<Option<String>, ()> {
     }
 
     Ok(Some(output))
+}
+
+/// desktop 图标路径 → String 的 lossy 转换（v1.6.2 panic=abort 收口）。
+/// 文件系统路径不保证 UTF-8（半外部输入）；旧版 `into_string().unwrap()`
+/// 在运行期应用列表刷新（JNI get_raw_entries）遇非 UTF-8 名直接 abort
+/// 宿主。lossy 保显示可用，图标渲染顶多失败。
+fn icon_path_string(p: std::ffi::OsString) -> String {
+    p.to_string_lossy().into_owned()
+}
+
+#[cfg(test)]
+mod panic_hardening_tests {
+    use super::icon_path_string;
+
+    #[test]
+    fn icon_path_string_utf8_roundtrip() {
+        assert_eq!(icon_path_string("/usr/share/icons/app.svg".into()), "/usr/share/icons/app.svg");
+    }
+
+    #[test]
+    fn icon_path_string_non_utf8_no_panic() {
+        // 非法 UTF-8 字节序列：旧版 unwrap() panic（panic=abort=宿主死）；
+        // 现在 lossy 替换继续可用
+        use std::os::unix::ffi::OsStringExt;
+        let weird = std::ffi::OsString::from_vec(vec![b'/', 0xFFu8, 0xFEu8, b'x']);
+        let got = icon_path_string(weird);
+        assert!(got.starts_with('/'));
+        assert!(got.ends_with('x'));
+        assert!(got.contains('\u{FFFD}'), "非法字节应替换为 U+FFFD: {got:?}");
+    }
 }

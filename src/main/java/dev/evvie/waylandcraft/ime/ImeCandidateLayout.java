@@ -232,6 +232,40 @@ public final class ImeCandidateLayout {
 		return decideShowing(wasShowing, f, windowInPlace);
 	}
 
+	// ═══════════ v1.6.2 报障①：候选 rect → 整窗弧参数窗口（贴弧渲染/命中互逆） ═══════════
+
+	/**
+	 * 候选窗矩形在**整窗圆柱弧**上的参数窗口（u/v 分数，线性于弧长/高度；
+	 * 允许越出 [0,1]——候选浮到窗口外时沿弧延伸面外推，与边缘观感连续）。
+	 */
+	public record ArcBox(double u0, double u1, double v0, double v1) {}
+
+	/**
+	 * 候选 rect（平面局部 px，positionWorldPopup 的产物）→ 弧参数窗口。
+	 * 与命中还原 WindowSurfaceGeometry.imageFractionToPlaneLocal 严格互逆
+	 * （u = (p + geomOff + fbOff)/bufSize）——渲染与命中共用同一组换算，
+	 * 杜绝"候选画在弧上、命中还在平面"的二次分叉。
+	 *
+	 * @param r          候选 rect（展开系平面局部 px）
+	 * @param geometryX/Y 窗口 geometry.x()/y()（平面原点相对 geometry 的偏移）
+	 * @param xoff/yoff  framebuffer 的 getXOff()/getYOff()（图像相对 geometry 偏移）
+	 * @param bufW/bufH  framebuffer 宽高（px，≤0 → null：调用方回退平面渲染）
+	 */
+	public static ArcBox rectToArcBox(Rect r, int geometryX, int geometryY,
+			int xoff, int yoff, int bufW, int bufH) {
+		if(r == null || bufW <= 0 || bufH <= 0) return null;
+		if(r.w() <= 0 || r.h() <= 0) return null; // 退化 rect 不上弧（调用方 rect 恒 1:1 帧尺寸，防御）
+		double u0 = dev.evvie.waylandcraft.render.WindowSurfaceGeometry
+				.planeLocalToImageFraction(r.x(), geometryX, xoff, bufW);
+		double u1 = dev.evvie.waylandcraft.render.WindowSurfaceGeometry
+				.planeLocalToImageFraction(r.x() + r.w(), geometryX, xoff, bufW);
+		double v0 = dev.evvie.waylandcraft.render.WindowSurfaceGeometry
+				.planeLocalToImageFraction(r.y(), geometryY, yoff, bufH);
+		double v1 = dev.evvie.waylandcraft.render.WindowSurfaceGeometry
+				.planeLocalToImageFraction(r.y() + r.h(), geometryY, yoff, bufH);
+		return new ArcBox(u0, u1, v0, v1);
+	}
+
 	/** 世界形态焦点恢复补显（shouldReshowCurrent 的同款语境映射）。 */
 	public static boolean shouldReshowCurrentWorld(boolean wasShowing, Frame f, boolean windowInPlace, Frame retained) {
 		return shouldReshowCurrent(wasShowing, f, windowInPlace, retained);

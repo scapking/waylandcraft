@@ -12,6 +12,7 @@ import dev.evvie.waylandcraft.bridge.WLCToplevel;
 import dev.evvie.waylandcraft.grabs.MoveGrab;
 import dev.evvie.waylandcraft.math.WorldPlane;
 import dev.evvie.waylandcraft.render.RenderUtils;
+import dev.evvie.waylandcraft.render.WindowFramebuffer;
 import dev.evvie.waylandcraft.render.WindowSurfaceGeometry;
 import dev.evvie.waylandcraft.utils.WaylandCraftUtils;
 import net.fabricmc.fabric.api.client.rendering.v1.level.LevelRenderContext;
@@ -169,16 +170,49 @@ public class WindowDisplay {
 		// （边缘向观看者包绕，IMAX 式）；0 走原四边形路径，逐值不变。
 		// v1.6.1（报障#4）：曲面只作用核心窗口（键盘捕获→hover→布局序号 1），
 		// 非核心窗此处角度恒为 0——逐值等价 flat 路径（红线）。
-		double curveAngle = curveAngle();
-		if(curveAngle > 0 && bufWidth > 0 && bufHeight > 0) {
-			Vec3 center = bufOffset.add(localX.scale(bufWidth / 2.0)).add(localY.scale(bufHeight / 2.0));
+		// v1.6.2（报障①）：弧参数收敛到 arcFrameOriginRelative（与命中还原、IME
+		// 候选贴弧同一定义）；flat 分支原样（红线：angle=0/无缓冲逐值走旧路径）。
+		WindowSurfaceGeometry.ArcFrame arc = arcFrameOriginRelative();
+		if(arc != null) {
 			RenderUtils.renderFramebufferCurved(window.framebuffer, poseStack, ctx.submitNodeCollector(), true,
-					center, normal(), down(), localX.scale(bufWidth).length(), localY.scale(bufHeight).length(), curveAngle);
+					arc.center(), arc.normal(), arc.down(), arc.width(), arc.height(), arc.angleDeg());
 		}
 		else {
 			RenderUtils.renderFramebuffer(window.framebuffer, poseStack, ctx.submitNodeCollector(), true, tl, bl, br, tr);
 		}
 		poseStack.popPose();
+	}
+
+	/**
+	 * 本窗当前生效的弧参数（v1.6.2，center 为 **geometry 原点相对**坐标——与
+	 * render 的 pose 平移系一致；IME 候选贴弧与窗口内容共用）。null = 曲面角 ≤0、
+	 * 无有效 framebuffer、buffer 尺寸 ≤0：调用方必须回退平面路径（红线语义与
+	 * v1.6.1 的 `curveAngle > 0 && bufWidth > 0 && bufHeight > 0` 门一致）。
+	 *
+	 * 锚与尺寸按 **buffer 面**（渲染 quad 铺 buffer 而非 geometry：xoff/yoff 偏移、
+	 * 尺寸可不同），u 分数以 buffer 宽为分母——intersectCurved 的还原式与
+	 * ImeCandidateLayout 的 rect→弧参数换算都以此为唯一口径。
+	 */
+	public @Nullable WindowSurfaceGeometry.ArcFrame arcFrameOriginRelative() {
+		double curveAngle = curveAngle();
+		if(curveAngle <= 0) return null;
+		WindowFramebuffer fb = window.framebuffer;
+		if(fb == null || !fb.isValid()) return null;
+		int bufWidth = fb.getWidth();
+		int bufHeight = fb.getHeight();
+		if(bufWidth <= 0 || bufHeight <= 0) return null;
+		Vec3 localX = localX();
+		Vec3 localY = localY();
+		Vec3 bufOffset = localX.scale(-fb.getXOff() - window.geometry.x()).add(localY.scale(-fb.getYOff() - window.geometry.y()));
+		Vec3 center = bufOffset.add(localX.scale(bufWidth / 2.0)).add(localY.scale(bufHeight / 2.0));
+		return new WindowSurfaceGeometry.ArcFrame(center, normal(), down(),
+				localX.scale(bufWidth).length(), localY.scale(bufHeight).length(), curveAngle);
+	}
+
+	/** 世界绝对系版本（intersect 链用）：center 加 origin 平移，其余同。 */
+	private @Nullable WindowSurfaceGeometry.ArcFrame arcFrameWorld() {
+		WindowSurfaceGeometry.ArcFrame rel = arcFrameOriginRelative();
+		return rel == null ? null : rel.translated(origin());
 	}
 	
 	/* Transform absolute world coordinates to surface-local pixel coordinates relative to toplevel (0, 0)
@@ -209,7 +243,9 @@ public class WindowDisplay {
 		// 「命中平面但未命中 surface」的 miss 结果语义，snap/resize 链不断。
 		double curveAngle = curveAngle();
 		if(curveAngle > 0) {
-			DisplayHitResult curved = intersectCurved(pos, dir, curveAngle);
+			// v1.6.2：弧锚/尺寸/角度由 arcFrameWorld 单点解析（与 render、IME 候选
+			// 命中共用同一对象）；此处 gate 仅决定是否尝试弧路径（与旧逐值一致）。
+			DisplayHitResult curved = intersectCurved(pos, dir);
 			if(curved != null) return curved;
 		}
 
@@ -219,33 +255,65 @@ public class WindowDisplay {
 	}
 
 	/**
+	 * 射线 → **展开系（unwrapped）平面局部 px**（v1.6.2 报障①，IME 候选命中用）：
+	 * 候选 rect 定义在展开系（positionWorldPopup 的产物），命中必须与候选渲染
+	 * 同一坐标链——曲面激活时走窗口自己的 intersectCurved 同一条弧还原（hitArc →
+	 * u·buf 反解，intersect 正变换共用），弧外/角度 0/无缓冲回落平面相交。
+	 * flat（curveAngle=0，`/wl screen 0` 红线）时逐值等价
+	 * `getPlane().intersect(pos, dir).local()`（旧 ImeCandidateWorld 实现）。
+	 * 返回 (x, y, z)：x/y 为平面局部 px，z 为沿法线的有符号距离（平面版与
+	 * WorldPlane.local 同口径）。无交点 → null。
+	 */
+	public @Nullable Vec3 intersectUnwrappedLocal(Vec3 pos, Vec3 dir) {
+		WindowSurfaceGeometry.ArcHit arc = arcHit(pos, dir);
+		if(arc != null) {
+			Vec3 local = arcGeometryLocal(arc);
+			return new Vec3(local.x(), local.y(), arc.world().subtract(origin()).dot(normal()));
+		}
+		WorldPlane.Intersection intersection = getPlane().intersect(pos, dir);
+		return intersection == null ? null : intersection.local();
+	}
+
+	/**
+	 * 射线∩本窗弧面（弧未激活/无缓冲/带外 → null）。v1.6.2：intersectCurved 与
+	 * intersectUnwrappedLocal 共用，弧锚/尺寸只从 arcFrameWorld 出一处。
+	 */
+	private @Nullable WindowSurfaceGeometry.ArcHit arcHit(Vec3 pos, Vec3 dir) {
+		WindowSurfaceGeometry.ArcFrame frame = arcFrameWorld();
+		if(frame == null) return null;
+		return WindowSurfaceGeometry.hitArc(pos, dir, frame.center(), frame.normal(), frame.down(),
+				frame.width(), frame.height(), frame.angleDeg());
+	}
+
+	/**
+	 * 弧命中 → 展开系平面局部 (x, y)（z 占位 0，调用方补深度）。
+	 * 平面等价还原：图像像素 q = u·bufWidth（u 线性于弧长）；帧 A/B 关系
+	 * q = g + geomOff + fbOff（WindowAimMap）→ g = q − geomOff − fbOff——
+	 * 换算收口 WindowSurfaceGeometry.imageFractionToPlaneLocal（与候选 rect→弧
+	 * 参数映射互逆，杜绝渲染/命中两套算术漂移）。
+	 */
+	private Vec3 arcGeometryLocal(WindowSurfaceGeometry.ArcHit arc) {
+		WindowFramebuffer fb = window.framebuffer;
+		int xoff = fb.getXOff();
+		int yoff = fb.getYOff();
+		int bufWidth = fb.getWidth();
+		int bufHeight = fb.getHeight();
+		return new Vec3(
+				WindowSurfaceGeometry.imageFractionToPlaneLocal(arc.u(), window.geometry.x(), xoff, bufWidth),
+				WindowSurfaceGeometry.imageFractionToPlaneLocal(arc.v(), window.geometry.y(), yoff, bufHeight),
+				0);
+	}
+
+	/**
 	 * 曲面命中：射线∩竖直圆柱弧（与 render 的 quad 带同锚同尺寸），把命中
 	 * 还原成平面等价 geometryLocal 后走同一条 surface 链。窗口无有效
 	 * framebuffer（未渲染弧面）时返回 null 交给平面路径。
 	 */
-	private @Nullable DisplayHitResult intersectCurved(Vec3 pos, Vec3 dir, double curveAngle) {
-		if(window.framebuffer == null || !window.framebuffer.isValid()) return null;
-		int xoff = window.framebuffer.getXOff();
-		int yoff = window.framebuffer.getYOff();
-		int bufWidth = window.framebuffer.getWidth();
-		int bufHeight = window.framebuffer.getHeight();
-		if(bufWidth <= 0 || bufHeight <= 0) return null;
-
-		Vec3 localX = localX();
-		Vec3 localY = localY();
-		// 弧面帧与渲染 quad 完全一致：origin + bufOffset 起、buf 尺寸铺展
-		Vec3 bufOffset = localX.scale(-xoff - window.geometry.x()).add(localY.scale(-yoff - window.geometry.y()));
-		Vec3 center = origin().add(bufOffset).add(localX.scale(bufWidth / 2.0)).add(localY.scale(bufHeight / 2.0));
-		WindowSurfaceGeometry.ArcHit arc = WindowSurfaceGeometry.hitArc(pos, dir, center, normal(), down(),
-				localX.scale(bufWidth).length(), localY.scale(bufHeight).length(), curveAngle);
+	private @Nullable DisplayHitResult intersectCurved(Vec3 pos, Vec3 dir) {
+		WindowSurfaceGeometry.ArcHit arc = arcHit(pos, dir);
 		if(arc == null) return null;
-
-		// 平面等价还原：图像像素 q = u·bufWidth（u 线性于弧长）；帧 A/B 关系
-		// q = g + geomOff + fbOff（WindowAimMap）→ g = q − geomOff − fbOff。
-		Vec3 geometryLocal = new Vec3(
-				arc.u() * bufWidth - window.geometry.x() - xoff,
-				arc.v() * bufHeight - window.geometry.y() - yoff,
-				arc.world().subtract(origin()).dot(normal()));
+		Vec3 flatLocal = arcGeometryLocal(arc);
+		Vec3 geometryLocal = new Vec3(flatLocal.x(), flatLocal.y(), arc.world().subtract(origin()).dot(normal()));
 		return hitResult(arc.world(), geometryLocal, arc.dist());
 	}
 

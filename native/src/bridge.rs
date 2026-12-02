@@ -1515,6 +1515,46 @@ enum BufferAttachResult {
     NotManaged,
 }
 
+/// v1.6.2 panic=abort 收口：attach/update 路径 JNI 调用失败的统一处理。
+/// 单次失败只丢这一帧的 surface 状态同步（远好于 panic=abort 下带崩整个
+/// MC 宿主）；同类日志 2s 节流（v1.4.7 同款纪律），status ring 记一行
+/// （note_error 自带连续相同消息去重）。顺手 best-effort 清 Java 挂起异常
+/// ——JNI 规范下带着 pending exception 继续调接口是未定义行为。
+pub(crate) fn surface_jni_failed(env: &mut Env<'_>, op: &str, err: &str) {
+    if env.exception_check() {
+        let _ = env.exception_clear();
+    }
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static LAST_LOG: AtomicU64 = AtomicU64::new(0);
+    let now = crate::utils::get_time() as u64;
+    let prev = LAST_LOG.load(Ordering::Relaxed);
+    if log_throttle_due(now, prev, ATTACH_LOG_GAP_MS) {
+        LAST_LOG.store(now, Ordering::Relaxed);
+        eprintln!(
+            "[waylandcraft][bridge] WLCSurface.{op} 调用失败: {err}（跳过该帧；同类日志 2s 节流）"
+        );
+    }
+    crate::status::note_error(
+        "warn",
+        &format!("[bridge] WLCSurface.{op} failed (frame skipped)"),
+    );
+}
+
+/// 同类错误日志节流判定（纯函数，可单测）：距上次放行 > gap_ms 才允许
+/// 再打。now/last 均为单调时钟毫秒。
+fn log_throttle_due(now_ms: u64, last_ms: u64, gap_ms: u64) -> bool {
+    now_ms.saturating_sub(last_ms) > gap_ms
+}
+
+/// attach/update 面失败日志的最小间隔（ms），v1.4.7 的 2s 节流纪律同款。
+const ATTACH_LOG_GAP_MS: u64 = 2_000;
+
+macro_rules! jni_fail {
+    ($env:expr, $op:literal, $err:expr) => {{
+        surface_jni_failed($env, $op, &$err.to_string());
+    }};
+}
+
 fn try_attach_shm(
     _instance: &mut WaylandCraft,
     env: &mut Env,
@@ -1522,6 +1562,7 @@ fn try_attach_shm(
     buf: &WlBuffer,
     surf_data: &SurfaceData,
 ) -> BufferAttachResult {
+    let mut attach_ok = true;
     let r = with_buffer_contents(buf, |ptr, _len, metadata| {
         let width = metadata.width as jint;
         let height = metadata.height as jint;
@@ -1532,17 +1573,22 @@ fn try_attach_shm(
         let ptr =
             unsafe { ptr.offset(metadata.offset as isize) }.addr() as jlong;
 
-        jsurface
-            .attach_shm_buffer(env, ptr, width, height, format, stride)
-            .unwrap();
+        // v1.6.2：Java 回调失败（关窗竞态/异常）→ 标志位走 Error 路径，
+        // 不再 unwrap panic（闭包返回类型保持 ()，不改 with_buffer_contents 语义）。
+        if let Err(e) =
+            jsurface.attach_shm_buffer(env, ptr, width, height, format, stride)
+        {
+            jni_fail!(env, "attach_shm_buffer", e);
+            attach_ok = false;
+        }
     });
 
-    match r {
-        Ok(_) => BufferAttachResult::Success,
-        Err(shm::BufferAccessError::NotManaged) => {
+    match (r, attach_ok) {
+        (Ok(_), true) => BufferAttachResult::Success,
+        (Err(shm::BufferAccessError::NotManaged), _) => {
             BufferAttachResult::NotManaged
         }
-        Err(_) => BufferAttachResult::Error,
+        _ => BufferAttachResult::Error,
     }
 }
 
@@ -1563,11 +1609,12 @@ fn try_attach_single_pixel(
     ensure_viewport_valid(surf_data, Size::new(1, 1));
 
     let [r, g, b, a] = pix.rgba8888();
-    jsurface
-        .attach_single_pixel_buffer(
-            env, r as jbyte, g as jbyte, b as jbyte, a as jbyte,
-        )
-        .unwrap();
+    if let Err(e) = jsurface.attach_single_pixel_buffer(
+        env, r as jbyte, g as jbyte, b as jbyte, a as jbyte,
+    ) {
+        jni_fail!(env, "attach_single_pixel_buffer", e);
+        return BufferAttachResult::Error;
+    }
 
     BufferAttachResult::Success
 }
@@ -1591,7 +1638,13 @@ fn try_attach_dmabuf(
     let weak = dmabuf.weak();
     let handle = insert_get_handle(&mut instance.bridge.dmabufs, &weak);
 
-    let already_attached = jsurface.attach_dmabuf(env, handle).unwrap();
+    let already_attached = match jsurface.attach_dmabuf(env, handle) {
+        Ok(v) => v,
+        Err(e) => {
+            jni_fail!(env, "attach_dmabuf", e);
+            return BufferAttachResult::Error;
+        }
+    };
 
     if already_attached {
         return BufferAttachResult::Success;
@@ -1602,9 +1655,12 @@ fn try_attach_dmabuf(
         Err(_) => return BufferAttachResult::Error,
     };
 
-    jsurface
-        .attach_new_dmabuf(env, handle, image.addr() as jlong, width, height)
-        .unwrap();
+    if let Err(e) =
+        jsurface.attach_new_dmabuf(env, handle, image.addr() as jlong, width, height)
+    {
+        jni_fail!(env, "attach_new_dmabuf", e);
+        return BufferAttachResult::Error;
+    }
 
     BufferAttachResult::Success
 }
@@ -1650,7 +1706,11 @@ fn try_attach_buffer(
         }
     }
 
-    unreachable!("Buffer did not match any attachment mechanism!")
+    // v1.6.2：客户端提交未知实现的 wl_buffer（shm/pixel/dmabuf 皆不匹配，
+    // 例如协议外的自建 buffer）时，旧版 unreachable! 直接 panic=abort 带崩
+    // MC——改为 Error 路径：调用方照常 release 并丢帧，宿主无恙。
+    surface_jni_failed(env, "try_attach_buffer", "无已知 buffer 实现");
+    Err(())
 }
 
 fn update_surface_data<'local>(
@@ -1709,22 +1769,26 @@ fn update_surface_data<'local>(
         }
 
         if remove_buf {
-            jsurface.remove_buffer(env).unwrap();
+            if let Err(e) = jsurface.remove_buffer(env) {
+                jni_fail!(env, "remove_buffer", e);
+            }
         }
 
         let mut vp_data_guard = data.cached_state.get::<ViewportCachedState>();
         let vp_data = vp_data_guard.deref_mut().current();
 
         if let Some(src) = vp_data.src {
-            jsurface
-                .set_viewport_src(
-                    env, src.loc.x, src.loc.y, src.size.w, src.size.h,
-                )
-                .unwrap();
+            if let Err(e) = jsurface.set_viewport_src(
+                env, src.loc.x, src.loc.y, src.size.w, src.size.h,
+            ) {
+                jni_fail!(env, "set_viewport_src", e);
+            }
         }
 
         if let Some(dst) = vp_data.dst {
-            jsurface.set_viewport_dst(env, dst.w, dst.h).unwrap();
+            if let Err(e) = jsurface.set_viewport_dst(env, dst.w, dst.h) {
+                jni_fail!(env, "set_viewport_dst", e);
+            }
         }
 
         // 缺陷 3（v1.5.5）：透出 wl_surface.set_buffer_scale（物理 px/逻辑 px）。
@@ -1732,24 +1796,29 @@ fn update_surface_data<'local>(
         // enter 注入的是 surface **逻辑**坐标；无 viewporter 的整数 scale 应用
         // （Chrome HiDPI 形态）命中链必须除以本值——WindowAimMap/WLCSurface
         // .inputScale()。viewporter 在场时 Java 侧 inputScale 以 dst 为准。
-        jsurface.set_buffer_scale(env, attr.buffer_scale.max(1)).unwrap();
+        if let Err(e) = jsurface.set_buffer_scale(env, attr.buffer_scale.max(1)) {
+            jni_fail!(env, "set_buffer_scale", e);
+        }
 
-        jsurface.clear_damage(env).unwrap();
+        if let Err(e) = jsurface.clear_damage(env) {
+            jni_fail!(env, "clear_damage", e);
+        }
         for damage in &attr.damage {
+            // 单条 damage 失败只丢该矩形，循环继续（同类日志 2s 节流）
             match damage {
                 Damage::Surface(d) => {
-                    jsurface
-                        .add_surface_damage(
-                            env, d.loc.x, d.loc.y, d.size.w, d.size.h,
-                        )
-                        .unwrap();
+                    if let Err(e) = jsurface.add_surface_damage(
+                        env, d.loc.x, d.loc.y, d.size.w, d.size.h,
+                    ) {
+                        jni_fail!(env, "add_surface_damage", e);
+                    }
                 }
                 Damage::Buffer(d) => {
-                    jsurface
-                        .add_buffer_damage(
-                            env, d.loc.x, d.loc.y, d.size.w, d.size.h,
-                        )
-                        .unwrap();
+                    if let Err(e) = jsurface.add_buffer_damage(
+                        env, d.loc.x, d.loc.y, d.size.w, d.size.h,
+                    ) {
+                        jni_fail!(env, "add_buffer_damage", e);
+                    }
                 }
             }
         }
@@ -4233,5 +4302,25 @@ mod handle_tests {
         remove_element(&mut v, (alias.as_ref() as *const u32) as usize as jlong);
         assert_eq!(v.len(), 1, "等值但不同地址的句柄不得删除存活元素");
         let _ = alias;
+    }
+}
+
+#[cfg(test)]
+mod panic_surface_tests {
+    use super::log_throttle_due;
+
+    #[test]
+    fn attach_fail_log_throttle_windows() {
+        // 首条放行（真实场景 now=epoch 毫秒 ≫ last=0；此处用 >gap 的样本）
+        assert!(log_throttle_due(2001, 0, 2000));
+        // 但窗口未满不放行（last=0、now=1000 < gap）
+        assert!(!log_throttle_due(1000, 0, 2000));
+        // 窗口内压掉（等值边界不放行：> gap 才放行，防抖动双打）
+        assert!(!log_throttle_due(2000, 1000, 2000));
+        assert!(!log_throttle_due(2500, 1000, 2000));
+        // 超窗放行
+        assert!(log_throttle_due(3001, 1000, 2000));
+        // 时钟单调假设下 now==last 不放行
+        assert!(!log_throttle_due(5000, 5000, 2000));
     }
 }

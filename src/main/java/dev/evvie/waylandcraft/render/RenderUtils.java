@@ -371,6 +371,68 @@ public class RenderUtils {
 		renderWindowTextureCurved(framebuffer.getTextureLocation(), poseStack, collector, cutout, false, center, normal, down, width, height, angleDeg);
 	}
 
+	/**
+	 * 子弧带纹理渲染入口（v1.6.2 报障①：IME 候选窗贴合弧面）。
+	 *
+	 * 在整窗弧 {@code windowArc} 的同一圆柱上取参数窗口 [u0,u1]×[v0,v1]、沿局部
+	 * 面法线向观看者抬升 lift 的弧面片，纹理 u/v 铺满该片自身（= 候选窗内容 1:1）。
+	 * 管线/双面/Iris 语义与 {@link #renderWindowTextureCurved} 完全同款（共用
+	 * strip 提交循环），几何来自 {@link WindowSurfaceGeometry#stripWindow}——
+	 * 与窗口内容 quad 带、命中 hitArc 同一公式族，杜绝候选平面系分叉。
+	 * angleDeg ≤ 0 或退化参数窗口（段数 0）不做任何提交：flat 调用方必须直接走
+	 * {@link #renderWindowTexture}（红线：候选在直屏下与既有平面 quad 逐值一致，
+	 * 不经过弧公式）。
+	 */
+	public static void renderWindowTextureArcBox(Identifier textureLocation, PoseStack poseStack, SubmitNodeCollector collector, boolean cutout, boolean flipV,
+			WindowSurfaceGeometry.ArcFrame windowArc, double u0, double u1, double v0, double v1, double lift) {
+		if(textureLocation == null) return;
+
+		double[] segs = CURVE_STRIP_BUFFER.get();
+		int n = WindowSurfaceGeometry.stripWindow(windowArc, u0, u1, v0, v1, lift, segs);
+		if(n <= 0) return; // 退化参数窗口：不提交（调用方保证正常候选 rect 下 u1>u0）
+
+		if(IrisCompat.isIrisLoaded()) {
+			Function<Identifier, RenderType> rt = cutout ? VANILLA_ENTITY_CUTOUT : VANILLA_ENTITY_TRANSLUCENT;
+			for(int i = 0; i < n; i++) {
+				int b = i * WindowSurfaceGeometry.SEG_STRIDE;
+				Vec3 tl = segCorner(segs, b, WindowSurfaceGeometry.SEG_OFF_TL);
+				Vec3 bl = segCorner(segs, b, WindowSurfaceGeometry.SEG_OFF_BL);
+				Vec3 br = segCorner(segs, b, WindowSurfaceGeometry.SEG_OFF_BR);
+				Vec3 tr = segCorner(segs, b, WindowSurfaceGeometry.SEG_OFF_TR);
+				float ta0 = (float) segs[b + WindowSurfaceGeometry.SEG_OFF_U0];
+				float ta1 = (float) segs[b + WindowSurfaceGeometry.SEG_OFF_U1];
+				collector.submitCustomGeometry(poseStack, rt.apply(textureLocation),
+						new VanillaWindowRenderInstance(tl, bl, br, tr, flipV, false, 255, 255, 255, 255, ta0, ta1));
+				Vec3 nseg = bl.subtract(tl).cross(br.subtract(tl)).normalize();
+				Vec3 off = nseg.scale(-0.01);
+				collector.submitCustomGeometry(poseStack, rt.apply(textureLocation),
+						new VanillaWindowRenderInstance(tl.add(off), bl.add(off), br.add(off), tr.add(off), flipV, true, 0, 0, 0, 255, ta0, ta1));
+			}
+			return;
+		}
+
+		boolean antialias = WaylandCraft.instance.settings != null && WaylandCraft.instance.settings.getAntialiasing();
+		Function<Identifier, RenderType> frontType = antialias
+				? (cutout ? WINDOW_CUTOUT_ANTIALIAS : WINDOW_TRANSLUCENT_ANTIALIAS)
+				: (cutout ? WINDOW_CUTOUT : WINDOW_TRANSLUCENT);
+		Function<Identifier, RenderType> backType = cutout ? WINDOW_BACKGROUND_CUTOUT : WINDOW_BACKGROUND_TRANSLUCENT;
+
+		for(int i = 0; i < n; i++) {
+			int b = i * WindowSurfaceGeometry.SEG_STRIDE;
+			Vec3 tl = segCorner(segs, b, WindowSurfaceGeometry.SEG_OFF_TL);
+			Vec3 bl = segCorner(segs, b, WindowSurfaceGeometry.SEG_OFF_BL);
+			Vec3 br = segCorner(segs, b, WindowSurfaceGeometry.SEG_OFF_BR);
+			Vec3 tr = segCorner(segs, b, WindowSurfaceGeometry.SEG_OFF_TR);
+			float ta0 = (float) segs[b + WindowSurfaceGeometry.SEG_OFF_U0];
+			float ta1 = (float) segs[b + WindowSurfaceGeometry.SEG_OFF_U1];
+
+			collector.submitCustomGeometry(poseStack, frontType.apply(textureLocation), new WindowRenderInstance(tl, bl, br, tr, false, flipV, ta0, ta1));
+			Vec3 nseg = bl.subtract(tl).cross(br.subtract(tl)).normalize();
+			Vec3 off = nseg.scale(-0.01);
+			collector.submitCustomGeometry(poseStack, backType.apply(textureLocation), new WindowRenderInstance(tl.add(off), bl.add(off), br.add(off), tr.add(off), true, flipV, ta0, ta1));
+		}
+	}
+
 	/** 曲面版远程纹理入口（flipV=true），与 renderRemoteFramebufferTexture 同款。 */
 	public static void renderRemoteFramebufferTextureCurved(Identifier textureLocation, PoseStack poseStack, SubmitNodeCollector collector, boolean cutout,
 			Vec3 center, Vec3 normal, Vec3 down, double width, double height, double angleDeg) {

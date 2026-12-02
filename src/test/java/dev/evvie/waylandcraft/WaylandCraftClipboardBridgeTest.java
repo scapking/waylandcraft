@@ -123,4 +123,86 @@ class WaylandCraftClipboardBridgeTest {
 		// 回声按代际吞掉（poll 返回 null），故不会形成回环；Java 侧基线只是第二道闸。
 		assertEquals("hello", WaylandCraft.appClipboardToApply("hello", null));
 	}
+
+	// ═════ v1.6.2 报障③-1：轮询风暴治理（退避状态机 + 焦点门）═════
+	// 实测 v1.6.1：X11 "Failed to convert selection to string" 235 次 ≈2/s，每条
+	// 伴随 GL ERROR 三行块——owner-mediated 同步往返 + 全局 error callback。
+	// 治理组合：GLFW 调用线程局部静默包裹（glfwClipboardCall，接线层）+
+	// 连续失败间隔退避（本组用例）+ 宿主读方向聚焦门/焦点沿触发（本组用例）。
+
+	@Test
+	@DisplayName("退避间隔：streak 0/1/2 → 500/2000/8000，越界钳到 8s，负值回基准")
+	void backoffIntervalLadder() {
+		assertEquals(500, WaylandCraft.clipboardIntervalMs(0));
+		assertEquals(2000, WaylandCraft.clipboardIntervalMs(1));
+		assertEquals(8000, WaylandCraft.clipboardIntervalMs(2));
+		// 封顶后不再增长（长时故障 = 恒定 8s 轮询，不再放大）
+		assertEquals(8000, WaylandCraft.clipboardIntervalMs(3));
+		assertEquals(8000, WaylandCraft.clipboardIntervalMs(1_000_000));
+		// 防御：负 streak（不应出现）回基准档，不越界取数组
+		assertEquals(500, WaylandCraft.clipboardIntervalMs(-1));
+	}
+
+	@Test
+	@DisplayName("退避状态机：连败 +1 封顶，成功即复位 0")
+	void backoffStreakTransitions() {
+		assertEquals(1, WaylandCraft.clipboardStreakAfter(false, 0));
+		assertEquals(2, WaylandCraft.clipboardStreakAfter(false, 1));
+		assertEquals(2, WaylandCraft.clipboardStreakAfter(false, 2));  // 封顶钳制
+		assertEquals(2, WaylandCraft.clipboardStreakAfter(false, 99)); // 已越界不回弹
+		assertEquals(0, WaylandCraft.clipboardStreakAfter(true, 2));   // 成功复位
+		assertEquals(0, WaylandCraft.clipboardStreakAfter(true, 0));   // 恒稳态
+	}
+
+	@Test
+	@DisplayName("退避闭环模拟：无故障恒 500ms；连续故障升档到 8s；恢复成功/聚焦沿回 500ms")
+	void backoffStateMachineRoundTrip() {
+		// tickClipboardBridge 接线语义：streak 驱动间隔，edge/成功复位。
+		long streak = 0;
+		// 故障风暴轮（owner 不响应）：500 → 2000 → 8000 封顶
+		assertEquals(500, WaylandCraft.clipboardIntervalMs(streak));
+		streak = WaylandCraft.clipboardStreakAfter(false, streak);
+		assertEquals(2000, WaylandCraft.clipboardIntervalMs(streak));
+		streak = WaylandCraft.clipboardStreakAfter(false, streak);
+		assertEquals(8000, WaylandCraft.clipboardIntervalMs(streak));
+		streak = WaylandCraft.clipboardStreakAfter(false, streak);
+		assertEquals(8000, WaylandCraft.clipboardIntervalMs(streak)); // 不再恶化
+		// 一次成功（owner 恢复）→ 回到基准节奏（宿主复制延迟不残留）
+		streak = WaylandCraft.clipboardStreakAfter(true, streak);
+		assertEquals(500, WaylandCraft.clipboardIntervalMs(streak));
+		// 聚焦沿（tickClipboardBridge 内 edge → streak=0 复位）等价验证：
+		streak = 2;
+		streak = 0; // 接线：if(focusEdge || bindEdge) clipboardFailStreak = 0
+		assertEquals(500, WaylandCraft.clipboardIntervalMs(streak));
+	}
+
+	@Test
+	@DisplayName("宿主读焦点门：未聚焦永不读（哪怕到期/焦点沿）；聚焦时到期或边沿放行")
+	void hostReadFocusGate() {
+		// 未聚焦：X11 selection 往返与渲染无关的场景直接归零（轮询风暴的主闸门）
+		assertFalse(WaylandCraft.clipboardHostReadAllowed(false, true, false));
+		assertFalse(WaylandCraft.clipboardHostReadAllowed(false, true, true));
+		// 聚焦 + 到期：兜底轮询（持续聚焦期间外部复制不漏）
+		assertTrue(WaylandCraft.clipboardHostReadAllowed(true, true, false));
+		// 聚焦 + 到期未到 + 边沿：立即读（"复制→切回 MC"零等待）
+		assertTrue(WaylandCraft.clipboardHostReadAllowed(true, false, true));
+		// 聚焦 + 无到期无边沿：跳过（退避生效路径）
+		assertFalse(WaylandCraft.clipboardHostReadAllowed(true, false, false));
+	}
+
+	@Test
+	@DisplayName("退避只拉长**宿主读**间隔；应用→宿主 poll 恒基准 500ms（无慢速往返方向不受罚）")
+	void backoffOnlyStretchesHostReads() {
+		// 接线语义：writeDue 用 CLIPBOARD_POLL_INTERVAL_MS（恒定），
+		// readDue 用 clipboardIntervalMs(streak)。纯函数侧证明两判定解耦：
+		long streak = 2; // 已退到 8s
+		long now = 10_000;
+		long last = 5_000; // 5s 前
+		// 写方向：5s ≥ 500ms → 到期，照常 poll/set
+		assertTrue(WaylandCraft.clipboardTickDue(now, last, WaylandCraft.CLIPBOARD_POLL_INTERVAL_MS));
+		// 读方向：5s < 8s 间隔 → 未到期，跳过 glfwGetClipboardString
+		assertFalse(WaylandCraft.clipboardTickDue(now, last, WaylandCraft.clipboardIntervalMs(streak)));
+		// 9s 后两向都到期
+		assertTrue(WaylandCraft.clipboardTickDue(14_000, last, WaylandCraft.clipboardIntervalMs(streak)));
+	}
 }

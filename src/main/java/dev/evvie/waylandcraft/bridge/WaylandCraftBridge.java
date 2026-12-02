@@ -848,15 +848,49 @@ public class WaylandCraftBridge {
 		}
 	}
 	
+	/**
+	 * v1.6.2（审计 P0#2）：句柄/合成器相关查询入口的**线程亲和留痕**——每方法
+	 * 至多一条 WARN（去重集合），不抛异常（热路径纪律），verbose 档逐次一行 info。
+	 *
+	 * 合同：toplevels/popups 是普通 ArrayList（并发访问 = CME/撕裂读），且
+	 * toplevelPid/getSatelliteDisplay 等触碰 native jptr_to_instance! 的合成器裸
+	 * 指针——渲染线程可在任意帧 free 同句柄（窗口销毁/surface 树重建），跨线程
+	 * 调用即 UAF 窗口（v1.6.1 崩溃审计主嫌家族）。全部合法调用点均在客户端线程
+	 * （tick/render/GLFW 回调/命令主线程）。无 MC 客户端实例的环境（单测/纯 JVM
+	 * 诊断）无法判定 → 整体静默跳过；异常吞掉——留痕绝不影响功能。
+	 */
+	private final java.util.Set<String> offThreadWarned = java.util.concurrent.ConcurrentHashMap.newKeySet();
+
+	private void warnIfOffClientThread(String method) {
+		try {
+			net.minecraft.client.Minecraft mc = net.minecraft.client.Minecraft.getInstance();
+			if(mc == null || mc.isSameThread()) return;
+			if(offThreadWarned.add(method)) {
+				WaylandCraftCommon.LOGGER.warn("[waylandcraft][thread] bridge.{}() ran off the client thread (thread={}) — "
+								+ "compositor-handle queries must stay on the render thread (further off-thread calls of this method muted)",
+						method, Thread.currentThread().getName());
+			}
+			if(dev.evvie.waylandcraft.utils.WcLogging.verbose()) {
+				WaylandCraftCommon.LOGGER.info("[waylandcraft][thread] bridge.{}() thread={}",
+						method, Thread.currentThread().getName());
+			}
+		} catch(Throwable ignored) {
+			// 非客户端环境（类不存在/未初始化）：静默
+		}
+	}
+
 	public WLCToplevel[] getToplevels() {
+		warnIfOffClientThread("getToplevels");
 		return toplevels.toArray(new WLCToplevel[toplevels.size()]);
 	}
 	
 	public WLCToplevel[] getMappedToplevels() {
+		warnIfOffClientThread("getMappedToplevels");
 		return toplevels.stream().filter((t) -> t.isMapped()).toArray(WLCToplevel[]::new);
 	}
 	
 	public WLCToplevel getToplevel(long handle) {
+		warnIfOffClientThread("getToplevel");
 		return toplevels.stream().filter((w) -> w.getHandle() == handle).findAny().orElse(null);
 	}
 	
@@ -882,14 +916,17 @@ public class WaylandCraftBridge {
 	 * 返回格式：["pid:cmdline", ...]
 	 */
 	public String[] getDesktopWindows() {
+		warnIfOffClientThread("getDesktopWindows");
 		return getDesktopWindows(this.instance);
 	}
-	
+
 	public WLCPopup[] getPopups() {
+		warnIfOffClientThread("getPopups");
 		return popups.toArray(new WLCPopup[popups.size()]);
 	}
-	
+
 	public WLCPopup[] getMappedPopups() {
+		warnIfOffClientThread("getMappedPopups");
 		return popups.stream().filter((t) -> t.isMapped()).toArray(WLCPopup[]::new);
 	}
 	
@@ -897,8 +934,10 @@ public class WaylandCraftBridge {
 		return socket(this.instance);
 	}
 	
-	/** 获取 xwayland-satellite 的 X display（如 ":2"）；未启动 satellite 时返回空串 */
+	/** 获取 xwayland-satellite 的 X display（如 ":2"）；未启动 satellite 时返回空串。
+	 *  v1.6.2（审计 P0#2）：合成器实例指针 JNI——客户端线程独占（留痕见 warnIfOffClientThread）。 */
 	public String getSatelliteDisplay() {
+		warnIfOffClientThread("getSatelliteDisplay");
 		return getSatelliteDisplay(this.instance);
 	}
 
@@ -907,8 +946,11 @@ public class WaylandCraftBridge {
 		return getStatusReportNative(this.instance, javaThread);
 	}
 
-	/** 获取原生 wayland 窗口所属客户端进程 PID（SO_PEERCRED）；0 = 未知/X11 窗口 */
+	/** 获取原生 wayland 窗口所属客户端进程 PID（SO_PEERCRED）；0 = 未知/X11 窗口。
+	 *  v1.6.2（审计 P0#2）：native jptr_to_instance! 无校验，跨线程 = UAF——
+	 *  音频链路已改主线程快照（AudioCaptureManager.snapshotWindow），此处留痕兜底。 */
 	public int toplevelPid(long topLevelHandle) {
+		warnIfOffClientThread("toplevelPid");
 		return toplevelPid(this.instance, topLevelHandle);
 	}
 	

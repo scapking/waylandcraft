@@ -341,4 +341,156 @@ class WindowSurfaceGeometryTest {
 		assertEquals(n, 12);
 		assertTrue(n * STRIDE <= out.length);
 	}
+
+	// ===== v1.6.2 报障①：子弧带（IME 候选贴弧）纯几何真值表 =====
+
+	private static WindowSurfaceGeometry.ArcFrame frame(double angle) {
+		return new WindowSurfaceGeometry.ArcFrame(C, N, D, W, H, angle);
+	}
+
+	@Test
+	@DisplayName("stripWindow 全域窗口 = quadStrip 逐值一致（候选贴弧与窗口内容同一映射，杜绝公式漂移）")
+	void stripWindowFullRangeEqualsQuadStrip() {
+		for(double angle : new double[]{10, 45, 90, 120}) {
+			double[] a = newBuf();
+			double[] b = newBuf();
+			int na = WindowSurfaceGeometry.quadStrip(C, N, D, W, H, angle, a);
+			int nb = WindowSurfaceGeometry.stripWindow(frame(angle), 0.0, 1.0, 0.0, 1.0, 0.0, b);
+			assertEquals(na, nb, "θ=" + angle + " 段数必须与整窗带一致");
+			for(int i = 0; i < na * STRIDE; i++) {
+				assertEquals(a[i], b[i], 0.0, "θ=" + angle + " 第 " + i + " 槽逐值必须一致");
+			}
+		}
+	}
+
+	@Test
+	@DisplayName("stripWindow flat 退化（angle=0）：矩形四角 + lift 沿 normal（平面版候选逐值锚）")
+	void stripWindowFlatDegeneration() {
+		double[] out = newBuf();
+		double lift = 0.02;
+		// 候选参数窗口：u∈[0.1,0.4]、v∈[1.02,1.1]（窗口底外侧的回退锚场景）
+		int n = WindowSurfaceGeometry.stripWindow(frame(0.0), 0.1, 0.4, 1.02, 1.1, lift, out);
+		assertTrue(n > 0);
+		Vec3 rgt = N.cross(D);
+		Vec3 tl = corner(out, 0, WindowSurfaceGeometry.SEG_OFF_TL);
+		Vec3 expectTl = C.add(rgt.scale((0.1 - 0.5) * W)).add(N.scale(lift)).add(D.scale((1.02 - 0.5) * H));
+		assertEquals(expectTl.x, tl.x, 1e-12);
+		assertEquals(expectTl.y, tl.y, 1e-12);
+		assertEquals(expectTl.z, tl.z, 1e-12);
+		Vec3 br = corner(out, n - 1, WindowSurfaceGeometry.SEG_OFF_BR);
+		Vec3 expectBr = C.add(rgt.scale((0.4 - 0.5) * W)).add(N.scale(lift)).add(D.scale((1.1 - 0.5) * H));
+		assertEquals(expectBr.x, br.x, 1e-12);
+		assertEquals(expectBr.y, br.y, 1e-12);
+		assertEquals(expectBr.z, br.z, 1e-12);
+	}
+
+	@Test
+	@DisplayName("stripWindow 子弧：所有角在**同一圆柱**（半径 R−lift）上、u 段内单调、纹理 u 铺满本片 0→1")
+	void stripWindowSubArcOnSameCylinder() {
+		double angle = 45.0;
+		double lift = 0.02;
+		double[] out = newBuf();
+		int n = WindowSurfaceGeometry.stripWindow(frame(angle), 0.25, 0.75, 0.4, 0.6, lift, out);
+		assertTrue(n >= 4);
+		double R = WindowSurfaceGeometry.radius(W, angle);
+		Vec3 axis = C.add(N.scale(R)); // 圆柱轴：观看者侧，过 center+normal·R
+		Vec3 rgt = N.cross(D);
+		double prevLocalX = Double.NEGATIVE_INFINITY;
+		for(int i = 0; i < n; i++) {
+			assertEquals((double) i / n, u0(out, i), 1e-12, "候选纹理 u 从 0 起铺");
+			assertEquals((double) (i + 1) / n, u1(out, i), 1e-12, "候选纹理 u 以 1 收");
+			if(i < n - 1) {
+				assertEquals(u1(out, i), u0(out, i + 1), 1e-12);
+			}
+			for(int off : new int[]{WindowSurfaceGeometry.SEG_OFF_TL, WindowSurfaceGeometry.SEG_OFF_BL,
+					WindowSurfaceGeometry.SEG_OFF_BR, WindowSurfaceGeometry.SEG_OFF_TR}) {
+				Vec3 p = corner(out, i, off);
+				Vec3 rel = p.subtract(axis);
+				// 竖直不弯 → 角点纵向偏移只由 v 决定（沿 down 的分量）
+				double along = rel.dot(D);
+				assertTrue(along >= (0.4 - 0.5) * H - 1e-9 && along <= (0.6 - 0.5) * H + 1e-9,
+						"v 范围 [0.4,0.6] 的角点纵向偏移必须在带内");
+				// 扣掉纵向分量后，水平截面到轴心的距离必须恰为 R−lift：
+				// 抬升沿内凹面法线（指向轴心）→ 落在同轴、半径 R−lift 的圆柱上
+				double horiz = Math.sqrt(Math.max(0.0, rel.lengthSqr() - along * along));
+				assertEquals(R - lift, horiz, 1e-9, "角点必须在窗口内容的同一圆柱（lift 后 R−lift）");
+			}
+			// 段序沿窗口局部 x 升序（与整窗带同向）
+			double x = corner(out, i, WindowSurfaceGeometry.SEG_OFF_TL).subtract(C).dot(rgt);
+			assertTrue(x > prevLocalX);
+			prevLocalX = x;
+		}
+	}
+
+	@Test
+	@DisplayName("arcPoint 中心参数：u=0.5 → a=0（弧中心，lift 沿 +normal）；端点外推 u>1 仍在同圆柱（候选浮出窗口沿弧延伸）")
+	void arcPointCenterAndExtrapolation() {
+		double angle = 90.0;
+		double lift = 0.02;
+		Vec3 mid = frame(angle).arcPoint(0.5, 0.5, lift);
+		assertEquals(C.x + N.x * lift, mid.x, 1e-12); // a=0：x=0、depth=R(1−cos0)=0、lift 沿 normal
+		assertEquals(C.y + N.y * lift, mid.y, 1e-12);
+		assertEquals(C.z + N.z * lift, mid.z, 1e-12);
+
+		double R = WindowSurfaceGeometry.radius(W, angle);
+		Vec3 axis = C.add(N.scale(R));
+		Vec3 beyond = frame(angle).arcPoint(1.25, 0.5, lift); // 候选右缘越出 buffer
+		assertEquals(R - lift, beyond.distanceTo(axis), 1e-9, "外推点仍在同一延伸圆柱上");
+		Vec3 rgt = N.cross(D);
+		assertTrue(beyond.subtract(C).dot(rgt) > 0, "u>0.5 外推沿 +right");
+		assertTrue(beyond.subtract(C).dot(N) > 0, "外推沿弧继续向观看者包绕（+normal 深度）");
+	}
+
+	@Test
+	@DisplayName("stripWindow 退化参数：u1≤u0 → 0 段（调用方跳过提交，不产生零面积 quad）")
+	void stripWindowDegenerateRange() {
+		double[] out = newBuf();
+		assertEquals(0, WindowSurfaceGeometry.stripWindow(frame(45), 0.5, 0.5, 0, 1, 0, out));
+		assertEquals(0, WindowSurfaceGeometry.stripWindow(frame(45), 0.6, 0.4, 0, 1, 0, out));
+	}
+
+	// ===== v1.6.2：平面 px ↔ 弧参数互逆（渲染映射与命中还原单一事实源）=====
+
+	@Test
+	@DisplayName("planeLocalToImageFraction/imageFractionToPlaneLocal 互逆：任意偏移组合 round-trip <1e-9")
+	void planeFractionRoundTrip() {
+		int geomX = -7, xoff = 3, geomY = 5, yoff = -2;
+		double bufW = 1920, bufH = 1080;
+		for(double p : new double[]{-40.0, 0.0, 0.5, 1024.25, 2500.75}) {
+			double u = WindowSurfaceGeometry.planeLocalToImageFraction(p, geomX, xoff, bufW);
+			assertEquals(p, WindowSurfaceGeometry.imageFractionToPlaneLocal(u, geomX, xoff, bufW), 1e-9);
+		}
+		for(double v : new double[]{0.0, 300.0, 1085.0}) {
+			double u2 = WindowSurfaceGeometry.planeLocalToImageFraction(v, geomY, yoff, bufH);
+			assertEquals(v, WindowSurfaceGeometry.imageFractionToPlaneLocal(u2, geomY, yoff, bufH), 1e-9);
+		}
+		// 已知值锚点：图像像素 q = p + geom + fb，buffer 中点 → u=0.5
+		// p=970: q = 970 + (−7) + (−3) = 960 = bufW/2
+		assertEquals(0.5, WindowSurfaceGeometry.planeLocalToImageFraction(970, -7, -3, 1920), 1e-12);
+	}
+
+	@Test
+	@DisplayName("hitArc 还原与候选映射同口径：弧上像素 u 经 imageFractionToPlaneLocal 还原的平面 px，再经 planeLocalToImageFraction 回到 u（渲染/命中闭环）")
+	void arcHitRestoreMatchesCandidateMapping() {
+		double angle = 60.0;
+		double bufW = 1920, bufH = 1080;
+		int geomX = 0, xoff = 0;
+		double R = WindowSurfaceGeometry.radius(bufW, angle);
+		Vec3 rgt = N.cross(D);
+		Vec3 axis = C.add(N.scale(R));
+		Vec3 viewer = C.add(N.scale(R));
+		for(double u0 : new double[]{0.1, 0.5, 0.9}) {
+			double a = (u0 - 0.5) * Math.toRadians(angle);
+			Vec3 target = axis.add(N.scale(-R * Math.cos(a))).add(rgt.scale(R * Math.sin(a))).add(D.scale(0));
+			WindowSurfaceGeometry.ArcHit hit = WindowSurfaceGeometry.hitArc(viewer, target.subtract(viewer).normalize(),
+					C, N, D, bufW, bufH, angle);
+			assertNotNull(hit);
+			// intersectCurved 的还原式（命中侧）：g = u·buf − geom − xoff
+			double g = WindowSurfaceGeometry.imageFractionToPlaneLocal(hit.u(), geomX, xoff, bufW);
+			// rectToArcBox 的正向式（渲染侧）：u = (g + geom + xoff)/buf —— 必须回到同一 u
+			assertEquals(hit.u(), WindowSurfaceGeometry.planeLocalToImageFraction(g, geomX, xoff, bufW), 1e-12);
+			// 候选 rect 若定义在该 g：贴弧渲染的 u0 == 命中还原的 u → 所见即所点
+			assertEquals(hit.u() * bufW - geomX - xoff, g, 1e-12);
+		}
+	}
 }

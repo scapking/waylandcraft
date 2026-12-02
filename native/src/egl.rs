@@ -233,10 +233,24 @@ impl EGLHelper {
             EGL_DMA_BUF_PLANE3_MODIFIER_HI_EXT,
         ];
 
-        for idx in 0..dmabuf.num_planes() {
-            pair!(plane_fd_attr[idx], handles.next().unwrap());
-            pair!(plane_offset_attr[idx], offsets.next().unwrap());
-            pair!(plane_pitch_attr[idx], strides.next().unwrap());
+        // v1.6.2 panic=abort 收口：num_planes 来自**客户端**提交的
+        // zwp_linux_buffer_params_v1 元数据——plane 数 >4 会越界索引本端
+        // 4 长的 attr 数组，plane 属性与迭代器数量不一致会 unwrap panic。
+        // 钳位 + 数量校验，异常直接 Err（attach 失败走既有 Error 丢帧
+        // 路径，绝不拖垮宿主）。
+        let planes = (dmabuf.num_planes() as usize).min(plane_fd_attr.len());
+        if planes == 0 {
+            return Err(());
+        }
+        for idx in 0..planes {
+            let (Some(fd), Some(off), Some(pitch)) =
+                (handles.next(), offsets.next(), strides.next())
+            else {
+                return Err(());
+            };
+            pair!(plane_fd_attr[idx], fd);
+            pair!(plane_offset_attr[idx], off);
+            pair!(plane_pitch_attr[idx], pitch);
 
             if dmabuf.has_modifier() {
                 let m = u64::from(dmabuf.format().modifier);

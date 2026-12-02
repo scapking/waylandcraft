@@ -529,13 +529,16 @@ impl WLCDataState {
         Some(dnd.start_serial)
     }
 
+    /// 为目标 device 建并发送 dnd offer。**v1.6.2 panic=abort 收口**：
+    /// device 的 client 暴毙时 client()/create_resource 都会失败——返回
+    /// None 让调用方跳过本轮（offer 无意义且不可达），绝不再 unwrap panic。
     fn dnd_send_offer(
         &self,
         source: &WlDataSource,
         device: &WlDataDevice,
         data: &mut WLCDataDeviceData,
-    ) -> WlDataOffer {
-        let device_client = device.client().unwrap();
+    ) -> Option<WlDataOffer> {
+        let device_client = device.client()?;
 
         // Create offer（dnd 恒为 Live：宿主合成只服务 selection/paste 方向）
         let offer_data = WLCDataOfferData {
@@ -543,13 +546,16 @@ impl WLCDataState {
             device: device.clone(),
         };
         let offer_data = Arc::new(Mutex::new(offer_data));
-        let offer = device_client
+        let Ok(offer) = device_client
             .create_resource::<WlDataOffer, WLCDataOffer, WLCState>(
                 &self.display_handle,
                 device.version(),
                 offer_data,
             )
-            .unwrap();
+        else {
+            // client 在 client() 检查与建资源之间断开（竞态窗）：静默放弃
+            return None;
+        };
         data.dnd_offer = Some(offer.clone());
 
         // Send offer to client
@@ -561,7 +567,7 @@ impl WLCDataState {
             offer.source_actions(data.actions);
         });
 
-        offer
+        Some(offer)
     }
 
     pub fn dnd_motion(
@@ -586,8 +592,13 @@ impl WLCDataState {
         if source.is_none()
             && let Some(s) = surface
         {
-            let surface_client = s.client().unwrap();
-            if surface_client != client {
+            // v1.6.2：surface 的 client 已死 → 等同"不属于 dnd client"，
+            // 移出焦点考量（旧版 .unwrap() 在断连竞态下 panic）。
+            let foreign_or_dead = match s.client() {
+                Some(surface_client) => surface_client != client,
+                None => true,
+            };
+            if foreign_or_dead {
                 // Non-source drag and focus is on a different client
                 surface = None;
             }
@@ -631,15 +642,21 @@ impl WLCDataState {
             }
 
             // Check if client does not own surface
-            let surface_client = surface.client().unwrap();
-            let device_client = device.client().unwrap();
+            // v1.6.2：任一 client 已死 → 本拍不 enter（下拍 motion 重试）
+            let Some(surface_client) = surface.client() else { return };
+            let Some(device_client) = device.client() else { return };
             if surface_client != device_client {
                 return;
             }
 
             let mut offer = None;
             if let Some(ref s) = source {
-                offer = Some(self.dnd_send_offer(s, device, data));
+                offer = self.dnd_send_offer(s, device, data);
+                if offer.is_none() {
+                    // 建 offer 时 device 的 client 恰好断开：不置焦点，
+                    // 下一拍 motion 重入重试
+                    return;
+                }
             }
 
             // Make device enter surface
@@ -692,7 +709,11 @@ impl WLCDataState {
                 return;
             }
             data.dnd_focus = None;
-            data.dnd_offer.as_ref().unwrap().action(action);
+            // v1.6.2：无 offer 的焦点设备（source 为空的拖拽）此前 panic；
+            // 没有 offer 就跳过 action 通知，drop/leave 照常。
+            if let Some(o) = data.dnd_offer.as_ref() {
+                o.action(action);
+            }
             device.drop();
             device.leave();
         });

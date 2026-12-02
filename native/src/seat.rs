@@ -677,14 +677,23 @@ impl WLCSeatState {
             kb_log!("[kb-debug] keyboard_focus: surface NOT ALIVE —— 焦点设置失败！");
             return;
         };
-        let client = surface.client().unwrap();
+        // v1.6.2 panic=abort 收口：is_alive 与 client() 之间仍有客户端断连
+        // 竞态窗（共享/注入窗口的客户端暴毙瞬间）——旧版 .unwrap() 直接
+        // panic 带走整个合成器。surface 的 client 已死则无事可做，跳过。
+        let Some(client) = surface.client() else {
+            kb_log!("[kb-debug] keyboard_focus: surface 的 client 已死（断连竞态），跳过焦点设置");
+            return;
+        };
         let serial = new_serial();
 
         let mut matched_any = false;
         let mut entered_any = false;
         let mut left_any = false;
         self.for_all_keyboards(|keyboard, data| {
-            let keyboard_client = keyboard.client().unwrap();
+            // 同理：client 已死的 keyboard 资源不需要再收 leave/enter/modifiers
+            let Some(keyboard_client) = keyboard.client() else {
+                return;
+            };
 
             // If WlKeyboard belongs to different client, make it lose focus
             if keyboard_client != client {
@@ -2020,5 +2029,64 @@ mod keyboard_focus_tests {
         assert_eq!(KeyboardAction::Release.key_state(), KeyState::Released);
         assert_eq!(KeyboardAction::Press.key_state(), KeyState::Pressed);
         assert_eq!(KeyboardAction::Repeat.key_state(), KeyState::Pressed);
+    }
+
+    /// v1.6.2 panic=abort 收口回归：seat 键盘表里残留**已死 client** 的
+    /// WlKeyboard（断连清理滞后一拍的真实形态——测试 harness 与生产一样
+    /// 不在 disconnect 钩子同步摘表）。旧版 `keyboard.client().unwrap()`
+    /// 在这一步 panic（panic=abort = 整个 MC 宿主无栈即死）；现在跳过死
+    /// 键盘，活键盘照常收到 enter。
+    #[test]
+    fn keyboard_focus_survives_dead_client_keyboard() {
+        let (mut display, mut server_state, mut client) = setup();
+        assert_eq!(server_state.seat.keyboards.len(), 1);
+        let live_surface = server_state.surfaces[0].clone();
+
+        // 第二个 client 进场：seat 上多一块键盘（client 自动 get_keyboard）
+        let (srv2, cli2) = UnixStream::pair().unwrap();
+        display
+            .handle()
+            .insert_client(srv2, Arc::new(TestClientData))
+            .unwrap();
+        let mut ghost = TestClient::connect(cli2);
+        for _ in 0..5 {
+            ghost.flush();
+            let _ = display.dispatch_clients(&mut server_state);
+            let _ = display.flush_clients();
+            ghost.dispatch_pending();
+        }
+        assert_eq!(
+            server_state.seat.keyboards.len(),
+            2,
+            "第二块键盘应已挂上 seat"
+        );
+
+        // ghost 暴毙：drop 连接并驱动 server 处理 EOF——它的 WlKeyboard
+        // 残留在 seat 列表里（正是竞态窗）
+        drop(ghost);
+        let _ = display.dispatch_clients(&mut server_state);
+        let _ = display.flush_clients();
+
+        // 焦点设置：不得 panic，且活键盘正常收到 enter
+        server_state.seat.keyboard_focus(live_surface);
+        drive(&mut display, &mut server_state, &mut client);
+        assert_eq!(
+            client.state.enter_count, 1,
+            "跳过死键盘后，活键盘的 enter 不受影响"
+        );
+    }
+
+    /// 死 surface 焦点：is_alive 前置守卫必须继续兜住（连同 v1.6.2 的
+    /// client() let-else 双保险，任何路径都不 panic）。
+    #[test]
+    fn keyboard_focus_dead_surface_no_panic() {
+        let (mut display, mut server_state, client) = setup();
+        let surface = server_state.surfaces[0].clone();
+        drop(client);
+        let _ = display.dispatch_clients(&mut server_state);
+        let _ = display.flush_clients();
+        // 旧版在此之后 keyboard_focus(surface) 依赖 is_alive 守卫；
+        // 本用例钉死：无论守卫与 client() 哪一层先到 None，均静默返回。
+        server_state.seat.keyboard_focus(surface);
     }
 }
