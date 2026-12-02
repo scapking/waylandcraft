@@ -108,6 +108,30 @@ public final class WindowSurfaceGeometry {
 	}
 
 	/**
+	 * 曲面归属选择（v1.6.1，用户报障#4：多窗口时只应有一个窗口呈曲面）。
+	 * 同一时刻<b>仅一个</b>核心窗口取曲面角，其余一律 flat（角度按 0 走原
+	 * 平面路径，逐值等价）。选择次序（本地与观众各按<b>本端</b>焦点判定，
+	 * 纯客户端视图状态、同 currentScreenCurveAngle 一样不进协议）：
+	 * <ol>
+	 *   <li>{@code keyboardCaptureTarget}：键盘捕获目标（未绑定/无对应窗口 → null）；</li>
+	 *   <li>{@code hoverTarget}：hover 焦点窗（无 hover → null）；</li>
+	 *   <li>{@code layoutOrder} 首个非 null 元素：布局序号 1（主窗）。</li>
+	 * </ol>
+	 * 三者皆 null（无窗口）→ null：曲面无人归属，全场直屏。
+	 */
+	public static @Nullable <T> T selectCurvedCore(@Nullable T keyboardCaptureTarget,
+			@Nullable T hoverTarget, @Nullable java.util.List<T> layoutOrder) {
+		if(keyboardCaptureTarget != null) return keyboardCaptureTarget;
+		if(hoverTarget != null) return hoverTarget;
+		if(layoutOrder != null) {
+			for(T t : layoutOrder) {
+				if(t != null) return t;
+			}
+		}
+		return null;
+	}
+
+	/**
 	 * 生成弧 quad 带。写入调用方持有的 {@code out}（容量至少
 	 * {@code segments(angleDeg)·SEG_STRIDE}，渲染侧线程局部复用，避免每帧
 	 * new 集合），返回段数 N。段四角为世界坐标、沿窗口局部 x 升序排布，

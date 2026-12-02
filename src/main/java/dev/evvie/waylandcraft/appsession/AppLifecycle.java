@@ -285,10 +285,19 @@ public final class AppLifecycle {
 		if (!SHUTDOWN_HOOK_ARMED.compareAndSet(false, true)) return;
 		try {
 			Runtime.getRuntime().addShutdownHook(new Thread(() -> {
+				// v1.6.1（退出加固 a）：终行锚点——"进程活到了 hook"本身就是关键证据：
+				// latest.log 里 stage=90 缺失而进程没了 = 外部信号杀死（OOM killer 最相容，
+				// S2 普通按键中即死正是这种）；90 有、91 没有 = 死在 hook 内部（收养树清理
+				// /native 陪葬段）。
+				dev.evvie.waylandcraft.utils.ShutdownTrace.stage(90,
+						"JVM shutdown hook 触发 deepestStageBeforeHook=" + dev.evvie.waylandcraft.utils.ShutdownTrace.last());
 				try {
 					WaylandCraft w = WaylandCraft.instance;
 					WaylandCraftBridge bridge = w != null ? w.bridge : null;
-					if (bridge == null) return;
+					if (bridge == null) {
+						dev.evvie.waylandcraft.utils.ShutdownTrace.stage(91, "hook 完成：bridge=null，无收养树待清");
+						return;
+					}
 					bridge.terminateAdoptedAll();
 					long deadline = System.currentTimeMillis() + SHUTDOWN_WAIT_MS;
 					List<Adopted> remaining = AppLifecycleLogic.parseAdopted(bridge.getAdoptedApps());
@@ -299,6 +308,8 @@ public final class AppLifecycle {
 					for (Adopted a : remaining) {
 						bridge.killAdopted(a.pid(), true); // 宽限耗尽：直接 SIGKILL 树
 					}
+					dev.evvie.waylandcraft.utils.ShutdownTrace.stage(91, "hook 完成：收养树清理收尾 survivors="
+							+ remaining.size());
 				} catch (Throwable t) {
 					// 关机路径绝不抛（hook 异常只会污染退出日志，救不回来）
 					WaylandCraftCommon.LOGGER.warn("[adopt] shutdown cleanup failed: {}", t.toString());

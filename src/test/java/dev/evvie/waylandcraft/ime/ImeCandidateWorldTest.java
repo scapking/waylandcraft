@@ -94,16 +94,21 @@ class ImeCandidateWorldTest {
 
 	@Test
 	void surfaceLocalToPlaneLocalMatchesIntersectForwardTransform() {
-		// WindowDisplay.intersect 正变换：localCoords = geometryLocal + (geom.x, geom.y)。
-		// 逆：plane = surfaceLocal + (xSubpos, ySubpos) - (geom.x, geom.y)。
+		// WindowDisplay.intersect 正变换（v1.5.5 起含 /inputScale）：
+		// rel = (geometryLocal + (geom.x, geom.y) − (xSubpos, ySubpos)) / scale。
+		// 逆（WindowAimMap.toGeometry）：plane = rel·scale + (xSubpos, ySubpos) − (geom.x, geom.y)。
 		// 用一组非零偏移锁死符号方向（根因风险：geometry 偏移符号搞反→候选窗偏移窗口一截）。
-		double[] p = ImeCandidateLayout.surfaceLocalToPlaneLocal(30, 40, 10, 20, 5, 8);
+		// scale=1：与 v1.5.3 逐值一致（IME 候选回归基线红线）。
+		double[] p = ImeCandidateLayout.surfaceLocalToPlaneLocal(30, 40, 10, 20, 5, 8, 1.0);
 		assertArrayEquals(new double[] { 30 + 10 - 5, 40 + 20 - 8 }, p, 1e-9);
+		// scale=2：注入 px ×2 回平面 px（v1.5.5 回归点：漏乘 k 即锚定与命中分叉）。
+		double[] p2 = ImeCandidateLayout.surfaceLocalToPlaneLocal(30, 40, 10, 20, 5, 8, 2.0);
+		assertArrayEquals(new double[] { 60 + 10 - 5, 80 + 20 - 8 }, p2, 1e-9);
 	}
 
 	@Test
 	void surfaceLocalIdentityWhenNoOffsets() {
-		double[] p = ImeCandidateLayout.surfaceLocalToPlaneLocal(12.5, 7.25, 0, 0, 0, 0);
+		double[] p = ImeCandidateLayout.surfaceLocalToPlaneLocal(12.5, 7.25, 0, 0, 0, 0, 1.0);
 		assertArrayEquals(new double[] { 12.5, 7.25 }, p, 1e-9);
 	}
 

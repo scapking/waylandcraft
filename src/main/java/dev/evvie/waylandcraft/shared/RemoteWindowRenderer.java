@@ -22,6 +22,7 @@ import com.mojang.blaze3d.platform.NativeImage;
 
 import dev.evvie.waylandcraft.WaylandCraft;
 import dev.evvie.waylandcraft.WaylandCraftCommon;
+import dev.evvie.waylandcraft.utils.ShutdownTrace;
 import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientTickEvents;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.renderer.texture.DynamicTexture;
@@ -541,6 +542,16 @@ public class RemoteWindowRenderer {
 		synchronized(executorLock) {
 			if(decodeExecutor != null) {
 				decodeExecutor.shutdownNow();
+				// v1.6.1（退出加固）：带超时 join——守护线程不拖 JVM 退出，但调用方
+				// 需要"在飞解码任务已终止"的证据才能宣布 stage 40 完成；2s 未退出
+				// （卡死在巨型 JPEG/OOM 边缘）记 WARN 放行，绝不无限等。
+				try {
+					if(!decodeExecutor.awaitTermination(2, java.util.concurrent.TimeUnit.SECONDS)) {
+						LOGGER.warn("[shutdown] stage=40 JPEG 解码线程 2s 未退出（daemon，放行）");
+					}
+				} catch(InterruptedException e) {
+					Thread.currentThread().interrupt();
+				}
 				decodeExecutor = null;
 			}
 		}
@@ -796,17 +807,44 @@ public class RemoteWindowRenderer {
 		lastSampleAudioStale = audioStale;
 	}
 	
-	public void clear() {
+	/**
+	 * 断线清理·状态段（任何线程可调，网络线程安全）：丢 playout 流、结果队列、
+	 * 共享时钟，并有界回收解码池。<b>不碰纹理</b>——GL 对象释放只允许渲染线程
+	 * （类头约束 1）。v1.6.1 拆段根因：旧 clear() 把 texture release 也放在网络
+	 * 线程 DISCONNECT 里执行，与渲染线程"正在提交的共享窗 draw"构成释放后使用
+	 * 窗口——真机 S3 正死在 cleared 行之后且无栈（native 段错误在 VM 退出尾段
+	 * 不写 hs_err），该窗口是首要嫌疑之一。
+	 * 幂等：重复调用（双 DISCONNECT/重连竞态）在首次之后皆为空操作。
+	 */
+	public void clearState() {
+		ShutdownTrace.stage(40, "RemoteWindowRenderer.clearState 进入 streams=" + streamsByWindow.size()
+				+ " textures=" + textureCache.size());
 		streamsByWindow.clear();
 		decodedByWindow.clear();
 		totalBufferedBytes.set(0);
 		SharePlayoutController.forgetAllWindows(); // 断线重连：所有窗口共享时钟清零重新收敛
-		
+		shutdownExecutor();
+	}
+
+	/**
+	 * 断线清理·纹理段（<b>必须渲染/主线程</b>，经 client.execute 投递）：
+	 * 释放全部 DynamicTexture。进程若在投递前退出则跳过（泄漏随进程消亡，
+	 * 远好于在错误线程上释放）。幂等。
+	 */
+	public void releaseTextures() {
+		int n = textureCache.size();
+		if(n == 0) return;
 		TextureManager textureManager = Minecraft.getInstance().getTextureManager();
 		textureCache.values().forEach(entry -> textureManager.release(entry.location));
 		textureCache.clear();
-		
-		shutdownExecutor();
+		ShutdownTrace.stage(41, "RemoteWindowRenderer 纹理释放 x" + n + "（渲染线程）");
+		LOGGER.info("RemoteWindowRenderer textures released ({})", n);
+	}
+
+	/** 兼容入口：两段连做（调用方须已在渲染线程；DISCONNECT 路径已改用分段版本）。 */
+	public void clear() {
+		clearState();
+		releaseTextures();
 		LOGGER.info("RemoteWindowRenderer cleared");
 	}
 	

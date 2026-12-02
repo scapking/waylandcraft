@@ -1026,6 +1026,13 @@ public class WindowShareManager {
 	}
 	
 	private void handleDisconnect() {
+		// v1.6.1（退出加固 a）：owner 侧共享 teardown 分阶段留痕。顺序依赖审计：
+		// 先停"发帧/发包"源头（shareStates → 各 tick 源），再清派生缓存
+		// （diff/fps/ImageCapture 资源），最后投递音频停会话（executor 异步，
+		// PipeWire 流必须活着时停——放最尾，防止 executor 任务在纹理/状态已拆后
+		// 还回调进 shareStates）。幂等：全部为 clear/置 0，重复调用无副作用。
+		dev.evvie.waylandcraft.utils.ShutdownTrace.stage(30, "owner 侧共享 teardown 进入 shares="
+				+ shareStates.size());
 		shareStates.clear();
 		diffUpdateManager.clear();
 		frameRateController.clear();
@@ -1034,6 +1041,7 @@ public class WindowShareManager {
 		ImageCapture.clearAllDiffCaches();
 		ImageCapture.cleanupAllWindowResources();
 		ImageCapture.cleanupAllRawSlots();
+		dev.evvie.waylandcraft.utils.ShutdownTrace.stage(31, "共享状态/编码缓存/ImageCapture 资源已清");
 		audioWindowHandle = 0;
 		if(audioCapture != null) {
 			// ⑧ 断线时的 PipeWire 停会话同样走 executor（旧实现在客户端网络线程同步 join，
@@ -1041,6 +1049,7 @@ public class WindowShareManager {
 			// stop 任务读到 null 而跳过，PipeWire 会话泄漏——幂等 stop 由 isStarted 把关。
 			requestAudioSync(0, 0, null, null);
 		}
+		dev.evvie.waylandcraft.utils.ShutdownTrace.stage(32, "音频停会话已投递 executor（异步有界）");
 		LOGGER.info("Cleared all share states due to disconnect");
 	}
 	

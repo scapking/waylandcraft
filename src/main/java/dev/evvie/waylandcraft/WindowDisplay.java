@@ -167,7 +167,9 @@ public class WindowDisplay {
 		poseStack.translate(originRel.x, originRel.y, originRel.z);
 		// v1.6 曲面/直屏：角度>0 时以 quad 中心为锚把表面弯成竖直圆柱内凹弧
 		// （边缘向观看者包绕，IMAX 式）；0 走原四边形路径，逐值不变。
-		double curveAngle = RenderUtils.currentScreenCurveAngle();
+		// v1.6.1（报障#4）：曲面只作用核心窗口（键盘捕获→hover→布局序号 1），
+		// 非核心窗此处角度恒为 0——逐值等价 flat 路径（红线）。
+		double curveAngle = curveAngle();
 		if(curveAngle > 0 && bufWidth > 0 && bufHeight > 0) {
 			Vec3 center = bufOffset.add(localX.scale(bufWidth / 2.0)).add(localY.scale(bufHeight / 2.0));
 			RenderUtils.renderFramebufferCurved(window.framebuffer, poseStack, ctx.submitNodeCollector(), true,
@@ -187,6 +189,16 @@ public class WindowDisplay {
 		return getPlane().worldToLocal(in);
 	}
 	
+	/**
+	 * 本窗当前曲面角（v1.6.1）：曲面归属窗=settings 角，其余/instance 缺失=0。
+	 * 渲染与命中必须同读这一个门（IME 候选锚定共用同一平面局部系），杜绝
+	 * "画面弯了命中还走平面"的分叉。
+	 */
+	double curveAngle() {
+		WaylandCraft w = WaylandCraft.instance;
+		return w != null ? w.screenCurveAngleFor(this) : 0.0;
+	}
+
 	/* Perform ray-window plane intersection
 	 * `dir` must be normalized.
 	 */
@@ -195,7 +207,7 @@ public class WindowDisplay {
 		// u·width 等价平面坐标），geometryLocal→surface 行走/subpos/注入链
 		// 零改动。弧未命中（角度带/高度带外、无缓冲）回落原平面路径——保留
 		// 「命中平面但未命中 surface」的 miss 结果语义，snap/resize 链不断。
-		double curveAngle = RenderUtils.currentScreenCurveAngle();
+		double curveAngle = curveAngle();
 		if(curveAngle > 0) {
 			DisplayHitResult curved = intersectCurved(pos, dir, curveAngle);
 			if(curved != null) return curved;

@@ -1,9 +1,31 @@
 // 多人共享音频捕获 —— "只要共享窗口的声音，不是录音的声音"
 //
-// 主路径（per-app）：窗口 → 进程 PID（Java 侧 SO_PEERCRED / X11 _NET_WM_PID 解析）
-// → 在 PipeWire 拓扑中找该 PID 的**播放流节点** → 我们的 capture stream 用
-// target.object=<该节点 id> + AUTOCONNECT 直连该应用输出端口。
-// 这条路不经过设备混音/sink monitor，捕获内容 = 该应用自己的播放流。
+// ── v1.7.0 连法裁决：端口级 pw-link 是 per-app **首选**连法（用户真机取证
+// 2026-12-02，logs/2026-12-02-3.log.gz）──────────────────────────────────
+// 真机证据链：target.object=<流节点>+AUTOCONNECT 绑定成功、192KB/s 字节流
+// 恒定、节点销毁/重绑全部正常——但用户仍听到"录音不是窗口"。唯一能同时
+// 解释全部证据的假说：本机 PipeWire router 对 target.object=流节点 的支持
+// 退化为**默认 sink monitor**（流确实建了、字节确实流，内容=整机混音）。
+// v1.5.5/v1.6.0 的 live 用例只验 bytes>0、从未验内容归属——"绑定成功"一直是
+// 假阳性。本次改造两条腿：
+//
+// ① 连法：窗口 → 进程 PID（Java 侧 SO_PEERCRED / X11 _NET_WM_PID 解析）
+//    → 找该 PID 的播放流节点（五级匹配不变）→ 建**裸** capture stream
+//    （无 target.object、无 AUTOCONNECT，只有裸 input 端口）→ 等双方 Port
+//    global 到齐（registry 实时收录）→ `pw-link <目标 output port> <我方
+//    input port>` 端口级直连。pw-link 建的是**定向单边**（fan-out）：
+//    应用→sink 的原连线不动、本机照常外放，我们只是旁路分一路——
+//    链路内容必为该节点自身，router 没有降级机会。
+//    target.object+AUTOCONNECT 降为救援备选：pw-link CLI 不可用（未装
+//    pipewire-utils / 执行失败）或 Port 超 PORTS_WAIT_MS 未齐时重建。
+//    target.object 同时仍是 monitor 手动通道（kept: unused）唯一连法。
+//
+// ② 验证：registry 增记 **Link 全局**（link.{output,input}.{node,port}，
+//    缺键时经 Port 表反查节点归属）。绑定后确认存在一条"目标节点端口→
+//    我方节点端口"的有向 Link = link_verified=yes——进状态 JSON、BOUND
+//    INFO 与 brief。救援路径若"字节在流但 Link 表没有目标→我方的边"
+//    → 当场 WARN router 改连 sink monitor（内容=整机混音），假阳性在
+//    真机日志里直接可见，不再靠 bytes>0 自证。
 //
 // ── 播放流的 media.class 方向（v1.5.5 反转，live pw-dump 取证 2026-11-30）──
 // PipeWire 的流方向命名以**数据流**为参照：应用播放 = 数据从应用"输出"进图，
@@ -51,13 +73,17 @@
 // （connect_monitor_fallback / watchdog_monitor，kept: unused）但所有自动路径
 // 不可达，仅显式手动通道可达（当前 Java 调用面无 /wl audio monitor 子命令）。
 //
-// 断流自愈：per-app 直连的节点会随应用重开流/退出而消失。会话内注册的循环
-// timer 定期重验目标节点存在性与 id（应用重开流 id 会变 → 重连最新节点），并辅以
-// "process 回调 ~2s 无字节" 的断流信号；连续失败退回 waiting（不再降级 monitor，
-// 应用重新出声由 waiting 重扫自动绑定）；全部重试有节流 + 指数退避。
+// 断流自愈：per-app 目标节点会随应用重开流/退出而消失。会话内注册的循环
+// timer 定期重验目标节点存在性与 id（应用重开流 id 会变 → 对新 node id 重走
+// 端口级绑定，pw-link 尝试/link_verified 计数随新绑定全部重置），并辅以
+// "process 回调 ~2s 无字节" 的断流信号；连续失败退回 waiting（不再降级
+// monitor，应用重新出声由 waiting 重扫自动绑定，重绑同样走端口级首选）；
+// 全部重试有节流 + 指数退避（端口级建链未完成期间按 LINK_POLL_MS≈1s 固定
+// 节拍，不参与退避）。
 // 注意（本机 PipeWire 1.4 实测）：目标节点消失后 daemon 会把孤儿 capture
 // stream 重新路由到默认 sink monitor 并继续全速投递（静音）数据——只看字节流
-// 会误判"捕获正常"，所以存在性重验是主判据，0 字节只是辅助信号。
+// 会误判"捕获正常"，所以存在性重验是主判据，0 字节只是辅助信号；内容归属的
+// 硬保证是端口级直连 + Link 表有向边验证（v1.7.0，见文件头连法裁决）。
 //
 // 已知局限：单进程多窗口应用（如 Firefox 多标签）的声音按进程合并 ——
 // PipeWire 层面无法细分到窗口，这是粒度极限。
@@ -162,6 +188,20 @@ impl CaptureMode {
     }
 }
 
+/// capture 流的建链方式（v1.7.0，见文件头连法裁决）。per-app 一律先走
+/// PortLink；target.object 只剩两处可达：pw-link 救援降级 + monitor 手动通道。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BindVia {
+    /// 裸 input 流（无 target.object、无 AUTOCONNECT）+ watchdog 里
+    /// `pw-link 目标output端口 我方input端口` 端口级直连。内容必为目标节点
+    /// 自身（fan-out，应用→sink 原连线不动）。
+    PortLink,
+    /// target.object=<node id>+AUTOCONNECT（v1.6.0 及以前的主路径，v1.7.0 降为
+    /// 救援/monitor 连法——router 可能把它退化为 sink monitor 直连，内容归属
+    /// 必须由 Link 表验证，不可默认信任）。
+    TargetObject,
+}
+
 // ── watchdog 时序常量 ─────────────────────────────────────────────
 /// process 回调持续无数据超过该时长 → 判定断流，触发重验
 const STALL_MS: u64 = 2000;
@@ -179,10 +219,17 @@ const MAX_RECONNECT_FAILURES: u32 = 3;
 /// waiting 态重扫拓扑的节拍（~1s：应用一出声即绑，无节点时每拍只在
 /// verbose 档落一行候选摘要，默认档静默）
 const WAIT_SCAN_MS: u64 = 1_000;
-/// per-app 绑定后"零字节"观察窗（v1.5.5）：target.object 直连对 pulse 代理的
-/// 播放流节点可能 AUTOCONNECT 空连（router 不给建 link）——超过该窗仍 0 字节
-/// 就降级尝试端口级 pw-link 强制连接（见 pwlink_rescue）。
-const PWLINK_VERIFY_MS: u64 = 3_000;
+// ── v1.7.0 端口级首选连法时序 ─────────────────────────────────────
+/// 裸流建立后等待双方 Port global 到齐（目标 output 端口 + 我方 input 端口）
+/// 的上限：超时说明端口枚举异常（daemon/版本问题）→ target.object+AUTOCONNECT
+/// 救援重建（见 perapp_link_round / BindVia）。
+const PORTS_WAIT_MS: u64 = 6_000;
+/// per-app 链路未验证完成（等端口 / 等 Link 全局）期间的 watchdog 节拍——
+/// 建链动作与验证必须及时到达，不参与 stalled 指数退避。
+const LINK_POLL_MS: u64 = 1_000;
+/// 救援路径（target.object）改连嫌疑观察窗：出字节持续超过该窗、Link 表仍无
+/// "目标→我方" 有向边 → WARN 一次（router 退化 sink monitor 假说的现场直证）。
+const REROUTE_WARN_MS: u64 = 3_000;
 /// 循环 timer 轮询周期（原 watchdog 线程的 500ms sleep 步长，行为一致）
 const TICK_MS: u64 = 500;
 /// start 后等待 registry 初始同步（core.done）的上限；超时用现有拓扑尽力开始
@@ -242,17 +289,28 @@ pub struct AudioCaptureState {
     /// 最近一次 per-app 绑定所用的匹配级别
     /// （exact/client/tree/name/appname，诊断用，状态 JSON bind_level 透出）
     pub bind_level: Option<String>,
-    /// 最近一次绑定成功的时刻（pw-link 零字节观察窗基准）
+    /// 最近一次绑定成功的时刻（端口级建链窗口 PORTS_WAIT_MS 基准）
     pub bound_at: Instant,
-    /// pw-link 降级救援：已对哪个目标节点尝试过（防同节点反复 CLI）
+    /// 端口级主连法：已对哪个目标节点执行过 pw-link CLI（防同节点反复 CLI；
+    /// 重绑/换节点由 connect_capture 重置为 0）
     pub pwlink_tried_node: u32,
-    /// pw-link 已执行、等待"出字节"验证（验证通过 → link_method=pw-link）
-    pub pwlink_pending_verify: bool,
     /// 本次绑定时的 capture_events 基线（重连后旧字节不算本轮数据）
     pub bind_events: u64,
-    /// 实际生效的连接方式：None=target.object AUTOCONNECT；Some("pw-link")=
-    /// 端口级 pw-link 救援后出字节（INFO `level=… link=pw-link`，状态 JSON 透出）
+    /// 实际生效的连接方式（v1.7.0 语义）：None=端口级建链进行中（pw-link 待
+    /// 执行/Link 全局未到齐）；Some("pw-link")=端口级直连且 Link 表验证通过
+    /// （内容必为目标节点）；Some("target.object")=救援/monitor 路径
+    /// （router 建链，内容归属看 link_verified，不可默认信任）。
     pub link_method: Option<String>,
+    /// Link 全局表确认存在"目标节点端口→我方节点端口"的有向边（内容归属
+    /// 硬证据；进状态 JSON link_verified 与 BOUND/LINK INFO）。
+    /// 每次（重）绑定重置为 no，由 perapp_link_round 验证后置 yes。
+    pub link_verified: bool,
+    /// 当前 capture 流是按 target.object+AUTOCONNECT 建立的（BindVia 救援/
+    /// monitor 路径）。端口级主路径为 false。
+    pub via_target_object: bool,
+    /// 救援路径"字节在流但 Link 表无目标→我方边"的 WARN 只播报一次
+    /// （防刷屏；重绑重置）。
+    pub monitor_reroute_warned: bool,
     /// watchdog 依据：最后一次 process 回调拿到 >0 字节的时刻 / 下次检查时刻
     pub last_data_at: Instant,
     pub next_check_at: Instant,
@@ -308,9 +366,11 @@ impl AudioCaptureState {
             bind_level: None,
             bound_at: now,
             pwlink_tried_node: 0,
-            pwlink_pending_verify: false,
             bind_events: 0,
             link_method: None,
+            link_verified: false,
+            via_target_object: false,
+            monitor_reroute_warned: false,
             last_data_at: now,
             next_check_at: now + Duration::from_millis(STALL_MS),
             check_backoff: Duration::from_millis(CHECK_THROTTLE_MS),
@@ -472,14 +532,40 @@ struct ClientEntry {
     binary: String,
 }
 
+/// Link 全局条目：有向边 output_node.output_port → input_node.input_port
+/// （v1.7.0 内容归属验证的数据源）。Link global props 即带
+/// link.{output,input}.{node,port} 四键（pw-dump 同源，无需 info proxy）；
+/// 个别键缺席时由 directed_link_present 经 ports 表反查节点归属兜底。
+/// target.object 若被 router 退化成 sink monitor 直连，表里的边是
+/// sink→我方——"目标→我方"有向检查立刻识破（link_verified=no 维持诚实）。
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+struct LinkEntry {
+    output_node: u32,
+    output_port: u32,
+    input_node: u32,
+    input_port: u32,
+}
+
 #[derive(Default, Clone)]
 struct PwTopology {
     pub nodes: HashMap<u32, NodeEntry>,
     pub clients: HashMap<u32, ClientEntry>,
     /// port global id -> (owner node global id, is_output_port)：pw-link
-    /// 降级的端口枚举源（证据：pw-dump 的 port props 有 node.id 与
+    /// 端口级直连的端口枚举源（证据：pw-dump 的 port props 有 node.id 与
     /// port.direction，global 阶段即可靠收录，无需 info）。
     pub ports: HashMap<u32, (u32, bool)>,
+    /// link global id -> 有向边两端（Link 全局收录，v1.7.0 link_verified 判据）
+    pub links: HashMap<u32, LinkEntry>,
+}
+
+/// Link global props → LinkEntry（会话与测试枚举共用，四键同源）。
+fn link_entry_from_props(props: Option<&pw::spa::utils::dict::DictRef>) -> LinkEntry {
+    LinkEntry {
+        output_node: prop_u32(props, "link.output.node"),
+        output_port: prop_u32(props, "link.output.port"),
+        input_node: prop_u32(props, "link.input.node"),
+        input_port: prop_u32(props, "link.input.port"),
+    }
 }
 
 /// 节点证据合并（global 回调与 node info 回调共用，v1.5.6 根因修复核心）。
@@ -715,8 +801,11 @@ fn session_setup(
     //    pid=195961）。注意：pulse 代理应用的 client
     //    pid = pipewire-pulse（node 82 → client 83 pid=190），client 级落空
     //    属预期，由 name 级（binary↔comm）接住 Chrome。
-    //  - Port global（id→node.id+direction）供 pw-link 降级枚举端口，
+    //  - Port global（id→node.id+direction）供 pw-link 端口级直连枚举端口，
     //    只记 props、不建 proxy（这两键 global 阶段即可靠，pw-dump 同源）。
+    //  - Link global（v1.7.0）记四键 link.{output,input}.{node,port} 进
+    //    links 表：per-app 绑定后的内容归属验证（directed_link_present）
+    //    就查这张表；同样只记 props 不建 proxy。
     //  - proxy+listener 保活在 topo_rc.bound（node/client 共用 global id
     //    空间）；global_remove 时剔除。
     // ⑦新模型：registry 常驻整个会话——watchdog 不再另起一条 pw 连接枚举。
@@ -728,9 +817,19 @@ fn session_setup(
     let reg_listener = registry
         .add_listener_local()
         .global(move |global| {
-            // Port：只记 props 进表。Client：记 props，pid 未拿到时 bind
-            // 补 info（v1.5.6——global props 稀疏与 Node 同款教训）。
+            // Port：只记 props 进表。Link：只记 props 进表（v1.7.0 验证源）。
+            // Client：记 props，pid 未拿到时 bind 补 info（v1.5.6——global
+            // props 稀疏与 Node 同款教训）。
             match global.type_ {
+                pw::types::ObjectType::Link => {
+                    // 重复 global 事件（resync）幂等覆盖为同一份 props。
+                    topo_c
+                        .borrow_mut()
+                        .topo
+                        .links
+                        .insert(global.id, link_entry_from_props(global.props));
+                    return;
+                }
                 pw::types::ObjectType::Port => {
                     let node_id = prop_u32(global.props, "node.id");
                     if node_id != 0 {
@@ -818,11 +917,13 @@ fn session_setup(
             // 对象消失：拓扑立即剔除 + 本线程 drop Node proxy/listener。
             // （旧 watchdog 靠"500ms 枚举一次"发现节点消失，这里事件驱动，
             //  判据更快且不再触碰第二条 pw 连接。）
-            // nodes/clients/ports 共用 global id 空间，三张表都试删。
+            // nodes/clients/ports/links 共用 global id 空间，四张表都试删
+            // （Link 消失=断开：directed_link_present 下一拍即报 no）。
             let mut t = topo_c_remove.borrow_mut();
             t.topo.nodes.remove(&id);
             t.topo.clients.remove(&id);
             t.topo.ports.remove(&id);
+            t.topo.links.remove(&id);
             t.bound.remove(&id);
         })
         .register();
@@ -870,6 +971,7 @@ fn release_pw_objects(sess_rc: &Rc<RefCell<Session>>, topo_rc: &Rc<RefCell<TopoS
     t.topo.nodes.clear();
     t.topo.clients.clear();
     t.topo.ports.clear();
+    t.topo.links.clear();
 }
 
 /// 消费命令队列（eventfd io 回调 / 循环线程内）。
@@ -989,8 +1091,8 @@ fn try_begin_start(sess_rc: &Rc<RefCell<Session>>, topo_rc: &Rc<RefCell<TopoStat
                 }
                 _ => {}
             }
-            audio_log!("[audio] stage 3/4: 创建 capture stream（直连应用输出端口）...");
-            match connect_capture(sess_rc, CaptureMode::PerApp, *node_id, node_name, None) {
+            audio_log!("[audio] stage 3/4: 创建裸 capture stream（无 target.object/AUTOCONNECT，待端口级 pw-link）...");
+            match connect_capture(sess_rc, CaptureMode::PerApp, *node_id, node_name, None, BindVia::PortLink) {
                 Ok(()) => {
                     log_bound_info(sess_rc, m);
                     Ok(())
@@ -1067,28 +1169,48 @@ fn connect_monitor_fallback(
         reason
     );
     crate::status::note_error("warn", &format!("[audio] monitor fallback: {}", reason));
-    connect_capture(sess_rc, CaptureMode::MonitorFallback, sink_node, &sink_name, Some(reason))
+    // monitor 手动通道：sink 节点本就依赖 router AUTOCONNECT 连 monitor（kept:
+    // unused per user ruling 2026-11-30，自动路径不可达）。
+    connect_capture(
+        sess_rc,
+        CaptureMode::MonitorFallback,
+        sink_node,
+        &sink_name,
+        Some(reason),
+        BindVia::TargetObject,
+    )
 }
 
 /// 建立（或重建）capture 会话并连到指定目标节点。**只允许 owner 线程调用**：
 /// stream/listener 在本线程创建、连接、销毁；共享状态只写纯数据。
 /// - target_id：per-app 时为应用播放流节点 id，monitor 时为 sink 节点 id。
-///   SPA_KEY_TARGET_OBJECT 用数字 id（pw_core_find_object 同时支持名字/id，
-///   id 更精确：多个 node 可能同名）。
+///   BindVia::TargetObject 时 SPA_KEY_TARGET_OBJECT 用数字 id
+///   （pw_core_find_object 同时支持名字/id，id 更精确：多个 node 可能同名）。
 /// - stream.capture.sink 不设（=false）：per-app 不经 sink，monitor 用默认 monitor。
 /// - 内部自行丢弃旧 stream（同线程），调用方无需预 teardown。
+/// - via（v1.7.0）：
+///   - `BindVia::PortLink`：**裸流**——不设 target.object、connect 不带
+///     AUTOCONNECT，只留裸 input 端口。router 无从"降级连 sink monitor"；
+///     真正的连接由 watchdog 的 perapp_link_round 等双方 Port global 到齐后
+///     `pw-link 目标output端口 我方input端口` 建立（定向 fan-out，内容必为
+///     目标节点），Link 表验证后置 link_verified=yes。
+///   - `BindVia::TargetObject`：target.object+AUTOCONNECT（pw-link 救援备选
+///     与 monitor 手动通道）。router 建链后同样由 Link 表做有向验证，
+///     bytes>0 不再单独作为"绑定成功"的证据。
 fn connect_capture(
     sess_rc: &Rc<RefCell<Session>>,
     mode: CaptureMode,
     target_id: u32,
     target_name: &str,
     reason: Option<String>,
+    via: BindVia,
 ) -> Result<(), String> {
     audio_log!(
-        "[audio] connect_capture: mode={} target_node={} target_name={}{}",
+        "[audio] connect_capture: mode={} target_node={} target_name={} via={}{}",
         mode.as_str(),
         target_id,
         target_name,
+        if via == BindVia::PortLink { "pw-link" } else { "target.object" },
         reason.as_deref().map(|r| format!(" reason={r}")).unwrap_or_default()
     );
 
@@ -1097,25 +1219,31 @@ fn connect_capture(
     release_captured_stream(sess_rc);
 
     // 新建 stream（复用会话 core——不再每次重连都新开 mainloop/context/core）。
+    // v1.7.0：per-app 首选建**裸流**（无 target.object，连上后由 pw-link 指定
+    // 唯一一条入边）；TargetObject 仅救援/monitor。字面量 "target.object" =
+    // SPA/PW_KEY_TARGET_OBJECT（pipewire-rs 里该常量键在 v0_3_44 feature 后，
+    // 用字符串避免依赖 feature 开关）。
+    let props = if via == BindVia::TargetObject {
+        pw::properties::properties! {
+            *pw::keys::MEDIA_TYPE => "Audio",
+            *pw::keys::MEDIA_CATEGORY => "Capture",
+            *pw::keys::MEDIA_ROLE => "Communication",
+            // router 自行建链（目标=sink 节点或应用播放流节点——后者即被
+            // 真机证据怀疑会退化为 sink monitor 的连法，故只作救援）。
+            "target.object" => target_id.to_string(),
+        }
+    } else {
+        pw::properties::properties! {
+            *pw::keys::MEDIA_TYPE => "Audio",
+            *pw::keys::MEDIA_CATEGORY => "Capture",
+            *pw::keys::MEDIA_ROLE => "Communication",
+        }
+    };
     let stream = {
         let sess = sess_rc.borrow();
         let core = sess.core.as_ref().ok_or("session core gone")?;
-        pw::stream::Stream::new(
-            core,
-            "wc-audio-capture",
-            pw::properties::properties! {
-                *pw::keys::MEDIA_TYPE => "Audio",
-                *pw::keys::MEDIA_CATEGORY => "Capture",
-                *pw::keys::MEDIA_ROLE => "Communication",
-                // 直连目标节点（per-app=应用播放流节点 id；monitor=sink 节点 id）。
-                // AUTOCONNECT 下 PipeWire router 把我们的 input 端口 link 到目标
-                // 节点的 output 端口（per-app=应用输出端口，不经设备混音）。
-                // 字面量 "target.object" = SPA/PW_KEY_TARGET_OBJECT（pipewire-rs
-                // 里该常量键在 v0_3_44 feature 后，用字符串避免依赖 feature 开关）。
-                "target.object" => target_id.to_string(),
-            },
-        )
-        .map_err(|e| format!("stream: {}", e))?
+        pw::stream::Stream::new(core, "wc-audio-capture", props)
+            .map_err(|e| format!("stream: {}", e))?
     };
 
     let shared = { sess_rc.borrow().shared.clone() };
@@ -1236,19 +1364,25 @@ fn connect_capture(
 
     let mut params = [pw::spa::pod::Pod::from_bytes(&values).ok_or("pod from bytes")?];
 
+    // PortLink：不带 AUTOCONNECT——router 不会自行连任何边（这正是目的：
+    // 杜绝"降级连 sink monitor"），入边只由 pw-link 显式指定。
+    // TargetObject：维持 AUTOCONNECT（救援期望 router 至少连上点什么；
+    // monitor 通道靠它连 sink monitor）。
+    let flags = pw::stream::StreamFlags::MAP_BUFFERS
+        | if via == BindVia::TargetObject {
+            pw::stream::StreamFlags::AUTOCONNECT
+        } else {
+            pw::stream::StreamFlags::empty()
+        };
     stream
-        .connect(
-            pw::spa::utils::Direction::Input,
-            None,
-            pw::stream::StreamFlags::AUTOCONNECT | pw::stream::StreamFlags::MAP_BUFFERS,
-            &mut params,
-        )
+        .connect(pw::spa::utils::Direction::Input, None, flags, &mut params)
         .map_err(|e| format!("connect: {}", e))?;
 
     let stream_node = stream.node_id(); // 可能仍 u32::MAX，state_changed 会补
     audio_log!(
-        "[audio] connect_capture: our capture node={}（AUTOCONNECT → target {}）",
+        "[audio] connect_capture: our capture node={}（{} target {}）",
         stream_node,
+        if via == BindVia::PortLink { "裸 input 端口，待 pw-link →" } else { "AUTOCONNECT →" },
         target_id
     );
 
@@ -1278,16 +1412,26 @@ fn connect_capture(
             s.sink_name = target_name.to_string();
         }
         let now = Instant::now();
-        // 每次（重）绑定重置 pw-link 观察窗与救援标记（pwlink 状态是"本轮
-        // 绑定的诊断"，换节点/重连即作废重来）。capture_events 是会话累计值，
-        // 记基线以判断"**本轮**绑定后是否 0 字节"。
+        // 每次（重）绑定把链路状态整套重置（建链尝试/link_verified/救援标记
+        // 都是"本轮绑定的诊断"，换节点/重连即作废重来——节点重绑计数器随
+        // 新绑定归零）。capture_events 是会话累计值，记基线以判断
+        // "**本轮**绑定后是否 0 字节"。
         s.bound_at = now;
         s.pwlink_tried_node = 0;
-        s.pwlink_pending_verify = false;
         s.bind_events = s.capture_events;
-        s.link_method = None;
+        s.link_verified = false;
+        s.via_target_object = via == BindVia::TargetObject;
+        s.link_method = if via == BindVia::TargetObject {
+            Some("target.object".to_string())
+        } else {
+            None // 端口级：pw-link 完成前不宣称任何连接方式
+        };
+        s.monitor_reroute_warned = false;
         s.last_data_at = now;
-        s.next_check_at = now + Duration::from_millis(STALL_MS);
+        // 端口级建链期：LINK_POLL_MS（≈1s）节拍推进（等端口→pw-link→等
+        // Link 全局）；救援/monitor：常规 STALL 观察窗。
+        s.next_check_at = now
+            + Duration::from_millis(if via == BindVia::PortLink { LINK_POLL_MS } else { STALL_MS });
         s.check_backoff = Duration::from_millis(CHECK_THROTTLE_MS);
         s.silence_logged = false;
     }
@@ -1316,7 +1460,9 @@ fn enter_waiting(sess_rc: &Rc<RefCell<Session>>, reason: String) {
         }
         s.bind_level = None;
         s.pwlink_tried_node = 0;
-        s.pwlink_pending_verify = false;
+        s.link_verified = false;
+        s.via_target_object = false;
+        s.monitor_reroute_warned = false;
         s.link_method = None;
         s.reconnect_failures = 0;
         s.silence_logged = false;
@@ -1326,20 +1472,27 @@ fn enter_waiting(sess_rc: &Rc<RefCell<Session>>, reason: String) {
     });
 }
 
-/// 绑定成功 INFO（改动三要求）：node/class/pid/级别/等待时长。
+/// 绑定成功 INFO（改动三要求 + v1.7.0 链路字段）：node/class/pid/级别/等待
+/// 时长/link=/verified=。绑定时刻链路刚发起（裸流→待 pw-link→待 Link 全局），
+/// verified 恒为 no 属预期；Link 表确认时 perapp_link_round 另打 LINK INFO。
 /// waiting_since（若有）优先，否则从会话创建起算。
 fn log_bound_info(sess_rc: &Rc<RefCell<Session>>, m: &TieredMatch) {
-    let (waited_ms, pid) = with_shared(sess_rc, |s| {
+    let (waited_ms, pid, link_tag) = with_shared(sess_rc, |s| {
         let base = s.waiting_since.unwrap_or(s.start_at);
         let waited = base.elapsed().as_millis() as u64;
         s.waiting_since = None;
         s.bind_level = Some(m.level.as_str().to_string());
         s.last_scan = None;
-        (waited, s.pid)
+        let tag = format!(
+            "link={} verified={}",
+            if s.via_target_object { "target.object(rescue)" } else { "pw-link(pending)" },
+            if s.link_verified { "yes" } else { "no" }
+        );
+        (waited, s.pid, tag)
     });
     audio_log!(
-        "[audio] BOUND per-app: node={} name={} class={} app.pid={} level={} waited_ms={}",
-        m.node.0, m.node.1, m.node.2, pid, m.level.as_str(), waited_ms
+        "[audio] BOUND per-app: node={} name={} class={} app.pid={} level={} waited_ms={} {}",
+        m.node.0, m.node.1, m.node.2, pid, m.level.as_str(), waited_ms, link_tag
     );
 }
 
@@ -1706,6 +1859,14 @@ pub fn get_audio_capture_status() -> String {
     } else if s.mode == CaptureMode::Waiting {
         // 等待窗口应用出声：无流无 PCM，watchdog 周期重扫（用户裁定 2026-11-30）
         "waiting"
+    } else if s.mode == CaptureMode::PerApp
+        && !s.link_verified
+        && !s.via_target_object
+        && s.capture_events == s.bind_events
+    {
+        // v1.7.0：裸流已建，端口级 pw-link/Link 表验证未完成——
+        // 链路尚未成立，不冒充 "linked"
+        "pending_link"
     } else if s.capture_events == 0 {
         "linked_waiting_for_callback"
     } else {
@@ -1719,6 +1880,7 @@ pub fn get_audio_capture_status() -> String {
             r#"{{"active":{},"stage":"{}","mode":"{}","pid":{},"#,
             r#""target_node":{},"target_name":"{}","fallback_reason":{},"#,
             r#""last_scan":{},"bind_level":{},"link_method":{},"#,
+            r#""link_verified":{},"via_target_object":{},"#,
             r#""sink_node":{},"sink_name":"{}","stream_node":{},"linked":{},"#,
             r#""capture_events":{},"total_bytes":{},"pcm_overflow_drops":{},"#,
             r#""reconnects":{},"#,
@@ -1746,6 +1908,9 @@ pub fn get_audio_capture_status() -> String {
             Some(l) => format!("\"{}\"", l),
             None => "null".to_string(),
         },
+        // v1.7.0 内容归属两字段：Link 表有向验证结果 + 当前流是否 target.object 救援
+        s.link_verified,
+        s.via_target_object,
         s.sink_node,
         s.sink_name.replace('"', "'"),
         s.stream_node,
@@ -1797,7 +1962,14 @@ pub fn audio_capture_brief() -> CaptureBrief {
         s.target_node, s.target_name, s.capture_events, s.total_bytes, s.total_reconnects
     );
     match s.mode {
-        CaptureMode::PerApp => CaptureBrief::PerApp(common),
+        // v1.7.0：per-app 摘要带链路证据（link=方式 verified=yes/no——
+        // /wl audio status 一眼可辨"连的是不是窗口自己"）
+        CaptureMode::PerApp => CaptureBrief::PerApp(format!(
+            "{} link={} verified={}",
+            common,
+            s.link_method.as_deref().unwrap_or("pw-link(pending)"),
+            if s.link_verified { "yes" } else { "no" }
+        )),
         // kept: unused per user ruling 2026-11-30——monitor 仅手动通道可达
         CaptureMode::MonitorFallback => CaptureBrief::MonitorFallback(match &s.fallback_reason {
             Some(r) => format!("{} reason={}", common, r),
@@ -1896,6 +2068,16 @@ fn watchdog_tick(sess_rc: &Rc<RefCell<Session>>, topo_rc: &Rc<RefCell<TopoState>
 
         if shared.mode == CaptureMode::Waiting {
             shared.next_check_at = now + Duration::from_millis(WAIT_SCAN_MS);
+        } else if shared.mode == CaptureMode::PerApp
+            && !shared.link_verified
+            && !shared.via_target_object
+        {
+            // v1.7.0 端口级建链未完成（等 Port 全局 / 已 pw-link 等 Link
+            // 全局）：固定 LINK_POLL_MS≈1s 节拍推进，不参与 stalled 指数
+            // 退避——此刻没字节是"链路未建"而非"应用静音"，快速建链与
+            // 验证优先。
+            shared.check_backoff = Duration::from_millis(CHECK_THROTTLE_MS);
+            shared.next_check_at = now + Duration::from_millis(LINK_POLL_MS);
         } else if stalled {
             shared.check_backoff =
                 (shared.check_backoff * 2).min(Duration::from_millis(MAX_BACKOFF_MS));
@@ -1979,9 +2161,10 @@ fn watchdog_waiting(
                 _ => {}
             }
             let (node_id, node_name, _) = &m.node;
-            match connect_capture(sess_rc, CaptureMode::PerApp, *node_id, node_name, None) {
+            // 出声即绑 → 端口级首选（裸流 + watchdog pw-link 轮建链验证）
+            match connect_capture(sess_rc, CaptureMode::PerApp, *node_id, node_name, None, BindVia::PortLink) {
                 Ok(()) => {
-                    audio_log!("[audio] waiting → per-app: 窗口应用出声，绑定 node={}", node_id);
+                    audio_log!("[audio] waiting → per-app: 窗口应用出声，绑定 node={}（端口级 pw-link 建链中）", node_id);
                     log_bound_info(sess_rc, &m);
                     with_shared(sess_rc, |s| s.last_scan = Some(summary));
                 }
@@ -2006,9 +2189,11 @@ fn watchdog_perapp(
     topo: &PwTopology,
     snap: WatchdogSnapshot,
 ) {
-    // pw-link 救援（v1.5.5）：直连 ~3s 零字节 → 端口级 pw-link；出字节 →
-    // 记账 link=pw-link。先于常规重验（重验换节点也会重置救援状态）。
-    pwlink_rescue(sess_rc, topo, snap.target_node);
+    // v1.7.0 端口级建链/验证轮（per-app 主路径状态机，替代旧"3s 零字节
+    // 救援"）：等 Port 全局 → pw-link 目标→我方 → Link 表验证 link_verified；
+    // CLI 不可用/端口超时 → target.object 救援 + 改连嫌疑 WARN。
+    // 先于常规重验（重验换节点会重置整套建链状态）。
+    perapp_link_round(sess_rc, topo);
     match find_app_stream_node(topo, snap.pid) {
         Some((node_id, node_name, _)) if node_id != snap.target_node => {
             audio_log!(
@@ -2016,24 +2201,30 @@ fn watchdog_perapp(
                 snap.target_node,
                 node_id
             );
-            match connect_capture(sess_rc, CaptureMode::PerApp, node_id, &node_name, None) {
+            // 重绑新 node id：connect_capture 内 pwlink/link_verified 计数
+            // 整套重置，重新走端口级首选（裸流 + pw-link + Link 验证）
+            match connect_capture(sess_rc, CaptureMode::PerApp, node_id, &node_name, None, BindVia::PortLink) {
                 Ok(()) => {
                     with_shared(sess_rc, |s| {
                         s.reconnect_failures = 0;
                         s.total_reconnects += 1;
                     });
-                    audio_log!("[audio] watchdog: per-app 重连成功 node={}", node_id);
+                    audio_log!("[audio] watchdog: per-app 重连成功 node={}（端口级建链重启）", node_id);
                 }
                 Err(e) => note_reconnect_failure(sess_rc, format!("per-app reconnect: {}", e)),
             }
         }
         Some((_, _, _)) => {
-            // 节点还在、id 没变 → 直连链路指向的就是它。持续无数据只可能是
-            // 应用静音（不是断链：daemon 若已把我们挪走，节点消失轮会先命中）。
+            // 节点还在、id 没变 → 重绑不必要。"应用静音"的结论只在链路已
+            // 成立（Link 表验证过，或救援路径由 router 建链）时才允许播报——
+            // 端口级建链未完成期间本来就不该有字节，不是静音。
             // 目标有效即清零失败计数；静音只播报一次。
             let silence_note = with_shared(sess_rc, |s| {
                 s.reconnect_failures = 0;
-                if snap.stalled && !s.silence_logged {
+                if snap.stalled
+                    && (s.link_verified || s.via_target_object)
+                    && !s.silence_logged
+                {
                     s.silence_logged = true;
                     true
                 } else {
@@ -2070,7 +2261,7 @@ fn watchdog_monitor(
                 "[audio] watchdog: 应用出现播放流 node={}，从 monitor 升级到 per-app",
                 node_id
             );
-            match connect_capture(sess_rc, CaptureMode::PerApp, node_id, &node_name, None) {
+            match connect_capture(sess_rc, CaptureMode::PerApp, node_id, &node_name, None, BindVia::PortLink) {
                 Ok(()) => {
                     with_shared(sess_rc, |s| {
                         s.total_reconnects += 1;
@@ -2103,6 +2294,7 @@ fn watchdog_monitor(
                     sink_node,
                     &sink_name,
                     reason,
+                    BindVia::TargetObject,
                 ) {
                     note_reconnect_failure(sess_rc, format!("monitor reconnect: {}", e));
                 }
@@ -2216,7 +2408,16 @@ fn enumerate_topology(collect_ms: u64) -> Result<PwTopology, String> {
             // 与 session_setup 严格同款（会话与测试走同一 PwTopology 形状与
             // 同一合并逻辑，live 用例才能对拍取证）。v1.5.6：Client 缺 pid
             // 时 bind 补 info；Node info 完整合并 binary/app_name/node.name。
+            // v1.7.0：Link 全局进 links 表（directed_link 验证与真机对拍源）。
             match global.type_ {
+                pw::types::ObjectType::Link => {
+                    topo_ref
+                        .borrow_mut()
+                        .topo
+                        .links
+                        .insert(global.id, link_entry_from_props(global.props));
+                    return;
+                }
                 pw::types::ObjectType::Port => {
                     let node_id = prop_u32(global.props, "node.id");
                     if node_id != 0 {
@@ -2517,13 +2718,14 @@ where
         .or_else(|| appname_best.map(|node| TieredMatch { level: MatchLevel::Appname, node }))
 }
 
-/// pw-link 降级用端口配对（纯函数，可单测）：目标播放节点的**输出端口**
+/// pw-link 端口配对（纯函数，可单测）：目标播放节点的**输出端口**
 /// × 我方 capture 节点的**输入端口**。
 ///
 /// PipeWire 里播放流（Stream/Output）把 PCM 从它的 output port 推向下游；
-/// 我方 capture stream（Stream/Input）从它的 input port 拉。target.object
-/// 直连失效（pulse 代理节点常见空连）时，`pw-link <out_port> <in_port>`
-/// 强制建立同一条边（v0.8.4 即此路径，本机验证可行）。
+/// 我方 capture stream（Stream/Input）从它的 input port 拉。v1.7.0 首选连法
+/// 就是显式建这一条边：裸流建好后 `pw-link <out_port> <in_port>` 定向强连
+/// （fan-out——应用→sink 原连线不动、本机照常外放，我方只是旁路分一路，
+/// 链路内容必为目标节点自身；v0.8.4 即此路径，本机验证可行）。
 /// 同级取 id 最小（端口枚举序稳定；多声部取第一对即可先通）。
 fn find_port_pair(topo: &PwTopology, target_node: u32, our_node: u32) -> Option<(u32, u32)> {
     if target_node == 0 || our_node == 0 {
@@ -2550,127 +2752,271 @@ fn find_port_pair(topo: &PwTopology, target_node: u32, our_node: u32) -> Option<
     }
 }
 
-/// pw-link 语义决策（纯函数，可单测）：本轮 per-app watchdog 对 pw-link
-/// 救援状态机做什么。`events_since_bind` = capture_events − bind 时基线，
-/// 判"**本轮绑定后**零字节"。端口枚举/CLI 由调用方执行（需拓扑与进程）。
+/// Link 表有向边检查（纯函数，可单测）：存在一条 target_node 的端口 →
+/// our_node 的端口 的 Link？返回 Some(link global id)。
+///
+/// v1.7.0 内容归属验证：target.object 直连若被 router 退化为 sink monitor
+/// 连法，表里的有向边是 **sink→我方**——本检查找"target→我方"永不成立，
+/// link_verified 诚实保持 no（救援路径再叠加 bytes>0 的 reroute WARN）；
+/// 端口级 pw-link 成功则该边必然存在。link props 的 node 键优先，缺席经
+/// ports 表反查补齐（Port global 与 Link 同步可靠收录）。target/our 未就位
+/// （0，绑定竞态/流未注册）→ 恒 None，不误报已验证。
+fn directed_link_present(topo: &PwTopology, target_node: u32, our_node: u32) -> Option<u32> {
+    if target_node == 0 || our_node == 0 {
+        return None;
+    }
+    for (id, l) in &topo.links {
+        let out_node = link_side_node(topo, l.output_node, l.output_port);
+        let in_node = link_side_node(topo, l.input_node, l.input_port);
+        if out_node == target_node && in_node == our_node {
+            return Some(*id);
+        }
+    }
+    None
+}
+
+/// Link 一侧（output 或 input）→ 归属 node id：props 的 link.*.node 优先，
+/// 缺席时经 ports 表用 port id 反查；两边都查不到 → 0（不匹配任何节点）。
+fn link_side_node(topo: &PwTopology, node_from_props: u32, port_id: u32) -> u32 {
+    if node_from_props != 0 {
+        return node_from_props;
+    }
+    topo.ports.get(&port_id).map(|(n, _)| *n).unwrap_or(0)
+}
+
+/// per-app 建链/验证轮决策（纯函数，可单测；v1.7.0 主路径状态机，替代旧
+/// "3s 零字节救援"语义）。执行动作（端口枚举/CLI/重建流）由
+/// perapp_link_round 完成。
 #[derive(Debug, PartialEq, Eq)]
 enum PwlinkStep {
-    /// 观察窗未到 / 本轮已有数据 / 该节点已试过且仍未出字节——不动作
+    /// 不动作：已记账验证 / CLI 后等 Link 全局 / 救援路径等 router 建链
     Idle,
-    /// 到窗仍零字节：应对 target 节点做端口级 pw-link
-    Trigger,
-    /// 已执行 pw-link 且本轮开始出字节：记 link_method=pw-link（成功 INFO）
+    /// 端口对已齐且未执行过 → `pw-link <目标output端口> <我方input端口>`
+    /// （主连接动作，内容归属的构造性保证）
+    Link,
+    /// Port 全局未到齐且窗口未超 → 下一拍重试（不消耗额度）
+    WaitPorts,
+    /// 等端口超 PORTS_WAIT_MS 窗口 → target.object+AUTOCONNECT 救援重建
+    Fallback,
+    /// Link 表出现"目标→我方"有向边 → 记账 link_verified=yes/link_method
+    /// （成功 INFO，本轮绑定一次）
     Verified,
 }
 
+/// - `link_seen`：directed_link_present 命中——有向边存在即归属证据，不论
+///   谁建（pw-link / 救援后 router / 外部 pw-link 手工）；
+/// - `verified`：link_verified 已记账（防成功 INFO 每拍重复）；
+/// - `via_target_object`：当前流是救援/monitor 连法——不主动建链，只等
+///   link_seen；"字节在流而无有向边"的嫌疑 WARN 由调用方负责；
+/// - `cli_done`：本目标节点已执行过 pw-link CLI（等 Link 全局到达；换节点/
+///   重绑由 connect_capture 重置）；
+/// - `ports_ready`：find_port_pair 双边齐；
+/// - `bound_ago_ms`：绑定后经过时长（PORTS_WAIT_MS 判据）。
 fn pwlink_step(
-    pending_verify: bool,
-    tried_node: u32,
-    target_node: u32,
+    link_seen: bool,
+    verified: bool,
+    via_target_object: bool,
+    cli_done: bool,
+    ports_ready: bool,
     bound_ago_ms: u64,
-    events_since_bind: u64,
 ) -> PwlinkStep {
-    if pending_verify {
-        // CLI 已打过：出字节 → 成功记账；没出 → 停在 tried（同一节点不再
-        // 重复打 CLI；换节点/重连会重置 pwlink 状态）。
-        return if events_since_bind > 0 { PwlinkStep::Verified } else { PwlinkStep::Idle };
+    if link_seen {
+        // 有向边存在：首次 Verified，之后 Idle
+        return if verified { PwlinkStep::Idle } else { PwlinkStep::Verified };
     }
-    if events_since_bind > 0 {
-        // 直连本来就通——不需要救援
+    if verified || via_target_object || cli_done {
+        // verified 而有向边又消失（端口重建竞态/手工 unlink）：罕见，交给
+        // 重验轮处理（节点变化→重绑重建流即整套重置）；本轮不重复 CLI。
         return PwlinkStep::Idle;
     }
-    if tried_node == target_node || bound_ago_ms < PWLINK_VERIFY_MS {
-        return PwlinkStep::Idle;
+    if ports_ready {
+        return PwlinkStep::Link;
     }
-    PwlinkStep::Trigger
+    if bound_ago_ms >= PORTS_WAIT_MS {
+        return PwlinkStep::Fallback;
+    }
+    PwlinkStep::WaitPorts
 }
 
-/// owner 线程执行的端口级强连（v0.8.4 已在本机验证可行的路径）：
-/// `pw-link <target 输出端口 id> <我方输入端口 id>`。CLI 短暂阻塞主循环
-/// （pw-link 只做一次 registry 往返，毫秒级），只在 pw-link 救援窗口触发、
-/// 每目标节点至多一次——不在每拍热路径。
-fn pw_cli_link(out_port: u32, in_port: u32) -> Result<(), String> {
+/// pw-link CLI 错误分类（v1.7.0 救援决策依据）：Unavailable=pw-link 无法
+/// 启动（pipewire-utils 未装）；Failed=执行报错（端口消失/daemon 拒绝）。
+/// 两种都立即转 target.object 救援，但日志分开留痕（排障语义不同）。
+enum PwCliError {
+    Unavailable(String),
+    Failed(String),
+}
+
+/// owner 线程执行的端口级定向强连（v0.8.4 已在本机验证可行的路径，
+/// v1.7.0 升为主连接动作）：`pw-link <target 输出端口 id> <我方输入端口 id>`。
+/// CLI 短暂阻塞主循环（pw-link 只做一次 registry 往返，毫秒级），每目标
+/// 节点至多一次——不在每拍热路径。
+fn pw_cli_link(out_port: u32, in_port: u32) -> Result<(), PwCliError> {
     let out = std::process::Command::new("pw-link")
         .arg(out_port.to_string())
         .arg(in_port.to_string())
         .output()
-        .map_err(|e| format!("pw-link 不可执行（pipewire-utils 未装？）: {}", e))?;
+        .map_err(|e| {
+            PwCliError::Unavailable(format!(
+                "pw-link 不可执行（pipewire-utils 未装？）: {}",
+                e
+            ))
+        })?;
     if !out.status.success() {
         let stderr = String::from_utf8_lossy(&out.stderr);
-        return Err(format!("pw-link failed: {}", stderr.trim()));
+        return Err(PwCliError::Failed(format!("pw-link failed: {}", stderr.trim())));
     }
     Ok(())
 }
 
-/// pw-link 救援轮（per-app watchdog 每拍先跑）：
-/// - Verified：本轮绑定经 CLI 后出字节 → INFO `level=… link=pw-link`，
-///   link_method 记账（状态 JSON 透出）。
-/// - Trigger：target.object 直连 ~3s 零字节 → 枚举端口（registry Port 表，
-///   不建 proxy）执行 pw-link；成功置 pending_verify，等下一轮看字节。
-///   端口还没出现在表里（daemon 时序）→ 不消耗尝试额度，下轮重试。
-/// 返回 false = 本轮 per-app 状态已被救援逻辑终结（验证成功路径记账完毕，
-/// 继续走常规重验无冲突——这里恒继续，保留返回值仅为语义清晰）。
-fn pwlink_rescue(sess_rc: &Rc<RefCell<Session>>, topo: &PwTopology, target_node: u32) {
-    let (step, pending, tried, stream_node, bind_level) = with_shared(sess_rc, |s| {
-        let bound_ago_ms = s.bound_at.elapsed().as_millis() as u64;
-        let events_since_bind = s.capture_events.saturating_sub(s.bind_events);
+/// per-app 建链/验证轮（v1.7.0 主路径；watchdog_perapp 每拍调用）：
+/// - Link：双方 Port 全局齐 → pw-link 目标→我方。CLI 失败（不可用/报错）
+///   → 立即 target.object 救援重建（同节点不反复重试）。
+/// - Verified：Link 表确认"目标节点端口→我方节点端口"有向边 →
+///   link_verified=yes + link_method 记账 + LINK INFO（内容归属证明）。
+/// - WaitPorts：端口时序未到 → 下拍（watchdog_tick 建链期固定 ~1s 节拍）。
+/// - Fallback：等端口窗口超时 → target.object 救援重建。
+/// - 救援路径 Idle：字节在流、窗口超、Link 表仍无目标→我方边 →
+///   monitor 改连嫌疑 WARN 一行（v1.6.0 假阳性的现场直证，每绑定一次）。
+fn perapp_link_round(sess_rc: &Rc<RefCell<Session>>, topo: &PwTopology) {
+    let (step, bind_level) = with_shared(sess_rc, |s| {
+        let cli_done = s.pwlink_tried_node != 0 && s.pwlink_tried_node == s.target_node;
         (
-            pwlink_step(s.pwlink_pending_verify, s.pwlink_tried_node, s.target_node, bound_ago_ms, events_since_bind),
-            s.pwlink_pending_verify,
-            s.pwlink_tried_node,
-            s.stream_node,
+            pwlink_step(
+                directed_link_present(topo, s.target_node, s.stream_node).is_some(),
+                s.link_verified,
+                s.via_target_object,
+                cli_done,
+                find_port_pair(topo, s.target_node, s.stream_node).is_some(),
+                s.bound_at.elapsed().as_millis() as u64,
+            ),
             s.bind_level.clone(),
         )
     });
 
     match step {
         PwlinkStep::Idle => {
-            if pending {
-                audio_log_v!("[audio] pw-link 观察中：node {} CLI 后仍无字节（等重验/换节点）", tried);
+            // 救援路径的改连嫌疑：出字节（本轮基线后有 process 回调）且
+            // 窗口已过，Link 表却没有"目标→我方"的边。
+            let warn = with_shared(sess_rc, |s| {
+                if s.mode != CaptureMode::PerApp
+                    || !s.via_target_object
+                    || s.link_verified
+                    || s.monitor_reroute_warned
+                {
+                    return false;
+                }
+                if s.capture_events > s.bind_events
+                    && s.bound_at.elapsed() >= Duration::from_millis(REROUTE_WARN_MS)
+                {
+                    s.monitor_reroute_warned = true;
+                    true
+                } else {
+                    false
+                }
+            });
+            if warn {
+                let (target, our) = with_shared(sess_rc, |s| (s.target_node, s.stream_node));
+                // 分级=失败行（假阳性直证——旧版此形态被当"捕获正常"）：保留。
+                audio_log!(
+                    "[audio] WARN target.object 救援路径：字节在流但 Link 表无 node {} → 我方 capture 节点 {} 的有向边——router 很可能把流接去了 sink monitor（内容=整机混音），link_verified=no 维持诚实",
+                    target, our
+                );
             }
         }
-        PwlinkStep::Verified => {
-            with_shared(sess_rc, |s| {
-                s.pwlink_pending_verify = false;
-                s.link_method = Some("pw-link".to_string());
-            });
-            // 分级=里程碑（救援成功，会话级一次）：保留。
-            audio_log!(
-                "[audio] pw-link 救援生效：target={} link=pw-link level={}（target.object 直连空连，端口级强连后出字节）",
-                target_node,
-                bind_level.as_deref().unwrap_or("?"),
+        PwlinkStep::WaitPorts => {
+            let (target, our) = with_shared(sess_rc, |s| (s.target_node, s.stream_node));
+            audio_log_v!(
+                "[audio] pw-link 等待端口枚举：target={} our_stream={} ports_in_topo={} links_in_topo={}（{}ms 后转 target.object 救援）",
+                target, our, topo.ports.len(), topo.links.len(), PORTS_WAIT_MS
             );
         }
-        PwlinkStep::Trigger => {
-            let Some((out_port, in_port)) = find_port_pair(topo, target_node, stream_node) else {
-                // 端口未收录（Port global 晚于 Node 到达/被过滤）：不消耗额度
-                audio_log_v!(
-                    "[audio] pw-link 等待端口枚举：target={} our_stream={} ports_in_topo={}",
-                    target_node, stream_node, topo.ports.len()
-                );
+        PwlinkStep::Verified => {
+            let (via_to, target, our) = with_shared(sess_rc, |s| {
+                s.link_verified = true;
+                if s.link_method.is_none() {
+                    s.link_method = Some(if s.pwlink_tried_node == s.target_node {
+                        "pw-link".to_string()
+                    } else {
+                        // CLI 没打过却出现有向边：外部工具/桌面策略替我们连的
+                        // ——归属同样成立，但方式必须如实记
+                        "external".to_string()
+                    });
+                }
+                (s.via_target_object, s.target_node, s.stream_node)
+            });
+            let link_id = directed_link_present(topo, target, our).unwrap_or(0);
+            // 分级=里程碑（内容归属验证，每轮绑定一次）：保留。
+            audio_log!(
+                "[audio] LINK verified: node {} -> 我方 capture 节点 {} 有向 Link（link global id={}，link={}，level={}）— link_verified=yes",
+                target, our, link_id,
+                if via_to { "target.object" } else { "pw-link" },
+                bind_level.as_deref().unwrap_or("?")
+            );
+        }
+        PwlinkStep::Link => {
+            let (target, our) = with_shared(sess_rc, |s| (s.target_node, s.stream_node));
+            let Some((out_port, in_port)) = find_port_pair(topo, target, our) else {
+                // 本轮内端口消失（应用重开流竞态）：下一拍重验轮会处理
                 return;
             };
             match pw_cli_link(out_port, in_port) {
                 Ok(()) => {
-                    with_shared(sess_rc, |s| {
-                        s.pwlink_tried_node = s.target_node;
-                        s.pwlink_pending_verify = true;
-                    });
-                    // 分级=里程碑（救援动作，每节点一次）：保留。
+                    with_shared(sess_rc, |s| s.pwlink_tried_node = s.target_node);
+                    // 分级=里程碑（主连接动作，每节点一次）：保留。
                     audio_log!(
-                        "[audio] pw-link 救援执行：pw-link {} {}（target {} 直连 {}ms 零字节）",
-                        out_port, in_port, target_node, PWLINK_VERIFY_MS
+                        "[audio] pw-link 主连接执行：pw-link {} {}（target {} 输出端口 → 我方 {} 输入端口）— 等 Link 全局验证",
+                        out_port, in_port, target, our
                     );
                 }
                 Err(e) => {
+                    let (kind, msg) = match e {
+                        PwCliError::Unavailable(m) => ("不可执行", m),
+                        PwCliError::Failed(m) => ("执行失败", m),
+                    };
                     with_shared(sess_rc, |s| {
-                        s.pwlink_tried_node = s.target_node; // CLI 失败也不每拍重试
-                        s.last_error = Some(format!("pw-link: {}", e));
+                        s.pwlink_tried_node = s.target_node; // 同节点不每拍重试
+                        s.last_error = Some(format!("pw-link {}: {}", kind, msg));
                     });
-                    audio_log!("[audio] pw-link 救援失败: {}（保持现状，重验轮照常）", e);
+                    audio_log!(
+                        "[audio] pw-link {}：{} — 降级 target.object+AUTOCONNECT 救援",
+                        kind, msg
+                    );
+                    target_object_rescue(sess_rc, target);
                 }
             }
         }
+        PwlinkStep::Fallback => {
+            let (target, our) = with_shared(sess_rc, |s| (s.target_node, s.stream_node));
+            audio_log!(
+                "[audio] 端口 {}ms 未齐（target={} our={} ports_in_topo={}）— 降级 target.object+AUTOCONNECT 救援",
+                PORTS_WAIT_MS, target, our, topo.ports.len()
+            );
+            target_object_rescue(sess_rc, target);
+        }
+    }
+}
+
+/// target.object 救援重建（v1.7.0 降级备选）：connect_capture 以
+/// BindVia::TargetObject 重建流并整套重置建链状态（via_target_object=true、
+/// link_method="target.object"、link_verified=false）。之后这条连接究竟连到
+/// 目标节点还是 sink monitor，由 Link 表有向验证裁决（Idle 路径 WARN）。
+fn target_object_rescue(sess_rc: &Rc<RefCell<Session>>, target: u32) {
+    let name = with_shared(sess_rc, |s| s.target_name.clone());
+    match connect_capture(
+        sess_rc,
+        CaptureMode::PerApp,
+        target,
+        &name,
+        None,
+        BindVia::TargetObject,
+    ) {
+        Ok(()) => audio_log!(
+            "[audio] target.object 救援重建完成：node={}（内容归属以 Link 表验证为准）",
+            target
+        ),
+        Err(e) => with_shared(sess_rc, |s| {
+            s.last_error = Some(format!("target.object 救援重连: {}", e))
+        }),
     }
 }
 
@@ -2787,6 +3133,7 @@ mod tests {
             nodes,
             clients: clients_map,
             ports: ports.iter().copied().collect(),
+            links: HashMap::new(),
         }
     }
 
@@ -3104,7 +3451,7 @@ mod tests {
         assert!(find_app_stream_tiered(&t, 100, |_| None, |_| None).is_none());
     }
 
-    // ── pw-link 降级救援（v1.5.5，绑定验证零字节 → 端口级强连）────────────
+    // ── v1.7.0 端口级主链路（pw-link 首选建链 + Link 表有向验证）──────────
 
     #[test]
     fn port_pair_finds_target_output_and_our_input() {
@@ -3133,17 +3480,66 @@ mod tests {
 
     #[test]
     fn pwlink_step_state_machine() {
-        // 观察窗未到 → Idle；到窗零字节 → Trigger
-        assert_eq!(pwlink_step(false, 0, 85, 2_999, 0), PwlinkStep::Idle);
-        assert_eq!(pwlink_step(false, 0, 85, 3_000, 0), PwlinkStep::Trigger);
-        // 本轮已有字节（直连本来就通）→ 永不救援
-        assert_eq!(pwlink_step(false, 0, 85, 10_000, 1), PwlinkStep::Idle);
-        // CLI 已对当前节点打过：没出字节不再重复打；出了字节 → Verified
-        assert_eq!(pwlink_step(false, 85, 85, 10_000, 0), PwlinkStep::Idle);
-        assert_eq!(pwlink_step(true, 85, 85, 10_000, 0), PwlinkStep::Idle);
-        assert_eq!(pwlink_step(true, 85, 85, 6_000, 3), PwlinkStep::Verified);
-        // 换目标节点（重连后 pwlink 状态重置为 0/tried=旧节点）→ 重新计窗
-        assert_eq!(pwlink_step(false, 85, 90, 3_000, 0), PwlinkStep::Trigger);
+        // 主路径（v1.7.0）：端口对一齐立刻 pw-link——不再"等 3s 零字节"
+        assert_eq!(pwlink_step(false, false, false, false, true, 10), PwlinkStep::Link);
+        // 端口未到齐、窗口未超 → WaitPorts（~1s 节拍重试，不消耗额度）
+        assert_eq!(
+            pwlink_step(false, false, false, false, false, PORTS_WAIT_MS - 1),
+            PwlinkStep::WaitPorts
+        );
+        // 端口等待超窗 → target.object 救援
+        assert_eq!(
+            pwlink_step(false, false, false, false, false, PORTS_WAIT_MS),
+            PwlinkStep::Fallback
+        );
+        // CLI 已打过：等 Link 全局到达期间不再重复打
+        assert_eq!(pwlink_step(false, false, false, true, true, 10_000), PwlinkStep::Idle);
+        // Link 表出现有向边：首次 Verified（INFO 一次），之后 Idle
+        assert_eq!(pwlink_step(true, false, false, true, false, 10_000), PwlinkStep::Verified);
+        assert_eq!(pwlink_step(true, true, false, true, false, 20_000), PwlinkStep::Idle);
+        // 救援路径（target.object）的有向边同样 Verified——内容归属看 Link 表，
+        // 不看连法宣称
+        assert_eq!(pwlink_step(true, false, true, false, false, 10_000), PwlinkStep::Verified);
+        // 救援路径字节在流但无有向边：状态机不干预（改连嫌疑由调用方 WARN）
+        assert_eq!(pwlink_step(false, false, true, false, true, 10_000), PwlinkStep::Idle);
+        // verified 后有向边又消失（unlink/端口重建竞态）：不重复 CLI、不重建
+        assert_eq!(pwlink_step(false, true, false, true, true, 30_000), PwlinkStep::Idle);
+    }
+
+    #[test]
+    fn directed_link_present_semantics() {
+        // 正常有向边（link props 四键齐）：target 85 output → our 100 input
+        let mut t = topo_c(&[], &[], &[], &[], &[(96, (85, true)), (101, (100, false))]);
+        t.links.insert(
+            210,
+            LinkEntry { output_node: 85, output_port: 96, input_node: 100, input_port: 101 },
+        );
+        assert_eq!(directed_link_present(&t, 85, 100), Some(210));
+        // 方向敏感：反向边（我方→target）绝不算命中
+        let mut rev = topo_c(&[], &[], &[], &[], &[]);
+        rev.links.insert(
+            211,
+            LinkEntry { output_node: 100, output_port: 101, input_node: 85, input_port: 96 },
+        );
+        assert_eq!(directed_link_present(&rev, 85, 100), None);
+        // node 键缺席（global props 稀疏变体）：经 ports 表反查补齐
+        let mut byport = topo_c(&[], &[], &[], &[], &[(96, (85, true)), (101, (100, false))]);
+        byport.links.insert(
+            212,
+            LinkEntry { output_node: 0, output_port: 96, input_node: 0, input_port: 101 },
+        );
+        assert_eq!(directed_link_present(&byport, 85, 100), Some(212));
+        // sink monitor 冒充（v1.6.0 假阳性的决定性形态）：表里只有
+        // sink 40→我方 100——"target 85→我方"必须查无此边
+        let mut monitor = topo_c(&[], &[], &[], &[], &[]);
+        monitor.links.insert(
+            213,
+            LinkEntry { output_node: 40, output_port: 41, input_node: 100, input_port: 101 },
+        );
+        assert_eq!(directed_link_present(&monitor, 85, 100), None);
+        // target/our 未就位（0）→ 恒不命中，不误报已验证
+        assert_eq!(directed_link_present(&t, 0, 100), None);
+        assert_eq!(directed_link_present(&t, 85, 0), None);
     }
 
     #[test]
@@ -3309,8 +3705,9 @@ mod tests {
         // node 90 pid=222(pipewire-pulse)、client 87→222、binary=chrome、
         // node.name="Google Chrome"；目标窗口 pid=196793 comm=chrome，
         // 与 222 无树关系。端到端顺序 waiting 重扫 → Bind(name, node 90)
-        // → connect_capture(target.object=90) → 若本轮零字节 find_port_pair
-        // 必须给出 pw-link 端口对（node 90 output × 我方 capture input）。
+        // → connect_capture(裸流, v1.7.0 主路径) → find_port_pair 必须给出
+        // pw-link 主建链端口对（node 90 output × 我方 capture input）——
+        // 端口级直连是首选连法，Link 表随后验证 link_verified。
         let t = topo_c(
             &[(90, "Stream/Output/Audio", 222, "Google Chrome")],
             &["chrome"],
@@ -4064,8 +4461,9 @@ mod repro_tests {
     /// 2. Stream/Output 轮：五级匹配命中正确节点（level ∈
     ///    {exact, client, name, appname}），start 后 ≤6s 内 per-app 绑定
     ///    （本机 core.done 可超 1500ms 同步预算 → waiting 重扫接住，属
-    ///    v1.5.4 设计的正常路径），随后 8s 窗（含 pw-link 救援）bytes>0，
-    ///    状态 JSON 透出 bind_level/link_method/bytes 曲线；
+    ///    v1.5.4 设计的正常路径），随后 8s 窗（v1.7.0 端口级建链：等端口→
+    ///    pw-link→Link 验证）bytes>0，
+    ///    状态 JSON 透出 bind_level/link_method/link_verified/bytes 曲线；
     /// 3. 若某 daemon 把播放标成非候选 class：必须 waiting、绝不 monitor、
     ///    绝不绑 Stream/Input（防御分支，本机正常不触发）；
     /// 4. 全部取证 eprintln（候选表/绑定级/link_method/bytes/独立枚举对照）
@@ -4325,7 +4723,8 @@ mod repro_tests {
             let t0 = std::time::Instant::now();
             let mut got: usize = 0;
             let mut curve: Vec<(u64, usize)> = Vec::new(); // (ms, 累计字节) 采样
-            // 观察 8s：直连应 <1s 出字节；空连则 pw-link 救援 ~3s 触发+下拍验证
+            // 观察 8s：v1.7.0 端口级主链路——裸流 ~1s 内端口齐即 pw-link，
+            // Link 验证随后；target.object 救援仅在 CLI/端口异常时兜底
             for _ in 0..40 {
                 if let Some(p) = poll_audio_capture() {
                     got += p.len().saturating_sub(8);
@@ -4360,7 +4759,7 @@ mod repro_tests {
             let _ = child.wait();
             assert!(
                 got > 0,
-                "[live:{comm}] 8s 内无字节：target.object 直连与 pw-link 救援都没通（status: {st1}）"
+                "[live:{comm}] 8s 内无字节：pw-link 端口级主连接与 target.object 救援都没通（status: {st1}）"
             );
         }
         let _ = std::fs::remove_file(&wav);

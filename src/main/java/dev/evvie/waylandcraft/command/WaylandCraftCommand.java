@@ -25,6 +25,7 @@ import dev.evvie.waylandcraft.gui.WindowManagerScreen;
 import dev.evvie.waylandcraft.localmode.LocalDirectDisplay;
 import dev.evvie.waylandcraft.localmode.LocalModePolicy;
 import dev.evvie.waylandcraft.localmode.LocalModePolicy.WindowDisplayMode;
+import dev.evvie.waylandcraft.render.SharedWindowDisplay;
 import dev.evvie.waylandcraft.render.WindowSurfaceGeometry;
 import dev.evvie.waylandcraft.placement.WindowPlacementMemory;
 import dev.evvie.waylandcraft.network.PermissionCommandPayload;
@@ -1759,7 +1760,18 @@ public class WaylandCraftCommand {
 				: "§a曲面§7（IMAX 式内凹弧，边缘向观看者包绕）") + "§r"));
 		source.sendFeedback(Component.literal(" §e曲面角§7 = §e" + trimAngle(angle) + "°§7  §8(范围 0–" + (int) MAX_CURVE_ANGLE
 				 + "°，分段 " + WindowSurfaceGeometry.segments(angle) + (angle <= 0 ? "" : "×双面 quad") + ")§r"));
-		source.sendFeedback(Component.literal(" §7曲面为纯客户端视图变换：本地与共享窗口按你的角度包绕，命中坐标在弧上还原后注入——"
+		// v1.6.1（报障#4）：曲面只作用"核心窗口"——回显当前归属，可核对切换。
+		WindowDisplay coreLocal = wlc.curvedCoreLocal();
+		SharedWindowDisplay coreShared = wlc.curvedCoreShared();
+		String coreLocalDesc = coreLocal == null ? "无（全场直屏）"
+				: coreLocal.window instanceof WLCToplevel ct
+						? WaylandCraft.getWindowName(ct) : coreLocal.window.getClass().getSimpleName();
+		String coreSharedDesc = coreShared == null ? "无" : coreShared.getWindowTitle()
+				+ " §7(owner " + coreShared.getOwnerName() + "§7)";
+		source.sendFeedback(Component.literal(" §e曲面归属§7 = §b" + coreLocalDesc
+				+ (coreShared != null ? " §7| 观众侧共享: §b" + coreSharedDesc : "")
+				+ "§r  §8(同一时刻仅一个核心窗口呈曲面：键盘捕获目标 → hover 焦点窗 → 布局序号 1（主窗）；其余窗口一律平面)§r"));
+		source.sendFeedback(Component.literal(" §7曲面为纯客户端视图变换：仅核心窗口按你的角度包绕，命中坐标在弧上还原后注入——"
 				+ "各观众命令各自生效，不影响共享对端。设角：§e/wl screen curve [10-120]§7 / §e/wl screen angle <0-120>§7 / §e/wl screen flat§r"));
 		return 1;
 	}

@@ -73,6 +73,18 @@ public final class WindowAimMap {
 	}
 
 	/**
+	 * 注入坐标 → 帧 A（平面）逆换算（v1.6.1 IME 候选回归修复）：fromGeometry 的
+	 * 精确逆——{@code g = rel·scale + subpos − geomOff}。凡手里拿着 surface 注入
+	 * 口径坐标（ti3 set_cursor_rectangle、HARD_CAPTURE 虚拟光标——都是客户端
+	 * 逻辑 px）要回到渲染平面像素的，必须走本函数而不是"减 geomOff"旧版：
+	 * v1.5.5 把正变换除以了 inputScale（缺陷 3），逆链漏改即 scale≠1 时锚定与
+	 * 命中/注入按 k 倍分叉。
+	 */
+	public static double toGeometry(double rel, double geomOff, double subpos, double scale) {
+		return rel * safeScale(scale) + subpos - geomOff;
+	}
+
+	/**
 	 * 注入坐标是否落在该 surface 内（帧 A 命中判据，逻辑 px 口径）：
 	 * 命中边界必须用 surface 的<b>逻辑</b>尺寸（buffer 物理 px / inputScale），
 	 * 直接拿 width()（物理）在 scale≠1 时会把命中域放大 k 倍——缺陷 3 的另一半。

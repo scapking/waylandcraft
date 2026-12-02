@@ -192,14 +192,20 @@ public final class ImeCandidateLayout {
 	}
 
 	/**
-	 * surface 局部像素 → 窗口平面局部像素。
-	 * 逆 {@code WindowDisplay.intersect} 的正变换
-	 * （localCoords = geometryLocal + (geometry.x, geometry.y)，再减 surface.xSubpos/ySubpos）。
-	 * HARD_CAPTURE 的虚拟光标（surface 局部）用它换算到候选矩形同一空间。
+	 * surface 注入坐标（客户端逻辑 px）→ 窗口平面局部像素（帧 A，渲染 px）。
+	 * 与命中/注入正变换严格互逆（v1.6.1 修复）：WindowDisplay 命中链自 v1.5.5
+	 * 起为 {@code rel = (geometryLocal + geomOff − subpos)/inputScale}
+	 * （WindowAimMap.fromGeometry），本函数即其逆——经
+	 * {@code WindowAimMap.toGeometry}：{@code g = rel·scale + subpos − geomOff}。
+	 * scale=1 时与 v1.5.3 逐值一致。HARD_CAPTURE 的虚拟光标（注入 px）用它
+	 * 换算到候选矩形同一空间。
 	 */
 	public static double[] surfaceLocalToPlaneLocal(double sx, double sy,
-			double xSubpos, double ySubpos, int geometryX, int geometryY) {
-		return new double[] { sx + xSubpos - geometryX, sy + ySubpos - geometryY };
+			double xSubpos, double ySubpos, int geometryX, int geometryY, double scale) {
+		return new double[] {
+				dev.evvie.waylandcraft.WindowAimMap.toGeometry(sx, geometryX, xSubpos, scale),
+				dev.evvie.waylandcraft.WindowAimMap.toGeometry(sy, geometryY, ySubpos, scale)
+		};
 	}
 
 	/**

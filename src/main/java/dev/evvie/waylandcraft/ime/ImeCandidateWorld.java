@@ -4,6 +4,7 @@ import org.jetbrains.annotations.Nullable;
 
 import com.mojang.blaze3d.vertex.PoseStack;
 
+import dev.evvie.waylandcraft.WindowAimMap;
 import dev.evvie.waylandcraft.WindowDisplay;
 import dev.evvie.waylandcraft.WaylandCraft;
 import dev.evvie.waylandcraft.WaylandCraft.KeyboardCaptureMode;
@@ -43,9 +44,13 @@ import net.minecraft.world.phys.Vec3;
  *                                    └→ handleClick/handleScroll 命中 → ime_popup_click/axis
  * </pre>
  *
- * 坐标链（锚定）：cursor rect 是聚焦应用 **surface 像素**；平面上
- * geometryLocal = surfaceLocal − (geometry.x, geometry.y)（WindowDisplay.intersect
- * 正变换的逆）。无 rect（null 或 0x0）回退窗口 quad 底部中央。候选窗尺寸按
+ * 坐标链（锚定）：cursor rect 是聚焦应用 **surface 注入坐标**（逻辑 px）；平面上
+ * geometryLocal = rel·inputScale + subpos − (geometry.x, geometry.y)
+ * （v1.6.1 修复：WindowAimMap.toGeometry，与 v1.5.5 起含 /inputScale 的
+ * intersect 正变换严格互逆；旧版漏乘 scale 即候选锚定与命中/注入的分叉点）。
+ * 曲面（v1.6）激活时弧中心钉在原平面、u 线性于弧长，平面局部系即弧展开系——
+ * 候选窗继续锚在该中心局部系（渲染/命中同用 d.getPlane()，与候选 quad 共面）。
+ * 无 rect（null 或 0x0）回退窗口 quad 底部中央。候选窗尺寸按
  * 帧像素 1:1 映射窗口像素，世界尺寸随窗口 pixelScale/viewScale 联动。
  *
  * 命中：候选 quad 与窗口 quad 共面（沿窗口法线向相机抬 LIFT_BLOCKS 防 z-fight），
@@ -132,9 +137,18 @@ public final class ImeCandidateWorld {
 		SurfaceGeometry g = t.window.geometry;
 		Rect cursor = null;
 		if(a != null && a.length == 4 && (a[2] > 0 || a[3] > 0)) {
-			// cursor rect 相对聚焦 surface 原点；平面局部 = 减 geometry 偏移
-			// （WindowDisplay.intersect 正变换 geometryLocal+geometry 的逆）。
-			cursor = new Rect(a[0] - g.x(), a[1] - g.y(), a[2], a[3]);
+			// v1.6.1 修复：ti3 光标矩形是聚焦 surface 的**注入坐标**（客户端逻辑 px，
+			// zwp_text_input_v3 以 surface 坐标空间约定）。平面局部必须走命中/注入
+			// 同一管线的严格逆变换 WindowAimMap.toGeometry（×inputScale、加 subpos、
+			// 减 geometry 偏移）——v1.5.5 把正变换除以了 scale（缺陷 3），这里漏改的
+			// "只减 geometry"旧式在 scale≠1 时让候选锚定与画面/注入按 k 倍分叉。
+			// surface 归属按既有约定取根面（root subpos=0）；scale=1 与 v1.5.3 逐值一致。
+			double k = planeScaleOf(t);
+			cursor = new Rect(
+					(int) Math.floor(WindowAimMap.toGeometry(a[0], g.x(), 0, k)),
+					(int) Math.floor(WindowAimMap.toGeometry(a[1], g.y(), 0, k)),
+					(int) Math.round(a[2] * k),
+					(int) Math.round(a[3] * k));
 		}
 		Rect r = ImeCandidateLayout.positionWorldPopup(cursor, g.width(), g.height(),
 				f.width(), f.height(), GAP_PX);
@@ -274,8 +288,11 @@ public final class ImeCandidateWorld {
 			WLCSurface s = wlc.pointerCapture.surface;
 			if(s == null || wlc.windowOfSurface(s) != d.window) return null;
 			SurfaceGeometry g = d.window.geometry;
+			// v1.6.1：pointerCapture.x/y 是注入（逻辑）px（v1.5.5 起钳制/注入同口径），
+			// 回平面必须经同一逆变换 ×inputScale——与 surfaceLocalToPlaneLocal 合同一致。
 			return ImeCandidateLayout.surfaceLocalToPlaneLocal(
-					wlc.pointerCapture.x, wlc.pointerCapture.y, s.xSubpos, s.ySubpos, g.x(), g.y());
+					wlc.pointerCapture.x, wlc.pointerCapture.y, s.xSubpos, s.ySubpos, g.x(), g.y(),
+					s.inputScale());
 		}
 		Minecraft mc = Minecraft.getInstance();
 		if(mc.gameRenderer == null) return null;
@@ -288,6 +305,16 @@ public final class ImeCandidateWorld {
 	}
 
 	// ══════════════════════════════ 观测 / 诊断 ══════════════════════════════
+
+	/**
+	 * 目标窗口根 surface 的注入换算因子（WLCSurface.inputScale：整数 buffer_scale
+	 * 应用=k，viewporter/常态=1）。ti3 光标矩形按根面归属换算（既有约定：候选
+	 * rect 相对于窗口根面原点）；树未建立时按 1（= v1.5.3 行为）。
+	 */
+	private static double planeScaleOf(WindowDisplay d) {
+		WLCSurface root = d.window.getSurfaceTree();
+		return root != null ? root.inputScale() : 1.0;
+	}
 
 	/** 诊断窗口名（WLCToplevel 走既有 getWindowName，其余回退类标识）。 */
 	private static String windowTitle(WLCAbstractWindow w) {

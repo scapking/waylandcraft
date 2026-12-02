@@ -39,6 +39,7 @@ import dev.evvie.waylandcraft.item.WindowHandle;
 import dev.evvie.waylandcraft.item.WindowItem;
 import dev.evvie.waylandcraft.item.WindowItemManager;
 import dev.evvie.waylandcraft.render.RenderUtils;
+import dev.evvie.waylandcraft.render.WindowSurfaceGeometry;
 import dev.evvie.waylandcraft.render.WindowInHandRenderer;
 import dev.evvie.waylandcraft.render.WindowInItemFrameRenderer;
 import dev.evvie.waylandcraft.render.model.WindowItemModel;
@@ -811,6 +812,48 @@ public class WaylandCraft implements ClientModInitializer {
 		return d != null && d.isValid() ? d : null;
 	}
 
+	// ═══ v1.6.1 曲面归属（用户报障#4：同一时刻仅核心窗口呈曲面）═══
+
+	/**
+	 * 本地曲面归属窗（选择次序见 WindowSurfaceGeometry.selectCurvedCore）：
+	 * 键盘捕获目标（绑定态下最近焦点窗）→ hover 焦点窗 → 布局序号 1（主窗，
+	 * layoutAltIndex 最小；未分配 -1 排最后）。纯本端视图判定，不进协议。
+	 */
+	public @Nullable WindowDisplay curvedCoreLocal() {
+		WindowDisplay capture = null;
+		if(keyboardCaptureMode != KeyboardCaptureMode.NONE) {
+			WLCToplevel t = lastFocusedToplevel;
+			if(t != null) capture = getDisplay(t);
+		}
+		DisplayHitResult h = hoveredDisplay;
+		WindowDisplay hover = h != null && h.dist >= 0 ? h.target : null;
+		List<WindowDisplay> layout = new ArrayList<>(displays);
+		layout.sort(java.util.Comparator.comparingInt(
+				(WindowDisplay d) -> d.layoutAltIndex >= 0 ? d.layoutAltIndex : Integer.MAX_VALUE));
+		return WindowSurfaceGeometry.selectCurvedCore(capture, hover, layout);
+	}
+
+	/** 观众侧曲面归属窗：共享键盘捕获目标 → hover 共享窗 → 列表首位（序号 1）。 */
+	public @Nullable SharedWindowDisplay curvedCoreShared() {
+		return WindowSurfaceGeometry.selectCurvedCore(sharedKeyboardCapture, hoveredSharedDisplay,
+				new ArrayList<>(sharedDisplays));
+	}
+
+	/**
+	 * 本地窗口曲面角门：核心窗取 settings 角，**其余一律 0**——非核心窗逐值走
+	 * 平面渲染/命中路径（红线：曲面归属是唯一差异，flat 分支代码不动）。
+	 */
+	public double screenCurveAngleFor(@Nullable WindowDisplay d) {
+		if(d == null || d != curvedCoreLocal()) return 0.0;
+		return RenderUtils.currentScreenCurveAngle();
+	}
+
+	/** 观众侧共享窗口曲面角门（语义同 screenCurveAngleFor，按本端共享焦点判定）。 */
+	public double sharedCurveAngleFor(@Nullable SharedWindowDisplay d) {
+		if(d == null || d != curvedCoreShared()) return 0.0;
+		return RenderUtils.currentScreenCurveAngle();
+	}
+
 	/**
 	 * surface 所属的窗口对象（沿 surface 树上溯到根，再匹配各 display 的树根）。
 	 * HARD_CAPTURE 候选窗命中判定用：虚拟光标在 surface 局部，需知道它属于
@@ -1192,9 +1235,16 @@ public class WaylandCraft implements ClientModInitializer {
 	}
 	
 	private void onClientDisconnect(ClientPacketListener listener, Minecraft minecraft) {
+		// v1.6.1（退出加固 a）：全链分阶段 INFO——S2/S3 均"无栈无 hs_err"即死，
+		// 此前日志到中段就断，无法判断死亡发生在哪一级 teardown。stage 编号与
+		// 依赖顺序的文档见 ShutdownTrace；重复断线重连行重复出现属预期。
+		dev.evvie.waylandcraft.utils.ShutdownTrace.stage(10, "onClientDisconnect 进入 listener="
+				+ (listener == null ? "null" : listener.getClass().getSimpleName())
+				+ " displays=" + displays.size());
 		// ⑩ 摆位记忆落盘必须在 displays.clear() 之前（位置数据就存在 display 上）
 		saveAllLocalPlacements();
 		displays.clear();
+		dev.evvie.waylandcraft.utils.ShutdownTrace.stage(11, "摆位已落盘、本地 displays 已清");
 		// P1-2：断线必须彻底退出键盘/指针捕获。旧实现只清 displays——
 		// keyboardCaptureMode/sharedKeyboardCapture/sharedPointerCapture/hovered* 全部残留，
 		// 回到标题界面后按键仍被捕获分支吞掉（角色失控、WASD 失灵），且交互事件
@@ -1202,6 +1252,8 @@ public class WaylandCraft implements ClientModInitializer {
 		// releaseAllForwardedKeys（补发 release，防远端卡键）→ 清空 mode/shared* 绑定字段
 		// → deactivateKeyboard + disablePointerCapture。sendInteraction 在无连接时
 		// 为安全 no-op（见 SharedWindowClientHandler.sendInteraction 的连接守卫）。
+		// 顺序（v1.6.1 审计）：解绑必须在 onSessionEnd 杀应用树之前——releaseAllForwardedKeys
+		// 把仍按住的键回发给目标窗口，窗口进程还活着才有意义。
 		disableKeyboardCapture();
 		hoveredDisplay = null;
 		hoveredSharedDisplay = null;
@@ -1214,10 +1266,12 @@ public class WaylandCraft implements ClientModInitializer {
 		// 清掉仅对当前连接有效的运行期状态（隐藏集合/直显覆盖按服重建）
 		localHiddenHandles.clear();
 		localDisplayOverride = false;
+		dev.evvie.waylandcraft.utils.ShutdownTrace.stage(12, "键盘/指针捕获已解除，hover/焦点/物品栏缓存已清");
 		// fix/app-launcher-lifecycle：断开即本会话结束——主动终止本会话 spawn 的
 		// 全部应用进程树（SIGTERM→限时→SIGKILL），从源头杜绝跨会话孤儿吞掉下次启动。
 		// 非阻塞：升级 kill 在 native 后台线程，不拖断线收尾。
 		appLifecycle.onSessionEnd();
+		dev.evvie.waylandcraft.utils.ShutdownTrace.stage(13, "收养应用树终止已请求（native 后台执行，SIGTERM→限时→SIGKILL）");
 	}
 	
 	@Nullable
@@ -1800,11 +1854,12 @@ public class WaylandCraft implements ClientModInitializer {
 						WLCSurface s = hoveredDisplay.surface;
 						WaylandCraftCommon.LOGGER.info(String.format(
 									// v1.6：curve=θ 标注本击是否经曲面弧还原（θ=0 直屏），
-									// 真机量化曲面命中→注入偏差用。
+									// 真机量化曲面命中→注入偏差用。v1.6.1：读该窗实际
+									// 生效角（非归属窗恒 0），与 intersect 判定一致。
 									"[wlcraft][aimmap] press: geo=(%.1f,%.1f) surf=%dx%d sub=(%d,%d) k=%d curve=%.0f° → px=(%.1f,%.1f)",
 									hoveredDisplay.geometryLocal.x(), hoveredDisplay.geometryLocal.y(),
 									s.width(), s.height(), s.xSubpos, s.ySubpos, s.bufferScale(),
-									RenderUtils.currentScreenCurveAngle(),
+									hoveredDisplay.target.curveAngle(),
 									hoveredDisplay.surfaceLocalRelative.x, hoveredDisplay.surfaceLocalRelative.y));
 					}
 					bridge.sendMotionRefocus(hoveredDisplay.surface,

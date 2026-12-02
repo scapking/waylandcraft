@@ -267,18 +267,36 @@ public class SharedWindowClientHandler {
 			});
 		});
 		
-		// 处理客户端断开：清空渲染器的待解码队列、解码线程池与纹理（避免资源泄漏）
+		// 处理客户端断开：清空渲染器的待解码队列、解码线程池与纹理（避免资源泄漏）。
+		// v1.6.1（退出加固 a）：两段式 + [shutdown] stage 留痕——状态段（流/结果队列/
+		// 解码池带超时 join）在网络线程立即做（幂等，杜绝 cleared 后仍有帧入队）；
+		// GL 纹理与 OpenAL 统一投递渲染线程释放（旧实现纹理 release 直接在网络线程
+		// 跑，与渲染线程在提交 draw 构成释放后使用——S3 死在 cleared 之后无栈，
+		// 该窗口首要嫌疑）。任务若因进程退出未能执行：泄漏随进程消亡，可接受。
 		ClientPlayConnectionEvents.DISCONNECT.register((handler, client) -> {
 			WaylandCraft wlc = WaylandCraft.instance;
 			if(wlc != null) {
+				dev.evvie.waylandcraft.utils.ShutdownTrace.stage(20, "观众侧 DISCONNECT 进入（网络线程）");
 				if(wlc.remoteWindowRenderer != null) {
-					wlc.remoteWindowRenderer.clear();
+					wlc.remoteWindowRenderer.clearState();
 				}
 				pendingAudio.clear(); // ⑦ 断线清空暂存音频
-				if(wlc.audioPlaybackManager != null) {
-					// OpenAL 必须在主线程释放
-					client.execute(() -> wlc.audioPlaybackManager.closeAll());
-				}
+				remoteWindows.clear();
+				dev.evvie.waylandcraft.utils.ShutdownTrace.stage(21, "暂存音频/远程窗口表已清，纹理+OpenAL 释放已投递渲染线程");
+				client.execute(() -> {
+					// OpenAL 与 DynamicTexture 必须在主线程释放
+					if(wlc.remoteWindowRenderer != null) {
+						wlc.remoteWindowRenderer.releaseTextures();
+					}
+					if(wlc.audioPlaybackManager != null) {
+						wlc.audioPlaybackManager.closeAll();
+					}
+					// remoteWindows 已清 → 重建共享显示表为**空**（渲染线程做，与
+					// sharedDisplays 的既有单线程契约一致）：不留"纹理已释放还能
+					// hover/曲面归属"的幽灵显示。
+					updateSharedDisplays();
+					dev.evvie.waylandcraft.utils.ShutdownTrace.stage(22, "观众侧 OpenAL 播放流已全部释放、共享显示表已重建为空（主线程）");
+				});
 			}
 		});
 		

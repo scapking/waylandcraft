@@ -244,6 +244,16 @@ public class SharedWindowDisplay {
 	}
 	
 	/**
+	 * 本共享窗当前曲面角（v1.6.1 报障#4）：观众侧曲面归属窗（本端
+	 * 共享键盘捕获→hover→列表首位）=settings 角，其余=0——非归属窗逐值
+	 * 等价平面路径（红线），且与 render 同读一个门（画面与命中不分叉）。
+	 */
+	private double curveAngle() {
+		WaylandCraft w = WaylandCraft.instance;
+		return w != null ? w.sharedCurveAngleFor(this) : 0.0;
+	}
+
+	/**
 	 * 射线检测：返回窗口内像素坐标（相对窗口左上角，含 xoff/yoff 修正）与距离。
 	 * 与本地 WindowDisplay.intersect 一致：只命中正面（dist>=0 由 WorldPlane 处理），
 	 * 且落在 framebuffer 范围内才算命中。
@@ -253,7 +263,7 @@ public class SharedWindowDisplay {
 		// u·width 还原帧 B 图像像素——payload 口径不变，owner 端仍走
 		// WindowAimMap.fromImage（曲面是纯视图变换，注入链零改动）。
 		// 弧外（角度/高度带界）与平面越界返回 null 语义一致。
-		double curveAngle = RenderUtils.currentScreenCurveAngle();
+		double curveAngle = curveAngle();
 		if(curveAngle > 0 && width > 0 && height > 0) {
 			Vec3 localX = localX();
 			Vec3 localY = localY();
@@ -416,7 +426,8 @@ public class SharedWindowDisplay {
 		// v1.6 曲面/直屏：观众各自 /wl screen 各自生效——纯客户端视图变换，
 		// 不进协议、不影响 owner 注入坐标（payload 仍是帧 B 像素）。
 		// 0° 走原四边形路径逐值不变；>0° 边缘向观看者包绕（IMAX 内凹弧）。
-		double curveAngle = RenderUtils.currentScreenCurveAngle();
+		// v1.6.1（报障#4）：仅观众侧曲面归属窗取角，其余恒 0（flat 红线）。
+		double curveAngle = curveAngle();
 		if(curveAngle > 0) {
 			Vec3 center = bufOffset.add(localX.scale(renderWidth / 2.0)).add(localY.scale(renderHeight / 2.0));
 			// 使用V-flip版本的渲染管线（远程纹理是top-down的，需要翻转V坐标）
