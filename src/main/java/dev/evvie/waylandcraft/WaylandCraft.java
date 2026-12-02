@@ -38,6 +38,7 @@ import dev.evvie.waylandcraft.placement.WindowPlacementMemory;
 import dev.evvie.waylandcraft.item.WindowHandle;
 import dev.evvie.waylandcraft.item.WindowItem;
 import dev.evvie.waylandcraft.item.WindowItemManager;
+import dev.evvie.waylandcraft.render.RenderUtils;
 import dev.evvie.waylandcraft.render.WindowInHandRenderer;
 import dev.evvie.waylandcraft.render.WindowInItemFrameRenderer;
 import dev.evvie.waylandcraft.render.model.WindowItemModel;
@@ -1798,10 +1799,13 @@ public class WaylandCraft implements ClientModInitializer {
 					if(dev.evvie.waylandcraft.utils.WcLogging.verbose()) {
 						WLCSurface s = hoveredDisplay.surface;
 						WaylandCraftCommon.LOGGER.info(String.format(
-								"[wlcraft][aimmap] press: geo=(%.1f,%.1f) surf=%dx%d sub=(%d,%d) k=%d → px=(%.1f,%.1f)",
-								hoveredDisplay.geometryLocal.x(), hoveredDisplay.geometryLocal.y(),
-								s.width(), s.height(), s.xSubpos, s.ySubpos, s.bufferScale(),
-								hoveredDisplay.surfaceLocalRelative.x, hoveredDisplay.surfaceLocalRelative.y));
+									// v1.6：curve=θ 标注本击是否经曲面弧还原（θ=0 直屏），
+									// 真机量化曲面命中→注入偏差用。
+									"[wlcraft][aimmap] press: geo=(%.1f,%.1f) surf=%dx%d sub=(%d,%d) k=%d curve=%.0f° → px=(%.1f,%.1f)",
+									hoveredDisplay.geometryLocal.x(), hoveredDisplay.geometryLocal.y(),
+									s.width(), s.height(), s.xSubpos, s.ySubpos, s.bufferScale(),
+									RenderUtils.currentScreenCurveAngle(),
+									hoveredDisplay.surfaceLocalRelative.x, hoveredDisplay.surfaceLocalRelative.y));
 					}
 					bridge.sendMotionRefocus(hoveredDisplay.surface,
 							hoveredDisplay.surfaceLocalRelative.x, hoveredDisplay.surfaceLocalRelative.y);

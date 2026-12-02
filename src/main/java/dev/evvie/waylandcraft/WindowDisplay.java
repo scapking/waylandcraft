@@ -12,6 +12,7 @@ import dev.evvie.waylandcraft.bridge.WLCToplevel;
 import dev.evvie.waylandcraft.grabs.MoveGrab;
 import dev.evvie.waylandcraft.math.WorldPlane;
 import dev.evvie.waylandcraft.render.RenderUtils;
+import dev.evvie.waylandcraft.render.WindowSurfaceGeometry;
 import dev.evvie.waylandcraft.utils.WaylandCraftUtils;
 import net.fabricmc.fabric.api.client.rendering.v1.level.LevelRenderContext;
 import net.minecraft.client.Camera;
@@ -164,7 +165,17 @@ public class WindowDisplay {
 		PoseStack poseStack = ctx.poseStack();
 		poseStack.pushPose();
 		poseStack.translate(originRel.x, originRel.y, originRel.z);
-		RenderUtils.renderFramebuffer(window.framebuffer, poseStack, ctx.submitNodeCollector(), true, tl, bl, br, tr);
+		// v1.6 曲面/直屏：角度>0 时以 quad 中心为锚把表面弯成竖直圆柱内凹弧
+		// （边缘向观看者包绕，IMAX 式）；0 走原四边形路径，逐值不变。
+		double curveAngle = RenderUtils.currentScreenCurveAngle();
+		if(curveAngle > 0 && bufWidth > 0 && bufHeight > 0) {
+			Vec3 center = bufOffset.add(localX.scale(bufWidth / 2.0)).add(localY.scale(bufHeight / 2.0));
+			RenderUtils.renderFramebufferCurved(window.framebuffer, poseStack, ctx.submitNodeCollector(), true,
+					center, normal(), down(), localX.scale(bufWidth).length(), localY.scale(bufHeight).length(), curveAngle);
+		}
+		else {
+			RenderUtils.renderFramebuffer(window.framebuffer, poseStack, ctx.submitNodeCollector(), true, tl, bl, br, tr);
+		}
 		poseStack.popPose();
 	}
 	
@@ -180,17 +191,57 @@ public class WindowDisplay {
 	 * `dir` must be normalized.
 	 */
 	public @Nullable DisplayHitResult intersect(Vec3 pos, Vec3 dir) {
+		// v1.6 曲面：命中只替换「射线→平面局部坐标」一步（hitArc 的 u 还原
+		// u·width 等价平面坐标），geometryLocal→surface 行走/subpos/注入链
+		// 零改动。弧未命中（角度带/高度带外、无缓冲）回落原平面路径——保留
+		// 「命中平面但未命中 surface」的 miss 结果语义，snap/resize 链不断。
+		double curveAngle = RenderUtils.currentScreenCurveAngle();
+		if(curveAngle > 0) {
+			DisplayHitResult curved = intersectCurved(pos, dir, curveAngle);
+			if(curved != null) return curved;
+		}
+
 		WorldPlane.Intersection intersection = getPlane().intersect(pos, dir);
 		if(intersection == null) return null;
-		
-		Vec3 hitPos = intersection.world();
-		Vec3 geometryLocal = intersection.local();
-		
+		return hitResult(intersection.world(), intersection.local(), intersection.dist());
+	}
+
+	/**
+	 * 曲面命中：射线∩竖直圆柱弧（与 render 的 quad 带同锚同尺寸），把命中
+	 * 还原成平面等价 geometryLocal 后走同一条 surface 链。窗口无有效
+	 * framebuffer（未渲染弧面）时返回 null 交给平面路径。
+	 */
+	private @Nullable DisplayHitResult intersectCurved(Vec3 pos, Vec3 dir, double curveAngle) {
+		if(window.framebuffer == null || !window.framebuffer.isValid()) return null;
+		int xoff = window.framebuffer.getXOff();
+		int yoff = window.framebuffer.getYOff();
+		int bufWidth = window.framebuffer.getWidth();
+		int bufHeight = window.framebuffer.getHeight();
+		if(bufWidth <= 0 || bufHeight <= 0) return null;
+
+		Vec3 localX = localX();
+		Vec3 localY = localY();
+		// 弧面帧与渲染 quad 完全一致：origin + bufOffset 起、buf 尺寸铺展
+		Vec3 bufOffset = localX.scale(-xoff - window.geometry.x()).add(localY.scale(-yoff - window.geometry.y()));
+		Vec3 center = origin().add(bufOffset).add(localX.scale(bufWidth / 2.0)).add(localY.scale(bufHeight / 2.0));
+		WindowSurfaceGeometry.ArcHit arc = WindowSurfaceGeometry.hitArc(pos, dir, center, normal(), down(),
+				localX.scale(bufWidth).length(), localY.scale(bufHeight).length(), curveAngle);
+		if(arc == null) return null;
+
+		// 平面等价还原：图像像素 q = u·bufWidth（u 线性于弧长）；帧 A/B 关系
+		// q = g + geomOff + fbOff（WindowAimMap）→ g = q − geomOff − fbOff。
+		Vec3 geometryLocal = new Vec3(
+				arc.u() * bufWidth - window.geometry.x() - xoff,
+				arc.v() * bufHeight - window.geometry.y() - yoff,
+				arc.world().subtract(origin()).dot(normal()));
+		return hitResult(arc.world(), geometryLocal, arc.dist());
+	}
+
+	/** 平面等价局部坐标 → surface 行走/注入换算（本地 flat 与 curved 共用）。 */
+	private DisplayHitResult hitResult(Vec3 hitPos, Vec3 geometryLocal, double dist) {
 		// Change from relative to geometry origin (our plane local) to surface-local coords
 		Vec3 localCoords = geometryLocal.add(window.geometry.x(), window.geometry.y(), 0);
-		
-		double dist = intersection.dist();
-		
+
 		WLCSurface hitSurface = null;
 		Vec3 localCoordsRelative = null;
 

@@ -249,6 +249,22 @@ public class SharedWindowDisplay {
 	 * 且落在 framebuffer 范围内才算命中。
 	 */
 	public @Nullable SharedHit intersect(Vec3 pos, Vec3 dir) {
+		// v1.6 曲面：射线∩观众侧的弧面（与 render 的 quad 带同帧），命中以
+		// u·width 还原帧 B 图像像素——payload 口径不变，owner 端仍走
+		// WindowAimMap.fromImage（曲面是纯视图变换，注入链零改动）。
+		// 弧外（角度/高度带界）与平面越界返回 null 语义一致。
+		double curveAngle = RenderUtils.currentScreenCurveAngle();
+		if(curveAngle > 0 && width > 0 && height > 0) {
+			Vec3 localX = localX();
+			Vec3 localY = localY();
+			Vec3 bufOffset = localX.scale(-xoff).add(localY.scale(-yoff));
+			Vec3 center = origin().add(bufOffset).add(localX.scale(width / 2.0)).add(localY.scale(height / 2.0));
+			WindowSurfaceGeometry.ArcHit arc = WindowSurfaceGeometry.hitArc(pos, dir, center, normal, down,
+					localX.scale(width).length(), localY.scale(height).length(), curveAngle);
+			if(arc == null) return null;
+			return new SharedHit(this, arc.u() * width, arc.v() * height, arc.dist());
+		}
+
 		WorldPlane.Intersection inter = getPlane().intersect(pos, dir);
 		if(inter == null) return null;
 		
@@ -397,8 +413,20 @@ public class SharedWindowDisplay {
 		PoseStack poseStack = ctx.poseStack();
 		poseStack.pushPose();
 		poseStack.translate(originRel.x, originRel.y, originRel.z);
-		// 使用V-flip版本的渲染管线（远程纹理是top-down的，需要翻转V坐标）
-		RenderUtils.renderRemoteFramebufferTexture(textureLocation, poseStack, ctx.submitNodeCollector(), true, tl, bl, br, tr);
+		// v1.6 曲面/直屏：观众各自 /wl screen 各自生效——纯客户端视图变换，
+		// 不进协议、不影响 owner 注入坐标（payload 仍是帧 B 像素）。
+		// 0° 走原四边形路径逐值不变；>0° 边缘向观看者包绕（IMAX 内凹弧）。
+		double curveAngle = RenderUtils.currentScreenCurveAngle();
+		if(curveAngle > 0) {
+			Vec3 center = bufOffset.add(localX.scale(renderWidth / 2.0)).add(localY.scale(renderHeight / 2.0));
+			// 使用V-flip版本的渲染管线（远程纹理是top-down的，需要翻转V坐标）
+			RenderUtils.renderRemoteFramebufferTextureCurved(textureLocation, poseStack, ctx.submitNodeCollector(), true,
+					center, normal, down, localX.scale(renderWidth).length(), localY.scale(renderHeight).length(), curveAngle);
+		}
+		else {
+			// 使用V-flip版本的渲染管线（远程纹理是top-down的，需要翻转V坐标）
+			RenderUtils.renderRemoteFramebufferTexture(textureLocation, poseStack, ctx.submitNodeCollector(), true, tl, bl, br, tr);
+		}
 		poseStack.popPose();
 	}
 	

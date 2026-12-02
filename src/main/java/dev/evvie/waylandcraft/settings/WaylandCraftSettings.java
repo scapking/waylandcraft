@@ -107,6 +107,16 @@ public class WaylandCraftSettings {
 	 * 的发灰压暗）；off=完全不干预。见 render.ShaderCompatPolicy。
 	 */
 	String shaderCompat = "auto";
+
+	/* ---- v1.6 曲面/直屏（screenCurveAngle）---- */
+	/**
+	 * 曲面角（度）：0=直屏（默认）。窗口（本地与共享）以弧角=本值的竖直圆柱
+	 * 弧内凹呈现——边缘向观看者包绕（影院 IMAX 式），大屏内容不需转头即可
+	 * 覆盖周边视角。纯客户端视图状态：不进网络协议、不影响共享对端与注入
+	 * 坐标（观众各自 /wl screen 各自生效）。几何/命中还原见
+	 * render.WindowSurfaceGeometry；范围校验与持久化入口见 /wl screen。
+	 */
+	double screenCurveAngle = 0.0;
 	/**
 	 * 按服务器记忆显示档：serverKey → auto|items|display。
 	 * 用户在可信服选一次 items 后该服默认（/wl localitems 在世界内设置时写入）。
@@ -157,6 +167,7 @@ public class WaylandCraftSettings {
 	public static final String VERBOSE_LOGGING = "verboseLogging";
 	public static final String LOCAL_ITEMS = "localItems";
 	public static final String SHADER_COMPAT = "shaderCompat";
+	public static final String SCREEN_CURVE_ANGLE = "screenCurveAngle";
 	
 	/* This is where the getters go */
 	
@@ -270,6 +281,10 @@ public class WaylandCraftSettings {
 
 	public String getShaderCompat() {
 		return shaderCompat;
+	}
+
+	public double getScreenCurveAngle() {
+		return screenCurveAngle;
 	}
 
 	// 以下三个容器字段由 WindowPlacementMemory 纯函数读写（编码/键派生规则见该类），

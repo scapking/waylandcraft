@@ -76,7 +76,12 @@ public class AudioCaptureManager {
 
 	// native 捕获模式（audio_capture.rs 状态 JSON 透出；watchdog 会动态改）：
 	// mode = per-app | waiting | monitor-fallback（仅手动通道） | none，
-	// per-app 时显示选中的 node.name；waiting 时显示最近候选扫描摘要
+	// per-app 时显示选中的 node.name；waiting 时显示最近候选扫描摘要。
+	// 状态 JSON 的 bind_level = exact|client|tree|name|appname（native 五级
+	// 证据分级，appname 为 v1.5.6 新增最弱级：application.process.binary
+	// 缺席时 application.name 整 token 覆盖 comm，绑定时 native 打
+	// "weak-evidence appname" 留痕）；link_method = null(target.object)
+	// | pw-link。两者随 native JSON 原样透出在下方 "native:" 行。
 	private volatile String nativeMode = "none";
 	private volatile int nativeTargetNode = 0;
 	private volatile String nativeTargetName = "";
