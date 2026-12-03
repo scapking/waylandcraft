@@ -263,14 +263,19 @@ public class SharedWindowDisplay {
 		// u·width 还原帧 B 图像像素——payload 口径不变，owner 端仍走
 		// WindowAimMap.fromImage（曲面是纯视图变换，注入链零改动）。
 		// 弧外（角度/高度带界）与平面越界返回 null 语义一致。
+		// v1.6.3：弧锚与 render 同式 equidistantAnchor 矢高后移（渲染/命中同弧，
+		// 刚体平移不改 u/v 还原数学）。
 		double curveAngle = curveAngle();
 		if(curveAngle > 0 && width > 0 && height > 0) {
 			Vec3 localX = localX();
 			Vec3 localY = localY();
 			Vec3 bufOffset = localX.scale(-xoff).add(localY.scale(-yoff));
-			Vec3 center = origin().add(bufOffset).add(localX.scale(width / 2.0)).add(localY.scale(height / 2.0));
+			double widthWorld = localX.scale(width).length();
+			Vec3 center = WindowSurfaceGeometry.equidistantAnchor(
+					origin().add(bufOffset).add(localX.scale(width / 2.0)).add(localY.scale(height / 2.0)),
+					normal, widthWorld, curveAngle);
 			WindowSurfaceGeometry.ArcHit arc = WindowSurfaceGeometry.hitArc(pos, dir, center, normal, down,
-					localX.scale(width).length(), localY.scale(height).length(), curveAngle);
+					widthWorld, localY.scale(height).length(), curveAngle);
 			if(arc == null) return null;
 			return new SharedHit(this, arc.u() * width, arc.v() * height, arc.dist());
 		}
@@ -425,14 +430,21 @@ public class SharedWindowDisplay {
 		poseStack.translate(originRel.x, originRel.y, originRel.z);
 		// v1.6 曲面/直屏：观众各自 /wl screen 各自生效——纯客户端视图变换，
 		// 不进协议、不影响 owner 注入坐标（payload 仍是帧 B 像素）。
-		// 0° 走原四边形路径逐值不变；>0° 边缘向观看者包绕（IMAX 内凹弧）。
+		// 0° 走原四边形路径逐值不变；>0° 内凹弧（IMAX 式）。
 		// v1.6.1（报障#4）：仅观众侧曲面归属窗取角，其余恒 0（flat 红线）。
+		// v1.6.3（曲面显示舒适度）：弧锚与本地 WindowDisplay.arcFrameOriginRelative
+		// 同款门——equidistantAnchor 沿 −normal 矢高后移（边缘钉回原平面位、
+		// 不再前怼放大），intersect 用同一换算保持渲染/命中同弧；后移是刚体
+		// 平移，u 线性于弧长的 payload 口径不变。
 		double curveAngle = curveAngle();
 		if(curveAngle > 0) {
-			Vec3 center = bufOffset.add(localX.scale(renderWidth / 2.0)).add(localY.scale(renderHeight / 2.0));
+			double widthWorld = localX.scale(renderWidth).length();
+			Vec3 center = WindowSurfaceGeometry.equidistantAnchor(
+					bufOffset.add(localX.scale(renderWidth / 2.0)).add(localY.scale(renderHeight / 2.0)),
+					normal, widthWorld, curveAngle);
 			// 使用V-flip版本的渲染管线（远程纹理是top-down的，需要翻转V坐标）
 			RenderUtils.renderRemoteFramebufferTextureCurved(textureLocation, poseStack, ctx.submitNodeCollector(), true,
-					center, normal, down, localX.scale(renderWidth).length(), localY.scale(renderHeight).length(), curveAngle);
+					center, normal, down, widthWorld, localY.scale(renderHeight).length(), curveAngle);
 		}
 		else {
 			// 使用V-flip版本的渲染管线（远程纹理是top-down的，需要翻转V坐标）

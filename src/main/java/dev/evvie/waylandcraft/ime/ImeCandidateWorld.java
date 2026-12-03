@@ -49,8 +49,10 @@ import net.minecraft.world.phys.Vec3;
  * geometryLocal = rel·inputScale + subpos − (geometry.x, geometry.y)
  * （v1.6.1 修复：WindowAimMap.toGeometry，与 v1.5.5 起含 /inputScale 的
  * intersect 正变换严格互逆；旧版漏乘 scale 即候选锚定与命中/注入的分叉点）。
- * 曲面（v1.6）激活时弧中心钉在原平面、u 线性于弧长，平面局部系即弧展开系——
- * 候选窗继续锚在该中心局部系（渲染/命中同用 d.getPlane()，与候选 quad 共面）。
+ * 曲面（v1.6）激活时 u 线性于弧长，平面局部系即弧展开系——候选窗继续锚在该
+ * 展开系；v1.6.3 起弧锚额外做矢高等距后移（ArcFrame.anchored 单点施加，见
+ * WindowSurfaceGeometry），展开系/rect 语义与候选 quad 的 LIFT 相对弧面口径
+ * 均不变（候选贴的是后移后的同一条父弧）。
  * 无 rect（null 或 0x0）回退窗口 quad 底部中央。候选窗尺寸按
  * 帧像素 1:1 映射窗口像素，世界尺寸随窗口 pixelScale/viewScale 联动。
  *

@@ -20,11 +20,26 @@ import net.minecraft.world.phys.Vec3;
  *     远离观看者，反证正方向朝人）。</li>
  *   <li>{@code down}：窗口向下单位向量；{@code right = normal × down}
  *     （与 WindowDisplay.right() 同式）。</li>
- *   <li>{@code center}：窗口面中心世界坐标。弧以中心为锚：中心点保持在原
- *     平面位置，边缘弯向人，竖直方向（沿 down）不弯。</li>
+ *   <li>{@code center}：弧锚。本类的弧公式以 center 为弧顶点（a=0 处深度 0）；
+ *     <b>v1.6.3 起</b>生产调用方交给公式的 center 是经 {@link #equidistantAnchor}
+ *     矢高后移的锚（{@code ArcFrame.anchored} 单点施加）——边缘钉回原平面位、
+ *     中心后撤 s，等距补偿见下节。本类纯函数（quadStrip/hitArc/arcPoint）对
+ *     给定 center 的几何恒等不变，flat 路径 center 恒为原值。</li>
  *   <li>{@code width/height}：<b>世界单位</b>尺寸（= 像素 × pixelScale ×
  *     viewScale），与 localX()/localY() 的尺度口径一致。</li>
  * </ul>
+ *
+ * <h3>v1.6.3 等距补偿（矢高后移，用户报障「曲面显示怪异」根治）</h3>
+ * 中心锚弧（v1.6.0–1.6.2）把边缘卷向观看者：边缘比中心离相机近 s=R(1−cos θ/2)，
+ * 透视放大不均——边缘字变大、向前怼，观感怪异。真实曲面屏的体验基准是弧上
+ * 每点到眼睛近似等距，等效做法是把整段弧沿 −normal（远离观看者）刚性后移
+ * <b>一个矢高 s</b>：边缘恰好回到原平面四边形的深度（不再比直屏更近→不再
+ * 放大），弧上各点对「位于原平面前方 R−s 的轴上位」严格等距（距 ≡ R，同柱
+ * 面几何），竖直方向仍不弯。后移是刚体平移：<b>u 线性于弧长的像素口径、
+ * 命中还原、注入 payload 数学全部不动</b>——射线求交用世界几何，偏移施加
+ * 在世界系锚点上，q = u·W 的展开系换算与矢高无关。θ≤0（flat）偏移恒为 0，
+ * 平面逐值红线不受影响；θ 全域（含 90–120° 大角）公式一致，角度上限防御见
+ * {@link #clampAngle}（≥180° 圆柱自叠无几何意义，120° 为硬界）。
  *
  * <h3>内凹方向（重要，含对设计稿符号的勘误）</h3>
  * 弧上局部角 a∈[−θ/2, θ/2]（θ=angleDeg 化弧度）的点：
@@ -32,13 +47,17 @@ import net.minecraft.world.phys.Vec3;
  *   x(a) = R·sin(a)          沿 right
  *   z(a) = R·(1 − cos(a))    沿 +normal（指向观看者）
  * </pre>
- * 即边缘比中心更<b>近</b>观看者（包绕观看者；圆柱轴在 center + normal·R，
- * 观看者侧）。设计稿写的「沿 −normal 深度」与「边缘向观看者包绕 / 边缘比
- * 中心更近观看者」的意图表述相矛盾——−normal 是远离观看者方向，会做出外凸
- * （反向）弧。本实现按物理意图取 +normal，测试钉死方向
- * （WindowSurfaceGeometryTest：边缘距前方观看者更近）。
- * θ→0 为平面极限：depth≡0、x 线性铺满 width——与现行四边形路径逐值等价
- * （红线测试）；R = width/θ_rad（弧长恒等于内容宽度，纹理不拉伸）。
+ * 即弧上点相对给定 center 向 +normal（观看者侧）包绕；圆柱轴在
+ * center + normal·R（观看者侧）。设计稿写的「沿 −normal 深度」与「边缘向
+ * 观看者包绕 / 边缘比中心更近观看者」的意图表述相矛盾——−normal 是远离
+ * 观看者方向，会做出外凸（反向）弧。本实现按物理意图取 +normal，测试钉死
+ * 方向（WindowSurfaceGeometryTest：同锚系下边缘比中心更近观看者）。
+ * <b>v1.6.3</b>：生产锚经 {@link #equidistantAnchor} 先沿 −normal 后移一个
+ * 矢高再交给上式——公式不变，锚变了：相对<b>原平面位置</b>边缘深度回到 0、
+ * 中心深度 −s（见上节）。「后移方向 = 远离观看者 = 与 LIFT/向相机侧抬升
+ * 相反」由 WindowDisplay 传入的 normal 朝向约定（指向观看者）保证。
+ * θ→0 为平面极限：depth≡0、x 线性铺满 width、矢高 0——与现行四边形路径
+ * 逐值等价（红线测试）；R = width/θ_rad（弧长恒等于内容宽度，纹理不拉伸）。
  *
  * <h3>纹理 u 与命中还原</h3>
  * u 线性于弧长（u = a/θ + 1/2），与图像像素分数 q/W 一致，quad 带按段提交
@@ -70,7 +89,12 @@ public final class WindowSurfaceGeometry {
 	public static final int SEG_OFF_U0 = 12;
 	public static final int SEG_OFF_U1 = 13;
 
-	/** 曲面角上限（度）：CLI/settings 的防御钳制边界。 */
+	/**
+	 * 曲面角硬上限（度）：几何物理边界而非实现偷懒——θ ≥ 180° 时圆柱自叠
+	 * （边缘卷过观看者背后，弧面不再是一张"屏幕"），θ 超过 ~120° 后边缘段
+	 * 法线显著转向外侧、内容背对中心视线，收益转负。0–120° 之间<b>任意角度
+	 * 全可用</b>（段数随角足额加密，等距补偿全角度域成立）。
+	 */
 	public static final double MAX_ANGLE_DEG = 120.0;
 
 	/** 显式 curve 时的最小角（度）；angle=0 即 flat，不受此限。 */
@@ -105,6 +129,34 @@ public final class WindowSurfaceGeometry {
 	public static double clampAngle(double angleDeg) {
 		if(Double.isNaN(angleDeg) || angleDeg <= 0) return 0.0;
 		return Math.min(angleDeg, MAX_ANGLE_DEG);
+	}
+
+	/**
+	 * 矢高（v1.6.3 等距补偿）：s = R·(1 − cos(θ/2))，R = width/θ_rad，
+	 * θ = {@link #clampAngle}(angleDeg) 化弧度（角度上限/NaN 防御复用既有门，
+	 * 与 quadStrip/hitArc 的 R 口径逐值同式）。中心锚弧的边缘比中心近观看者
+	 * 恰好 s——整弧沿 −normal 后移 s 后边缘钉回原平面位（不再放大），弧上各点
+	 * 对「原平面前方 R−s 的轴上位」严格等距。
+	 * angleDeg ≤ 0 / NaN、width ≤ 0 / NaN → 恒 0（flat 红线：零偏移）。
+	 */
+	public static double sagitta(double width, double angleDeg) {
+		double theta = Math.toRadians(clampAngle(angleDeg));
+		if(theta <= 0 || width <= 0 || Double.isNaN(width)) return 0.0;
+		return (width / theta) * (1.0 - Math.cos(theta / 2.0));
+	}
+
+	/**
+	 * 弧锚等距后移（v1.6.3）：把中心锚 center 沿 −normal̂（远离观看者，与
+	 * LIFT/向相机侧抬升相反）刚性平移 {@link #sagitta}。生产代码构造 ArcFrame
+	 * 的<b>唯一</b>入口是 {@link ArcFrame#anchored}（内部调用本函数），渲染/命中/
+	 * 候选/子弧带全部读同一后移后的 center——一处施加、绝不二次施加；
+	 * {@link #quadStrip}/{@link #hitArc}/{@link ArcFrame#arcPoint} 等纯函数对
+	 * 传入 center 恒等，flat 语义（angle ≤ 0）恒零位移、逐值红线不动。
+	 */
+	public static Vec3 equidistantAnchor(Vec3 center, Vec3 normal, double width, double angleDeg) {
+		double s = sagitta(width, angleDeg);
+		if(s == 0.0) return center;
+		return center.subtract(normal.normalize().scale(s));
 	}
 
 	/**
@@ -204,10 +256,27 @@ public final class WindowSurfaceGeometry {
 	 * center/normal/down 为世界坐标（或同一 pose 平移系下的相对坐标——调用方保证
 	 * 与 quadStrip 的传入系一致）；width/height 为**整窗缓冲面**的世界单位尺寸
 	 * （不是候选尺寸：u/v 分数以整窗为分母，候选只是其中一个参数窗口）。
+	 * 规范构造器按给定参数原样持有（不施加任何补偿）；生产代码的原点构造必须走
+	 * {@link #anchored}（矢高等距后移的唯一施加处）。
 	 */
 	public record ArcFrame(Vec3 center, Vec3 normal, Vec3 down, double width, double height, double angleDeg) {
 
-		/** 平移到另一参考系（origin 相对 ↔ 世界绝对换算，尺寸/角度不变）。 */
+		/**
+		 * 生产原点构造入口（v1.6.3）：center 先经 {@link #equidistantAnchor} 沿
+		 * −normal 后移矢高 s，再持有参数——弧整体（含子弧带/候选/命中）从这一处
+		 * 获得等距补偿，后续 {@link #translated}/{@link #arcPoint}/stripWindow
+		 * 只消费已后移的 center，绝不二次施加。angle ≤ 0 时恒零位移（等价规范
+		 * 构造器——flat 调用方本就不构造 ArcFrame，此为防御性恒等）。
+		 */
+		public static ArcFrame anchored(Vec3 center, Vec3 normal, Vec3 down, double width, double height, double angleDeg) {
+			return new ArcFrame(equidistantAnchor(center, normal, width, angleDeg), normal, down, width, height, angleDeg);
+		}
+
+		/**
+		 * 平移到另一参考系（origin 相对 ↔ 世界绝对换算，尺寸/角度不变）。
+		 * 纯平移：center 已含的矢高后移随参照系整体搬移，补偿量不变——
+		 * <b>不得</b>再走 {@link #anchored}（那会二次后移）。
+		 */
 		public ArcFrame translated(Vec3 delta) {
 			return new ArcFrame(center.add(delta), normal, down, width, height, angleDeg);
 		}
@@ -251,6 +320,9 @@ public final class WindowSurfaceGeometry {
 	 * 窄候选（Δu≈0.1、θ=45° → Δθ≈4.5°）自动取小档，不借整窗段数浪费 quad。
 	 * u1 ≤ u0（退化片）→ 0 段（调用方跳过提交）；angleDeg ≤ 0 → flat 退化带
 	 * （几何等价平面矩形，同 arcPoint；渲染调用方在 angle≤0 时本就走原路径）。
+	 * v1.6.3：整段带直接取 {@code frame} 的父弧圆柱——父弧锚在
+	 * {@link ArcFrame#anchored} 已含矢高后移，本函数/arcPoint 只消费参数窗口，
+	 * 不再施加任何偏移（单次施加红线；候选 lift 语义仍相对弧面不变）。
 	 */
 	public static int stripWindow(ArcFrame frame, double u0, double u1, double v0, double v1, double lift, double[] out) {
 		double du = u1 - u0;
@@ -305,6 +377,9 @@ public final class WindowSurfaceGeometry {
 	/**
 	 * 射线 ∩ 圆柱弧（竖直轴）。角度带（|a| ≤ θ/2）或高度带（v∈[0,1]）越界
 	 * 即 miss（返回 null）；两个圆柱解按 t 升序取首个带内命中。
+	 * <b>v1.6.3 红线</b>：矢高补偿只移动调用方给的 center（世界系刚体平移），
+	 * 本函数解算与 u=a/θ+1/2 的"帧像素展开系 u 线性于弧长"口径逐式不动——
+	 * 命中还原 q = u·W 与注入 payload 数学改前改后完全一致。
 	 * angleDeg ≤ 0 → flat 退化：与 WorldPlane(origin=center, localZ=normal)
 	 * 的射线公式逐项同构（p2==0 拒、t&lt;0 拒、p2&gt;0 dist 取负），另按本函数
 	 * 契约补 u/v 矩形界——调用方 flat 红线路径仍应直接走既有 WorldPlane。

@@ -608,8 +608,8 @@ public class WaylandCraftCommand {
 		source.sendFeedback(Component.literal(" §e/wl resize <handle> <w> <h>§7 — 调整窗口分辨率§r"));
 		source.sendFeedback(Component.literal(" §e/wl settings list|set <key> <value>§7 — 查看/修改设置§r"));
 		source.sendFeedback(Component.literal(" §e/wl screen flat§7      — 直屏（默认，曲面角 0°）§r"));
-		source.sendFeedback(Component.literal(" §e/wl screen curve [角度]§7 — 曲面：屏幕边缘向你包绕（影院 IMAX 式内凹弧，大屏不用转头看两侧）；无参=默认 45°，范围 10–120°§r"));
-		source.sendFeedback(Component.literal(" §e/wl screen angle <度数>§7 — 显式设曲面角（0–120，0=直屏），持久保存为默认角度§r"));
+		source.sendFeedback(Component.literal(" §e/wl screen curve [角度]§7 — 曲面：屏幕边缘向你包绕（影院 IMAX 式内凹弧，大屏不用转头看两侧）；无参=默认 45°，10–120° 任意角度可用；弧面已做等距补偿（自动后移矢高），边缘不再放大§r"));
+		source.sendFeedback(Component.literal(" §e/wl screen angle <度数>§7 — 显式设曲面角（0–120，0=直屏），持久保存为默认角度；120° 为硬上限（≥180° 圆柱自叠，几何无意义）§r"));
 		source.sendFeedback(Component.literal(" §e/wl screen status§7     — 查看当前直屏/曲面模式与角度（仅本机视图生效，观众各自命令各自生效，不影响共享对端）§r"));
 		source.sendFeedback(Component.literal(" §e/wl localitems [auto|items|display]§7 — 显示档：auto=无 mod 服本地直显（默认）；items=可信无 mod 服客户端自维护物品（§c反作弊服可能判定刷物品§c）；display=强制直显；世界内设置按服务器记忆§r"));
 		source.sendFeedback(Component.literal(" §e/wl share start|stop|quality|preset|config|reset|info|resolution|stats <handle> [...]§7 — 共享管理（start/stop 支持 all 一键全部）§r"));
@@ -1444,7 +1444,7 @@ public class WaylandCraftCommand {
 		source.sendFeedback(Component.literal(" §elayoutDefaultWidth/Height§7 = §e" + wlc.settingsManager.getIntSetting(WaylandCraftSettings.LAYOUT_DEFAULT_WIDTH) + "×" + wlc.settingsManager.getIntSetting(WaylandCraftSettings.LAYOUT_DEFAULT_HEIGHT) + "§r  §8(int, 新窗口自动分辨率)§r"));
 		source.sendFeedback(Component.literal(" §egroundClearance§7 = §e" + wlc.settingsManager.getDoubleSetting(WaylandCraftSettings.GROUND_CLEARANCE) + "§r  §8(double, 窗口底部距地面最小净空格)§r"));
 		source.sendFeedback(Component.literal(" §emoveStep§7 = §e" + wlc.settingsManager.getDoubleSetting(WaylandCraftSettings.MOVE_STEP) + "§r  §8(double, 手动 Ctrl+方向键平移步长格)§r"));
-		source.sendFeedback(Component.literal(" §escreenCurveAngle§7 = §e" + wlc.settingsManager.getDoubleSetting(WaylandCraftSettings.SCREEN_CURVE_ANGLE) + "°§r  §8(double 0–120, 曲面角：0=直屏(默认)，>0 边缘向观看者包绕(IMAX 内凹)；纯客户端视图状态，/wl screen flat|curve|angle|status)§r"));
+		source.sendFeedback(Component.literal(" §escreenCurveAngle§7 = §e" + wlc.settingsManager.getDoubleSetting(WaylandCraftSettings.SCREEN_CURVE_ANGLE) + "°§r  §8(double 0–120, 曲面角：0=直屏(默认)，>0 边缘向观看者包绕(IMAX 内凹)，任意角度可用；弧面自动等距补偿（后移矢高），边缘不再放大；120° 为几何硬上限；纯客户端视图状态，/wl screen flat|curve|angle|status)§r"));
 		// v0.14 嵌套输入法守护进程
 		source.sendFeedback(Component.literal(" §eimeNested§7 = §e" + wlc.settingsManager.getStringSetting(WaylandCraftSettings.IME_NESTED) + "§r  §8(auto|on|off, 嵌套 WAYLAND_DISPLAY 上拉起独立 fcitx5/ibus；/wl ime nested status 看裁决)§r"));
 		source.sendFeedback(Component.literal(" §eshaderCompat§7 = §e" + wlc.settingsManager.getStringSetting(WaylandCraftSettings.SHADER_COMPAT) + "§r  §8(auto|off, 光影激活时窗口纹理预补偿抗发灰压暗；当前光影: " + (dev.evvie.waylandcraft.render.IrisCompat.shaderPackName() != null ? dev.evvie.waylandcraft.render.IrisCompat.shaderPackName() : "无") + ")§r"));
@@ -1604,7 +1604,7 @@ public class WaylandCraftCommand {
 						return 0;
 					}
 					wlc.settingsManager.setDoubleSetting(WaylandCraftSettings.SCREEN_CURVE_ANGLE, deg);
-					source.sendFeedback(Component.literal("§a✔ §escreenCurveAngle§r = §e" + trimAngle(deg) + "°§r（" + (deg <= 0 ? "直屏" : "曲面，边缘向观看者包绕") + "）"));
+					source.sendFeedback(Component.literal("§a✔ §escreenCurveAngle§r = §e" + trimAngle(deg) + "°§r（" + (deg <= 0 ? "直屏" : "曲面，边缘向观看者包绕；弧面已等距补偿，边缘不放大") + "）"));
 					return 1;
 				}
 				case "hideCursor" -> {
@@ -1757,9 +1757,10 @@ public class WaylandCraftCommand {
 		double angle = WindowSurfaceGeometry.clampAngle(wlc.settings.getScreenCurveAngle());
 		source.sendFeedback(Component.literal(" §e屏幕形态§7 = " + (angle <= 0
 				? "§a直屏§7（平面四边形，默认）"
-				: "§a曲面§7（IMAX 式内凹弧，边缘向观看者包绕）") + "§r"));
-		source.sendFeedback(Component.literal(" §e曲面角§7 = §e" + trimAngle(angle) + "°§7  §8(范围 0–" + (int) MAX_CURVE_ANGLE
-				 + "°，分段 " + WindowSurfaceGeometry.segments(angle) + (angle <= 0 ? "" : "×双面 quad") + ")§r"));
+				: "§a曲面§7（IMAX 式内凹弧，边缘向观看者包绕；弧面已等距补偿——自动后移矢高 s，边缘钉回原平面位不再放大）") + "§r"));
+		source.sendFeedback(Component.literal(" §e曲面角§7 = §e" + trimAngle(angle) + "°§7  §8(任意角度可用 0–" + (int) MAX_CURVE_ANGLE
+				 + "°，120° 为几何硬上限（≥180° 圆柱自叠无意义）；分段 " + WindowSurfaceGeometry.segments(angle) + (angle <= 0 ? "" : "×双面 quad")
+				 + (angle <= 0 ? "" : "；矢高补偿 " + String.format(java.util.Locale.ROOT, "%.3f", WindowSurfaceGeometry.sagitta(4.0, angle)) + " 格@宽4格") + ")§r"));
 		// v1.6.1（报障#4）：曲面只作用"核心窗口"——回显当前归属，可核对切换。
 		WindowDisplay coreLocal = wlc.curvedCoreLocal();
 		SharedWindowDisplay coreShared = wlc.curvedCoreShared();
@@ -1771,8 +1772,8 @@ public class WaylandCraftCommand {
 		source.sendFeedback(Component.literal(" §e曲面归属§7 = §b" + coreLocalDesc
 				+ (coreShared != null ? " §7| 观众侧共享: §b" + coreSharedDesc : "")
 				+ "§r  §8(同一时刻仅一个核心窗口呈曲面：键盘捕获目标 → hover 焦点窗 → 布局序号 1（主窗）；其余窗口一律平面)§r"));
-		source.sendFeedback(Component.literal(" §7曲面为纯客户端视图变换：仅核心窗口按你的角度包绕，命中坐标在弧上还原后注入——"
-				+ "各观众命令各自生效，不影响共享对端。设角：§e/wl screen curve [10-120]§7 / §e/wl screen angle <0-120>§7 / §e/wl screen flat§r"));
+		source.sendFeedback(Component.literal(" §7曲面为纯客户端视图变换：仅核心窗口按你的角度包绕，命中坐标在弧上还原后注入（弧面等距补偿不影响注入像素口径）——"
+				+ "各观众命令各自生效，不影响共享对端。设角：§e/wl screen curve [10-120]§7 / §e/wl screen angle <0-120>§7 / §e/wl screen flat§7（角度 0–120° 任意可用）§r"));
 		return 1;
 	}
 
@@ -1788,7 +1789,7 @@ public class WaylandCraftCommand {
 		wlc.settingsManager.setDoubleSetting(WaylandCraftSettings.SCREEN_CURVE_ANGLE, v);
 		source.sendFeedback(Component.literal("§a✔ " + (v <= 0
 				? "已切回§e直屏§a（角度 0°，渲染/命中恢复平面四边形路径）"
-				: "已切到§e曲面§a：角度 §e" + trimAngle(v) + "°§a，屏幕边缘向你看包绕（IMAX 式）")
+				: "已切到§e曲面§a：角度 §e" + trimAngle(v) + "°§a，屏幕边缘向你看包绕（IMAX 式；弧面已等距补偿，边缘不再放大）")
 				+ "  §8(仅本机视图生效，已持久化)§r"));
 		return 1;
 	}

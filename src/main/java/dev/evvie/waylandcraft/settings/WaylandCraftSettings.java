@@ -110,11 +110,17 @@ public class WaylandCraftSettings {
 
 	/* ---- v1.6 曲面/直屏（screenCurveAngle）---- */
 	/**
-	 * 曲面角（度）：0=直屏（默认）。窗口（本地与共享）以弧角=本值的竖直圆柱
+	 * 曲面角（度）：本字段默认 0=直屏（v1.6 引入至今未变）；{@code /wl screen
+	 * curve} 不带参数时用 45°（WindowSurfaceGeometry.DEFAULT_CURVE_ANGLE_DEG，
+	 * 仅命令缺省，不改本字段默认）。窗口（本地与共享）以弧角=本值的竖直圆柱
 	 * 弧内凹呈现——边缘向观看者包绕（影院 IMAX 式），大屏内容不需转头即可
-	 * 覆盖周边视角。纯客户端视图状态：不进网络协议、不影响共享对端与注入
-	 * 坐标（观众各自 /wl screen 各自生效）。几何/命中还原见
-	 * render.WindowSurfaceGeometry；范围校验与持久化入口见 /wl screen。
+	 * 覆盖周边视角；0–120° 任意角度可用（120° 为几何硬上限：≥180° 圆柱自叠、
+	 * 无屏幕意义）。v1.6.3 起弧面做<b>等距补偿</b>：整弧沿窗口法线向远离观看者
+	 * 方向自动后移一个矢高 s=R(1−cos θ/2)，边缘钉回原平面深度——边缘不再比
+	 * 中心更近、不再透视放大（根治"曲面显示怪异"），弧上各点对轴上位等距。
+	 * 纯客户端视图状态：不进网络协议、不影响共享对端与注入坐标（观众各自
+	 * /wl screen 各自生效）。几何/命中还原见 render.WindowSurfaceGeometry；
+	 * 范围校验与持久化入口见 /wl screen。
 	 */
 	double screenCurveAngle = 0.0;
 	/**

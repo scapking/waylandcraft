@@ -166,12 +166,14 @@ public class WindowDisplay {
 		PoseStack poseStack = ctx.poseStack();
 		poseStack.pushPose();
 		poseStack.translate(originRel.x, originRel.y, originRel.z);
-		// v1.6 曲面/直屏：角度>0 时以 quad 中心为锚把表面弯成竖直圆柱内凹弧
-		// （边缘向观看者包绕，IMAX 式）；0 走原四边形路径，逐值不变。
+		// v1.6 曲面/直屏：角度>0 时把表面弯成竖直圆柱内凹弧（IMAX 式）；
+		// 0 走原四边形路径，逐值不变。
 		// v1.6.1（报障#4）：曲面只作用核心窗口（键盘捕获→hover→布局序号 1），
 		// 非核心窗此处角度恒为 0——逐值等价 flat 路径（红线）。
 		// v1.6.2（报障①）：弧参数收敛到 arcFrameOriginRelative（与命中还原、IME
 		// 候选贴弧同一定义）；flat 分支原样（红线：angle=0/无缓冲逐值走旧路径）。
+		// v1.6.3（曲面显示舒适度）：弧锚在该处已做矢高等距后移（边缘钉回原
+		// 平面位、不再前怼放大），render 只消费 frame——渲染/命中自动同弧。
 		WindowSurfaceGeometry.ArcFrame arc = arcFrameOriginRelative();
 		if(arc != null) {
 			RenderUtils.renderFramebufferCurved(window.framebuffer, poseStack, ctx.submitNodeCollector(), true,
@@ -192,6 +194,15 @@ public class WindowDisplay {
 	 * 锚与尺寸按 **buffer 面**（渲染 quad 铺 buffer 而非 geometry：xoff/yoff 偏移、
 	 * 尺寸可不同），u 分数以 buffer 宽为分母——intersectCurved 的还原式与
 	 * ImeCandidateLayout 的 rect→弧参数换算都以此为唯一口径。
+	 *
+	 * <p>v1.6.3（报障「曲面显示怪异」根治）：这里走 {@code ArcFrame.anchored}
+	 * 而非规范构造器——center 被沿 −normal（远离观看者）后移一个矢高
+	 * s=R(1−cos θ/2)，弧边缘钉回原平面位（不再比中心近→不再透视放大），
+	 * 弧上各点对轴上位等距。生产施加处仅此一处（本方法 + SharedWindowDisplay
+	 * 观众侧同款门），{@code arcFrameWorld} 的 {@code translated} 与所有下游
+	 * （render 带、hitArc 命中、候选 stripWindow）消费已后移的锚、零二次施加。
+	 * 命中/注入 payload 口径（u 线性于弧长）不受影响：后移是世界系刚体平移。
+	 * flat（curveAngle ≤ 0）在上方 gate 即返回 null，逐值红线不动。
 	 */
 	public @Nullable WindowSurfaceGeometry.ArcFrame arcFrameOriginRelative() {
 		double curveAngle = curveAngle();
@@ -205,7 +216,7 @@ public class WindowDisplay {
 		Vec3 localY = localY();
 		Vec3 bufOffset = localX.scale(-fb.getXOff() - window.geometry.x()).add(localY.scale(-fb.getYOff() - window.geometry.y()));
 		Vec3 center = bufOffset.add(localX.scale(bufWidth / 2.0)).add(localY.scale(bufHeight / 2.0));
-		return new WindowSurfaceGeometry.ArcFrame(center, normal(), down(),
+		return WindowSurfaceGeometry.ArcFrame.anchored(center, normal(), down(),
 				localX.scale(bufWidth).length(), localY.scale(bufHeight).length(), curveAngle);
 	}
 
