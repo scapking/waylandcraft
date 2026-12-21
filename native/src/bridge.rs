@@ -1060,7 +1060,7 @@ bind_java_type! {
         },
 
         static extern fn portal_capture_start {
-            sig = (instance: jlong) -> byte[],
+            sig = (instance: jlong, spec: JString) -> byte[],
             fn = portal_capture_start,
         },
         static extern fn portal_capture_frame {
@@ -1070,6 +1070,10 @@ bind_java_type! {
         static extern fn portal_capture_stop {
             sig = (instance: jlong) -> void,
             fn = portal_capture_stop,
+        },
+        static extern fn portal_capture_list {
+            sig = (instance: jlong) -> JString,
+            fn = portal_capture_list,
         },
 
         // macOS ScreenCaptureKit 捕获（docs/CAPTURE_MACOS.md）；非 macos 调用
@@ -3879,26 +3883,47 @@ fn portal_capture_start<'local>(
     env: &mut Env<'local>,
     _class: JClass<'local>,
     _instance: jlong,
+    spec: JString<'local>,
 ) -> Result<JPrimitiveArray<'local, i8>, BridgeError> {
-    // 1. Portal: CreateSession → SelectSources → Start (用户确认)
-    // issue3 修复③：携带真实原因（哪一步、什么错误）。portal_capture 内部
-    // 每步已落 kb.log（修复④）；此处把原因经异常消息送回 Java 聊天回执。
-    let node_id = crate::portal_capture::start_portal_capture()
-        .map_err(|e| {
-            crate::status::note_error("error", &format!("[portal] capture start failed: {}", crate::utils::truncate_chars(&e, 200)));
-            BridgeError::PortalCapture(crate::utils::truncate_chars(&e, 200))
-        })?;
-
-    // 2. 连接 PipeWire 读帧
-    crate::portal_capture::start_pw_stream(node_id)
-        .map_err(|e| {
-            crate::status::note_error("error", &format!("[portal] pw stream failed: {}", crate::utils::truncate_chars(&e, 200)));
-            BridgeError::PortalCapture(crate::utils::truncate_chars(&e, 200))
-        })?;
+    let spec = spec.try_to_string(env)?;
+    // v1.6.5：嵌入式 Python3(Gio) helper 完成 portal 弹窗 / GNOME Mutter 直连
+    // （spec = portal | monitor <connector> | area <x> <y> <w> <h>），收到
+    // OK 节点后内部接入 pw-stream 并保持 helper 存活；失败原因（中文短句）
+    // 经异常消息送回 Java 聊天回执。
+    let node_id = crate::portal_capture::start_portal_capture(&spec).map_err(|e| {
+        crate::status::note_error(
+            "error",
+            &format!(
+                "[portal] capture start failed: {}",
+                crate::utils::truncate_chars(&e, 200)
+            ),
+        );
+        BridgeError::PortalCapture(crate::utils::truncate_chars(&e, 200))
+    })?;
 
     let result = format!("ok:{}", node_id);
     let byte_array = env.byte_array_from_slice(result.as_bytes())?;
     Ok(byte_array)
+}
+
+/// 枚举可选显示器（GNOME Mutter DisplayConfig；失败抛错由 Java 侧展示原因）。
+/// 返回多行文本：每行 `MON <connector> <W>x<H>`。
+fn portal_capture_list<'local>(
+    env: &mut Env<'local>,
+    _class: JClass<'local>,
+    _instance: jlong,
+) -> Result<JString<'local>, BridgeError> {
+    let text = crate::portal_capture::list_portal_monitors().map_err(|e| {
+        crate::status::note_error(
+            "error",
+            &format!(
+                "[portal] capture list failed: {}",
+                crate::utils::truncate_chars(&e, 200)
+            ),
+        );
+        BridgeError::PortalCapture(crate::utils::truncate_chars(&e, 200))
+    })?;
+    Ok(env.new_string(text)?)
 }
 
 fn portal_capture_frame<'local>(
@@ -3926,7 +3951,8 @@ fn portal_capture_stop<'local>(
 ) -> Result<(), BridgeError> {
     // P1-4：旧实现是空函数（"进程退出时线程自灭"），每次 start/stop 泄漏
     // 一个永不退出、仍在收帧分配的 pw-stream 线程 + 一个不 Close 的 portal Session。
-    // 现在走 portal_capture::stop_portal_capture()：quit → join → 清帧槽 → Session.Close。
+    // v1.6.5：走 portal_capture::stop_portal_capture()：quit → join → 清帧槽
+    // → 杀 helper（D-Bus 连接关闭自动撤销 portal/Mutter 会话与录屏指示）。
     crate::portal_capture::stop_portal_capture();
     Ok(())
 }

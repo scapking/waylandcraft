@@ -5,8 +5,8 @@
 //! 不把 pipewire 相关模块编进 macOS 产物，lib.rs 按 target_os 在
 //! `portal_capture.rs` 与本文件之间二选一（bridge.rs 调用点因此零改动）。
 //!
-//! 语义：本平台上没有任何 portal 会话可启动——start 一律返回 Err，
-//! get_frame 一律 None。绝不假成功。
+//! 语义：本平台上没有任何 portal 会话可启动——start/list 一律返回 Err，
+//! get_frame 一律 None，stop 空操作。绝不假成功。
 
 pub struct FrameData {
     pub data: Vec<u8>,
@@ -14,13 +14,19 @@ pub struct FrameData {
     pub height: u32,
 }
 
-pub fn start_portal_capture() -> Result<u32, String> {
+pub fn start_portal_capture(_spec: &str) -> Result<u32, String> {
+    Err("portal capture is only supported on Linux/Android".to_string())
+}
+
+pub fn list_portal_monitors() -> Result<String, String> {
     Err("portal capture is only supported on Linux/Android".to_string())
 }
 
 pub fn start_pw_stream(_node_id: u32) -> Result<(), String> {
     Err("portal capture is only supported on Linux/Android".to_string())
 }
+
+pub fn stop_portal_capture() {}
 
 pub fn get_frame() -> Option<FrameData> {
     None

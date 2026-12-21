@@ -13,9 +13,11 @@ use std::time::{Duration, Instant};
 // 新窗口开在宿主桌面上，我们的 WAYLAND_DISPLAY 注入对这条交接毫无作用
 // （用户实证：/wl launch gnome-terminal → 终端出现在桌面而非游戏内）。
 // 修复：spawn 计划里对名单命中的 argv 自动包一层
-// `/usr/bin/dbus-run-session --config-file=<受限 session.conf> -- <exec…>`
+// `/usr/bin/dbus-run-session --config-file=<受限 session.conf> -- /bin/bash -c '<client>; <保活循环>'`
 // ——子进程树看到的全是**私有总线**，找不到旧 server，只能自己拉一个新的；
-// 新 server 连我们的 WAYLAND_DISPLAY。
+// 新 server 连我们的 WAYLAND_DISPLAY。v1.6.5：客户端交办退出后保留私有总线
+// 直到被激活的 server（如 gnome-terminal-server / org.gnome.Terminal）也退出，
+// 否则总线被拆、server 失联、窗口从未 map（见 KEEPALIVE_LOOP）。
 //
 // v1.6.4 批 3（终端兼容）：仅隔离总线仍不够。gnome-terminal-server 在私有
 // 总线上启动期会尝试激活 org.freedesktop.portal.Desktop → portal 再去激活
@@ -242,10 +244,35 @@ fn restricted_dbus_conf_path() -> Option<PathBuf> {
 static RESTRICTED_DBUS_CONF: LazyLock<Option<PathBuf>> =
     LazyLock::new(restricted_dbus_conf_path);
 
+/// 私有总线保活循环（v1.6.5 终端兼容）：客户端（如 gnome-terminal 信使进程）
+/// 交办后立刻退出，`dbus-run-session` 会跟着拆掉私有总线，导致被激活的
+/// server（gnome-terminal-server）失联、窗口从未 map。这里在客户端退出后
+/// 轮询私有总线的 `ListNames`：只要还存在应用层服务名（过滤掉 D-Bus 基础名/
+/// unique name/a11y/vfs/portal/impl/secrets/keyring 等设施名）就每秒继续等，
+/// 直到被激活的 server 也退出（用户关掉窗口）才返回，让 dbus-run-session 结束。
+/// gdbus 不存在（`command -v gdbus` 失败）或 ListNames 调用失败/无输出时直接
+/// 退出循环，回退旧短命行为，避免死循环。
+const KEEPALIVE_LOOP: &str = r#"while command -v gdbus >/dev/null 2>&1; do names=$(gdbus call --session --dest org.freedesktop.DBus --object-path /org/freedesktop/DBus --method org.freedesktop.DBus.ListNames 2>/dev/null) || break; printf '%s\n' "$names" | grep -oE "'[^']+'" | tr -d "'" | grep -vE '^(org\.freedesktop\.DBus(\..*)?|:.*|org\.a11y.*|org\.gtk\.vfs\..*|org\.freedesktop\.portal\..*|org\.freedesktop\.impl\..*|org\.freedesktop\.secrets|org\.gnome\.keyring.*)$' | grep -q . || break; sleep 1; done"#;
+
+/// 纯函数（可单测）：生成交给 `dbus-run-session ... /bin/bash -c` 的保活脚本
+/// `<shell 安全引用的客户端命令>; <KEEPALIVE_LOOP>`。客户端各参数经
+/// `shell_quote` 单引号转义（空格/单引号/`$`/反引号/分号等注入字符均不破）。
+pub fn build_keepalive_script(argv: &[String]) -> String {
+    let client_cmd = if argv.is_empty() {
+        "true".to_string()
+    } else {
+        argv.iter()
+            .map(|a| shell_quote(a))
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
+    format!("{}; {}", client_cmd, KEEPALIVE_LOOP)
+}
+
 /// 纯函数（可单测）：按是否拿到受限配置路径构建最终 argv。
-/// - 有配置：`/usr/bin/dbus-run-session --config-file=<conf> -- <原 argv…>`
-/// - 无配置（生成失败/系统配置无标准标签）：回退旧形态
-///   `/usr/bin/dbus-run-session -- <原 argv…>`
+/// - 有配置：`/usr/bin/dbus-run-session --config-file=<conf> -- /bin/bash -c <保活脚本>`
+/// - 无配置（生成失败/系统配置无标准标签）：回退旧形态（无 config-file，仍带保活脚本）
+///   `/usr/bin/dbus-run-session -- /bin/bash -c <保活脚本>`
 /// 注：`--config-file=FILE` 已在 dbus-run-session 1.16.2 --help 实测；该选项
 /// 自 dbus 1.8 起存在，极老发行版若缺失会直接报错退出（可接受风险）。
 pub fn build_wrapped_service_argv(argv: &[String], config_file: Option<&Path>) -> Vec<String> {
@@ -254,7 +281,9 @@ pub fn build_wrapped_service_argv(argv: &[String], config_file: Option<&Path>) -
         out.push(format!("--config-file={}", conf.display()));
     }
     out.push("--".to_string());
-    out.extend(argv.iter().cloned());
+    out.push("/bin/bash".to_string());
+    out.push("-c".to_string());
+    out.push(build_keepalive_script(argv));
     out
 }
 
@@ -1000,7 +1029,8 @@ mod tests {
     #[test]
     fn wrap_service_activation_hit_miss_idempotent() {
         let argv = |s: &[&str]| -> Vec<String> { s.iter().map(|x| x.to_string()).collect() };
-        // 命中 → 包一层 `dbus-run-session --config-file=<受限 conf> -- …`
+        // 命中 → 包一层
+        // `dbus-run-session --config-file=<受限 conf> -- /bin/bash -c '<client>; <保活循环>'`
         let wrapped = wrap_service_activation_exec(&argv(&["gnome-terminal", "--tab"]), true);
         assert_eq!(wrapped[0], "/usr/bin/dbus-run-session");
         let conf_arg = wrapped.get(1).expect("missing --config-file arg");
@@ -1016,7 +1046,16 @@ mod tests {
             conf_path.display()
         );
         assert_eq!(wrapped[2], "--");
-        assert_eq!(&wrapped[3..], argv(&["gnome-terminal", "--tab"]).as_slice());
+        assert_eq!(wrapped[3], "/bin/bash");
+        assert_eq!(wrapped[4], "-c");
+        let script = wrapped.get(5).expect("missing keepalive script arg");
+        assert!(
+            script.starts_with("gnome-terminal --tab; "),
+            "client command must lead the script: {script}"
+        );
+        assert!(script.contains("ListNames"), "keepalive loop missing: {script}");
+        assert!(script.contains("command -v gdbus"), "gdbus guard missing: {script}");
+        assert_eq!(wrapped.len(), 6, "unexpected extra args: {wrapped:?}");
         // 幂等：已包裹再喂回来 → 原样
         let again = wrap_service_activation_exec(&wrapped, true);
         assert_eq!(again, wrapped);
@@ -1033,25 +1072,96 @@ mod tests {
     fn build_wrapped_service_argv_forms() {
         let argv = |s: &[&str]| -> Vec<String> { s.iter().map(|x| x.to_string()).collect() };
         let base = argv(&["gnome-terminal", "--tab"]);
+        let script = build_keepalive_script(&base);
         let with_conf = build_wrapped_service_argv(
             &base,
             Some(Path::new("/tmp/waylandcraft-dbus-1/session.conf")),
         );
         assert_eq!(
             with_conf,
-            argv(&[
-                "/usr/bin/dbus-run-session",
-                "--config-file=/tmp/waylandcraft-dbus-1/session.conf",
-                "--",
-                "gnome-terminal",
-                "--tab",
-            ])
+            vec![
+                "/usr/bin/dbus-run-session".to_string(),
+                "--config-file=/tmp/waylandcraft-dbus-1/session.conf".to_string(),
+                "--".to_string(),
+                "/bin/bash".to_string(),
+                "-c".to_string(),
+                script.clone(),
+            ]
         );
-        // 配置生成失败 → 回退旧形态（无 config-file 的 dbus-run-session）
+        // 配置生成失败 → 回退旧形态（无 config-file 的 dbus-run-session，仍带保活脚本）
         let fallback = build_wrapped_service_argv(&base, None);
         assert_eq!(
             fallback,
-            argv(&["/usr/bin/dbus-run-session", "--", "gnome-terminal", "--tab"])
+            vec![
+                "/usr/bin/dbus-run-session".to_string(),
+                "--".to_string(),
+                "/bin/bash".to_string(),
+                "-c".to_string(),
+                script,
+            ]
+        );
+    }
+
+    #[test]
+    fn keepalive_script_quotes_client_args_and_filters_facility_names() {
+        // 空格/单引号/$()/反引号/分号全部转义进单引号，不产生裸注入
+        let args = vec![
+            "gnome-terminal".to_string(),
+            "--title=a b".to_string(),
+            "it's; rm -rf /".to_string(),
+            "$(id)".to_string(),
+        ];
+        let script = build_keepalive_script(&args);
+        let expected_client = "gnome-terminal '--title=a b' 'it'\\''s; rm -rf /' '$(id)'";
+        assert!(
+            script.starts_with(&format!("{}; ", expected_client)),
+            "quoted client prefix wrong: {script}"
+        );
+        // 保活循环存在且带过滤规则（仅剩设施名时退出；gdbus 缺失/调用失败退出）
+        assert!(script.contains("command -v gdbus"));
+        assert!(script.contains("ListNames"));
+        assert!(script.contains("sleep 1"));
+        assert!(script.contains("org\\.a11y.*"));
+        assert!(script.contains("org\\.gtk\\.vfs\\..*"));
+        assert!(script.contains("org\\.freedesktop\\.portal\\..*"));
+        assert!(script.contains("org\\.freedesktop\\.impl\\..*"));
+        assert!(script.contains("org\\.freedesktop\\.secrets"));
+        assert!(script.contains("org\\.gnome\\.keyring.*"));
+        assert!(script.contains(":.*"));
+        // 空 argv 防御：不生成裸分号开头的非法脚本
+        assert!(build_keepalive_script(&[]).starts_with("true; "));
+
+        // bash 语法检查（只解析不执行）：恶意参数下脚本仍是合法 bash
+        if Path::new("/bin/bash").exists() {
+            let status = Command::new("/bin/bash")
+                .args(["-n", "-c", &script])
+                .status();
+            assert!(
+                status.map(|s| s.success()).unwrap_or(false),
+                "keepalive script has bash syntax error: {script}"
+            );
+        }
+    }
+
+    #[test]
+    fn keepalive_script_exits_immediately_without_gdbus() {
+        // 无 gdbus 时（PATH 里找不到）循环条件直接为假 → 客户端退出后立即结束，
+        // 回退旧短命行为而不是死循环。
+        if !Path::new("/bin/bash").exists() || !Path::new("/bin/true").exists() {
+            return;
+        }
+        let script = build_keepalive_script(&["/bin/true".to_string()]);
+        let start = Instant::now();
+        let output = Command::new("/bin/bash")
+            .args(["-c", &script])
+            .env("PATH", "/nonexistent-waylandcraft-test-path")
+            .output()
+            .expect("bash should run");
+        assert!(output.status.success(), "script failed: {:?}", output.status);
+        assert!(
+            start.elapsed() < Duration::from_secs(5),
+            "keepalive loop must exit when gdbus missing (took {:?})",
+            start.elapsed()
         );
     }
 

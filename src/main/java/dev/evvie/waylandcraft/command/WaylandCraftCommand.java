@@ -102,6 +102,25 @@ public class WaylandCraftCommand {
 				)
 				.then(ClientCommands.literal("capture")
 					.executes(WaylandCraftCommand::captureWindow)
+					.then(ClientCommands.literal("list")
+						.executes(WaylandCraftCommand::captureList)
+					)
+					.then(ClientCommands.literal("monitor")
+						.then(ClientCommands.argument("connector", StringArgumentType.word())
+							.executes(WaylandCraftCommand::captureMonitor)
+						)
+					)
+					.then(ClientCommands.literal("area")
+						.then(ClientCommands.argument("x", IntegerArgumentType.integer())
+							.then(ClientCommands.argument("y", IntegerArgumentType.integer())
+								.then(ClientCommands.argument("width", IntegerArgumentType.integer(1, 16384))
+									.then(ClientCommands.argument("height", IntegerArgumentType.integer(1, 16384))
+										.executes(WaylandCraftCommand::captureArea)
+									)
+								)
+							)
+						)
+					)
 				)
 				.then(ClientCommands.literal("grab")
 					.then(ClientCommands.argument("handle", StringArgumentType.word())
@@ -637,7 +656,8 @@ public class WaylandCraftCommand {
 		source.sendFeedback(Component.literal(" §e/wl launch <app>§7  — 启动应用§r"));
 		source.sendFeedback(Component.literal(" §e/wl give <handle>§7 — 把窗口变为物品放入背包§r"));
 		source.sendFeedback(Component.literal(" §e/wl take <handle>§7 — 从背包收回窗口物品§r"));
-		source.sendFeedback(Component.literal(" §e/wl capture§7      — 弹出Portal选择，捕获桌面窗口§r"));
+		source.sendFeedback(Component.literal(" §e/wl capture§7      — 系统弹窗选窗口并捕获（GNOME 等桌面）§r"));
+		source.sendFeedback(Component.literal(" §e/wl capture list|monitor <名称>|area <x> <y> <w> <h>§7 — 列出显示器 / 直抓显示器或区域（仅 GNOME）§r"));
 		source.sendFeedback(Component.literal(" §e/wl grab <handle>§7 — 抓取窗口，移动鼠标在世界中拖动§r"));
 		source.sendFeedback(Component.literal(" §e/wl place <handle> [距离1-6]§7 — 无物品摆位到玩家面前（默认 2 格；任何模式可用、绝不触碰背包；布局开启时布局优先，place 为临时偏移）§r"));
 		source.sendFeedback(Component.literal(" §e/wl show <handle|all>§7 — 在世界中显示窗口（all 一键全部）§r"));
@@ -2059,40 +2079,121 @@ public class WaylandCraftCommand {
 	}
 
 	/**
-	 * 捕获桌面窗口（通过 XDG Desktop Portal ScreenCast）
-	 * 会弹出窗口选择对话框，用户选择后自动开始捕获
+	 * 捕获桌面窗口（通过 XDG Desktop Portal ScreenCast，系统弹窗选窗口）。
+	 * v1.6.5：异步启动——立即返回，绝不阻塞 Minecraft 主线程；选好后经回调
+	 * 注册虚拟 toplevel 并回执。
 	 */
 	private static int captureWindow(CommandContext<FabricClientCommandSource> context) {
 		FabricClientCommandSource source = context.getSource();
 		WaylandCraft wlc = WaylandCraft.instance;
 
-		if (wlc == null || wlc.bridge == null) {
+		if (wlc == null || wlc.bridge == null || wlc.captureManager == null) {
 			source.sendError(Component.literal("§c✘ WaylandCraft not initialized§r"));
 			return 0;
 		}
 
-		source.sendFeedback(Component.literal("§e⏳ 正在启动 Portal 捕获...请在弹窗中选择要共享的窗口§r"));
+		source.sendFeedback(Component.literal("§e⏳ 正在打开系统选窗弹窗…（选好后自动捕获）§r"));
+		wlc.captureManager.startCaptureSpec("portal",
+			session -> {
+				session.registerToplevel("Portal Capture");
+				source.sendFeedback(Component.literal("§a✔ 捕获已启动（Portal 窗口）§r"));
+			},
+			error -> source.sendError(Component.literal("§c✘ 捕获失败: " + error + "§r")));
+		return 1;
+	}
 
-		try {
-			// 启动 Portal ScreenCast 捕获（会弹出确认对话框）
-			PipeWireCaptureManager.CaptureSession session = wlc.captureManager.startCapture();
-
-			if (session == null) {
-				source.sendError(Component.literal("§c✘ Portal 捕获失败（可能被取消或超时）§r"));
-				return 0;
-			}
-
-			// 注册虚拟 Toplevel 用于渲染
-			session.registerToplevel("Portal Capture");
-
-			source.sendFeedback(Component.literal("§a✔ Portal 捕获已启动§r"));
-			source.sendFeedback(Component.literal(" §7窗口将在游戏世界中显示§r"));
-			return 1;
-
-		} catch (Exception e) {
-			source.sendError(Component.literal("§c✘ 捕获失败: " + e.getMessage() + "§r"));
+	/**
+	 * /wl capture list：列出可直连捕获的显示器（GNOME Mutter）。
+	 */
+	private static int captureList(CommandContext<FabricClientCommandSource> context) {
+		FabricClientCommandSource source = context.getSource();
+		WaylandCraft wlc = WaylandCraft.instance;
+		if (wlc == null || wlc.bridge == null || wlc.captureManager == null) {
+			source.sendError(Component.literal("§c✘ WaylandCraft not initialized§r"));
 			return 0;
 		}
+		String text = wlc.captureManager.listMonitorsText();
+		if (text == null || text.startsWith("err:")) {
+			String err = text == null ? "无法枚举显示器" : text.substring(4).trim();
+			source.sendError(Component.literal("§c✘ 枚举显示器失败: " + err + "§r"));
+			return 0;
+		}
+		List<String> monitors = PipeWireCaptureManager.parseMonitorLines(text);
+		if (monitors.isEmpty()) {
+			source.sendFeedback(Component.literal("§7未发现可捕获显示器（直抓仅支持 GNOME/Mutter）§r"));
+		} else {
+			for (int i = 0; i < monitors.size(); i++) {
+				String[] parts = monitors.get(i).split("\\|", 2);
+				String size = parts.length > 1 ? " " + parts[1] : "";
+				source.sendFeedback(Component.literal("§e[" + (i + 1) + "] §f" + parts[0] + "§7" + size + "§r"));
+			}
+		}
+		source.sendFeedback(Component.literal(" §7/wl capture§7 弹窗选窗口 | §e/wl capture monitor <名称>§7 | §e/wl capture area <x> <y> <w> <h>§r"));
+		return Math.max(monitors.size(), 1);
+	}
+
+	/**
+	 * /wl capture monitor <connector>：GNOME Mutter 直抓显示器（无弹窗）。
+	 */
+	private static int captureMonitor(CommandContext<FabricClientCommandSource> context) {
+		FabricClientCommandSource source = context.getSource();
+		WaylandCraft wlc = WaylandCraft.instance;
+		if (wlc == null || wlc.bridge == null || wlc.captureManager == null) {
+			source.sendError(Component.literal("§c✘ WaylandCraft not initialized§r"));
+			return 0;
+		}
+		String connector = StringArgumentType.getString(context, "connector");
+		final String spec;
+		try {
+			spec = PipeWireCaptureManager.specForMonitor(connector);
+		} catch (IllegalArgumentException e) {
+			source.sendError(Component.literal("§c✘ " + e.getMessage() + "§r"));
+			return 0;
+		}
+		source.sendFeedback(Component.literal("§e⏳ 正在捕获显示器 " + connector + "…§r"));
+		startCaptureAsync(source, wlc, spec, "Monitor " + connector);
+		return 1;
+	}
+
+	/**
+	 * /wl capture area <x> <y> <w> <h>：GNOME Mutter 直抓区域（无弹窗）。
+	 */
+	private static int captureArea(CommandContext<FabricClientCommandSource> context) {
+		FabricClientCommandSource source = context.getSource();
+		WaylandCraft wlc = WaylandCraft.instance;
+		if (wlc == null || wlc.bridge == null || wlc.captureManager == null) {
+			source.sendError(Component.literal("§c✘ WaylandCraft not initialized§r"));
+			return 0;
+		}
+		final int x, y, w, h;
+		try {
+			x = IntegerArgumentType.getInteger(context, "x");
+			y = IntegerArgumentType.getInteger(context, "y");
+			w = IntegerArgumentType.getInteger(context, "width");
+			h = IntegerArgumentType.getInteger(context, "height");
+		} catch (Exception e) {
+			source.sendError(Component.literal("§c✘ 区域参数非法: " + e.getMessage() + "§r"));
+			return 0;
+		}
+		final String spec;
+		try {
+			spec = PipeWireCaptureManager.specForArea(x, y, w, h);
+		} catch (IllegalArgumentException e) {
+			source.sendError(Component.literal("§c✘ " + e.getMessage() + "§r"));
+			return 0;
+		}
+		source.sendFeedback(Component.literal("§e⏳ 正在捕获区域 " + w + "x" + h + " @ (" + x + "," + y + ")…§r"));
+		startCaptureAsync(source, wlc, spec, "Area " + w + "x" + h);
+		return 1;
+	}
+
+	private static void startCaptureAsync(FabricClientCommandSource source, WaylandCraft wlc, String spec, String displayTitle) {
+		wlc.captureManager.startCaptureSpec(spec,
+			session -> {
+				session.registerToplevel(displayTitle);
+				source.sendFeedback(Component.literal("§a✔ 捕获已启动（" + displayTitle + "）§r"));
+			},
+			error -> source.sendError(Component.literal("§c✘ 捕获失败: " + error + "§r")));
 	}
 
 	/**

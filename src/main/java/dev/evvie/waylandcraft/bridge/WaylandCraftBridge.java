@@ -1756,10 +1756,11 @@ public class WaylandCraftBridge {
 	// 获取桌面窗口列表（通过 /proc）
 	private static native String[] getDesktopWindows(long instance);
 	
-	// Portal ScreenCast 捕获 (XDG Desktop Portal, 跨桌面通用)
-	private static native byte[] portalCaptureStart(long instance);
+	// Portal ScreenCast 捕获 (XDG Desktop Portal / GNOME Mutter 直连 helper)
+	private static native byte[] portalCaptureStart(long instance, String spec);
 	private static native byte[] portalCaptureFrame(long instance);
 	private static native void portalCaptureStop(long instance);
+	private static native String portalCaptureList(long instance);
 	
 	// v1.4.7 P0 修复（用户日志：大量 "get_or_create_surface 失败:
 	// NoSuchMethod(...macCaptureList...)"）：1.4.0 跨平台捕获批在 Rust
@@ -1781,12 +1782,39 @@ public class WaylandCraftBridge {
 	private static native byte[] winCaptureFrame(long instance);
 	private static native String winCaptureStop(long instance);
 	
-	/** 启动 Portal 捕获会话（会弹出确认对话框） */
-	public byte[] portalCaptureStart() { return portalCaptureStart(this.instance); }
+	/**
+	 * 启动捕获会话（spec: "portal" / "monitor <connector>" / "area <x> <y> <w> <h>"）。
+	 * 注意：可能阻塞等待 portal 弹窗——不要在游戏主线程直接调用，走
+	 * PipeWireCaptureManager.startCaptureSpec 的守护线程。
+	 * 返回 UTF-8 文本 `ok:<node>` / `err:<msg>`。
+	 */
+	public byte[] portalCaptureStart(String spec) {
+		if(!nativeAvailable || instance == 0) return null;
+		try {
+			return portalCaptureStart(this.instance, spec == null ? "portal" : spec);
+		} catch(Throwable t) {
+			String msg = t.getMessage() != null ? t.getMessage() : t.toString();
+			return ("err:" + msg).getBytes(java.nio.charset.StandardCharsets.UTF_8);
+		}
+	}
 	/** 获取当前帧: [width(4), height(4), rgba...] */
 	public byte[] portalCaptureFrame() { return portalCaptureFrame(this.instance); }
 	/** 停止捕获 */
 	public void portalCaptureStop() { portalCaptureStop(this.instance); }
+	/**
+	 * 枚举可选显示器（GNOME Mutter；每行 `MON <connector> <W>x<H>`）。
+	 * 失败返回以 `err:` 开头的文本；native 不可用返回 null。
+	 */
+	public String portalCaptureList() {
+		if(!nativeAvailable || instance == 0) return "err:native 不可用或 WaylandCraft 未初始化";
+		try {
+			String text = portalCaptureList(this.instance);
+			return text == null ? "err:未发现任何可捕获的显示器" : text;
+		} catch(Throwable t) {
+			String msg = t.getMessage() != null ? t.getMessage() : t.toString();
+			return "err:" + msg;
+		}
+	}
 	
 	// 按进程音频捕获 (PipeWire: 共享窗口的声音)
 	private static native void audioCaptureStart(long instance, int pid);

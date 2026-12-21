@@ -1,9 +1,29 @@
-use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::io::{BufRead, BufReader};
+use std::path::Path;
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use pipewire as pw;
 use pw::prelude::*;
+
+// ═══════════════ v1.6.5：嵌入式 Python3(Gio) 捕获 helper ═══════════════
+//
+// 旧实现用一次性 `gdbus call` 子进程走 XDG portal：拿到 CreateSession 的
+// request path 后 gdbus 立即退出 → portal 认为调用方断开 → 取消请求且
+// **不发 Response 信号**，SelectSources/Start 永远等不到应答，弹窗从未
+// 出现；且整个 start 在 Java 命令线程同步阻塞约 28s → Minecraft 卡死。
+//
+// 现在改为嵌入式 PyGObject(Gio) 脚本（/usr/bin/python3 -c <脚本> <模式参数>）：
+// 单进程持有一条**持久** D-Bus 连接，先 signal_subscribe 再调用 portal /
+// GNOME Mutter ScreenCast，收到应答打印 `OK <node_id>` 后保持连接存活直到
+// 被 Rust stop kill 掉（连接关闭即自动撤销会话与桌面的录屏指示）。
+// 同时支持无弹窗的 GNOME 直连模式（monitor/area）与显示器枚举（list），
+// 详见 native/src/portal_helper.py 顶部说明。Rust 侧只负责 spawn、逐行读
+// 协议（PROGRESS/OK/ERR）、把节点 id 接入现有 pw-stream 管线。
+const HELPER_SCRIPT: &str = include_str!("portal_helper.py");
+/// helper 的 stderr（Python traceback 等）追加写这里，便于真机诊断。
+const HELPER_ERR_LOG: &str = "/tmp/waylandcraft-portal.err";
 
 static CAPTURE_FRAMES: std::sync::Mutex<Option<Arc<Mutex<Option<FrameData>>>>> =
     std::sync::Mutex::new(None);
@@ -14,42 +34,16 @@ static CAPTURE_FRAMES: std::sync::Mutex<Option<Arc<Mutex<Option<FrameData>>>>> =
 /// portal_capture_stop 是空函数——每次 start/stop 泄漏 1 个 30fps 收帧的僵尸线程
 /// （每帧新建 8MB+ Vec，约 250MB/s 分配，2-5% CPU，8-16MB 常驻），且 portal
 /// Session 从不 Close（桌面持续显示"正在录屏"）。
-/// 现在 quit 标志 + join + Session.Close + 唯一 token，stop 后资源全部归零。
+/// 现在 quit 标志 + join + helper kill/wait（v1.6.5：连接关闭自动撤会话/指示）
+/// + 唯一 token，stop 后资源全部归零。
 struct CaptureEntry {
     quit: Arc<AtomicBool>,
     join: Option<std::thread::JoinHandle<()>>,
-    session: Option<String>,
+    /// 捕获 helper 子进程（存活期间持有 D-Bus 连接 → portal/Mutter 会话存活）
+    helper: Option<Child>,
 }
 
 static CAPTURE: Mutex<Option<CaptureEntry>> = Mutex::new(None);
-
-/// portal handle token 序列号（同进程内单调，配合 pid 保证跨重启唯一）
-static TOKEN_SEQ: AtomicU64 = AtomicU64::new(0);
-
-/// CreateSession 的 NoReply 重试上限（初始调用之外最多再试 2 次）。
-const CREATE_SESSION_MAX_RETRIES: u32 = 2;
-/// portal 崩溃后由 D-Bus 自动激活重启的等待窗口。
-const CREATE_SESSION_RETRY_DELAY_MS: u64 = 700;
-
-fn portal_token(prefix: &str) -> String {
-    let seq = TOKEN_SEQ.fetch_add(1, Ordering::Relaxed);
-    // v1.6.4 批 3：token 必须是合法 D-Bus object path 元素（[A-Za-z0-9_]，
-    // 以字母开头）。旧格式 "{prefix}{pid}-{seq}" 含 '-'，会触发 portal 1.20.3
-    // 的 SIGSEGV（CreateSession 得到 NoReply）；统一改为下划线分隔。
-    format!("{}{}_{}", prefix, std::process::id(), seq)
-}
-
-/// 纯函数（可单测）：gdbus 错误文本是否表示门户在调用期间崩溃/退出
-/// （D-Bus NoReply: Message recipient disconnected from message bus without replying）。
-/// portal 崩溃后 D-Bus 会自动拉起新实例，CreateSession 是幂等可重试步骤。
-fn is_no_reply_error(error: &str) -> bool {
-    error.contains("NoReply")
-}
-
-/// 纯函数：CreateSession 是否应在本次失败后重试（仅 NoReply 且未超上限）。
-fn should_retry_create_session(attempt: u32, error: &str) -> bool {
-    attempt < CREATE_SESSION_MAX_RETRIES && is_no_reply_error(error)
-}
 
 #[derive(Clone)]
 pub struct FrameData {
@@ -78,415 +72,276 @@ fn session_bus() -> String {
         .unwrap_or_else(|_| format!("unix:path=/run/user/{}/bus", unsafe { libc::getuid() }))
 }
 
-/// 调用 gdbus call 并返回 stdout
-fn gdbus_call(args: &[&str]) -> Result<String, String> {
-    let output = std::process::Command::new("gdbus")
-        .args(args)
-        .env("DBUS_SESSION_BUS_ADDRESS", session_bus())
-        .output()
-        .map_err(|e| format!("gdbus: {}", e))?;
-
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        return Err(format!("gdbus failed: {}", stderr.trim()));
+/// 优先 /usr/bin/python3，不存在时回退 PATH 里的 python3。
+fn python_program() -> &'static str {
+    if Path::new("/usr/bin/python3").exists() {
+        "/usr/bin/python3"
+    } else {
+        "python3"
     }
-
-    Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
 }
 
-/// 从 gdbus monitor/call 的一行输出解析 Response 应答码。
+/// 纯函数（可单测）：把 Java 传入的捕获规格解析为 helper 参数。
+/// 支持：
+/// - `"portal"`（空串也等价 portal）：XDG portal 弹窗选窗口
+/// - `"monitor <connector>"`：GNOME Mutter 直连录显示器
+/// - `"area <x> <y> <w> <h>"`：GNOME Mutter 直连录区域（x/y 可为负，w/h 1..16384）
 ///
-/// **v1.5.2 issue3 代码级 bug① 修复**：旧实现取"行内第一个数字"——
-/// monitor 的信号行自带 object path
-/// `signal[6, /org/freedesktop/portal/desktop/request/1_60/wcr4242_3, …, Response, (uint32 0, …)]`，
-/// `1_60` 里的 "1" 先于 Response 参数被当成 code → **成功应答也判成 code=1
-/// → 假失败**。现在锚定行内第一个 "Response"，取其后第一个**独立**数字：
-/// - uintNN/intNN 类型名的一部分（数字紧跟字母/下划线）跳过——与
-///   extract_node_id_from_response 同规则；
-/// - 超长数字（解析溢出）跳过继续扫；
-/// - 旧风格 `Response (0,`、标注风格 `Response, (uint32 0,`、JSON 双引号
-///   风格都命中；行内无 "Response" 或无可解析数字 → None。
-fn parse_response_code(line: &str) -> Option<u32> {
-    let anchor = line.find("Response")? + "Response".len();
-    let tail = &line[anchor..];
-    let b = tail.as_bytes();
-    let mut i = 0usize;
-    while i < b.len() {
-        if b[i].is_ascii_digit() {
-            let start = i;
-            while i < b.len() && b[i].is_ascii_digit() {
-                i += 1;
-            }
-            // uint32 等类型名的数字：前一个字符是字母/下划线 → 不是应答码
-            if start > 0 && (b[start - 1].is_ascii_alphabetic() || b[start - 1] == b'_') {
-                continue;
-            }
-            if let Ok(code) = tail[start..i].parse::<u32>() {
-                return Some(code);
-            }
-            // 解析溢出（异常长数字）→ 继续向后扫
-        } else {
-            i += 1;
-        }
+/// 参数最终通过 `Command::args` 传 Python（不过 shell），此处校验值域与
+/// 字符集防止奇怪输入。
+pub fn helper_args_for_spec(spec: &str) -> Result<Vec<String>, String> {
+    let trimmed = spec.trim();
+    if trimmed.is_empty() {
+        return Ok(vec!["portal".to_string()]);
     }
-    None
-}
-
-/// 先订阅、后调用（v1.5.2 issue3 代码级 bug② 修复）。
-///
-/// Response 是一次性 D-Bus 信号：旧实现等 gdbus call 返回 request path 之后
-/// 才 spawn monitor，CreateSession/SelectSources 这类**秒回**的应答在订阅
-/// 生效前就发完了 → 永远收不到 → 10s 超时"假失败"。
-///
-/// 现在反转时序：spawn `timeout N gdbus monitor --dest … | grep -m1 -F <token>`
-/// → 等 ~200ms 让 AddMatch 订阅真正生效 → 调用方再发 gdbus call → 收管道
-/// stdout 解析。token 是本步的 handle_token（pid+自增序列，进程内唯一），
-/// request 对象路径 `…/request/<sender>/<token>` 必然含它，grep 按 token
-/// 精确匹配这一步的信号——不再需要（也无法提前知道）object path 过滤。
-struct PortalWaiter {
-    token: String,
-    child: Option<std::process::Child>,
-    timeout_secs: u64,
-}
-
-fn spawn_response_waiter(token: &str, timeout_secs: u64) -> Result<PortalWaiter, String> {
-    // token 字符集 [A-Za-z0-9_]（portal_token 生成），单引号包裹安全；
-    // grep -F 按完整 token 子串匹配 request 对象路径（新下划线格式仍含前缀与 token）。
-    let shell_cmd = format!(
-        "timeout {} gdbus monitor --session --dest org.freedesktop.portal.Desktop 2>/dev/null | grep -m1 -F -- '{}'",
-        timeout_secs, token
-    );
-    let child = std::process::Command::new("sh")
-        .args(["-c", &shell_cmd])
-        .env("DBUS_SESSION_BUS_ADDRESS", session_bus())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::null())
-        .spawn()
-        .map_err(|e| format!("monitor spawn: {}", e))?;
-    // 订阅生效窗口（D-Bus AddMatch 一个来回）；此后的应答必然进入管道。
-    std::thread::sleep(std::time::Duration::from_millis(200));
-    Ok(PortalWaiter { token: token.to_string(), child: Some(child), timeout_secs })
-}
-
-impl PortalWaiter {
-    /// 阻塞收管道输出并解析应答码。管道自身有 `timeout N` 上界：grep -m1
-    /// 命中即退（gdbus 随后 SIGPIPE 死），未命中由 timeout 兜底——本调用
-    /// 最多阻塞 N + 零头秒（Start 步 = 60s，等用户弹窗确认，超时保留）。
-    fn wait(mut self) -> Result<(u32, String), String> {
-        let child = self.child.take().ok_or("waiter reused")?;
-        let output = child
-            .wait_with_output()
-            .map_err(|e| format!("monitor wait: {}", e))?;
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        let line = stdout
-            .lines()
-            .find(|l| l.contains(&self.token))
-            .unwrap_or("")
-            .trim()
-            .to_string();
-        portal_log!(
-            "[portal] Response({}): {}",
-            self.token,
-            crate::utils::truncate_chars(&line, 240)
-        );
-        if line.is_empty() {
+    let parts: Vec<&str> = trimmed.split_whitespace().collect();
+    if parts.len() == 1 && parts[0] == "portal" {
+        return Ok(vec!["portal".to_string()]);
+    }
+    if parts.len() == 2 && parts[0] == "monitor" {
+        let connector = parts[1];
+        if connector.is_empty()
+            || connector.len() > 128
+            || connector.starts_with('-')
+            || !connector
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.')
+        {
             return Err(format!(
-                "no Response signal for token {} (timeout={}s — portal 没应答/用户没点确认?)",
-                self.token, self.timeout_secs
+                "显示器名称非法: {}",
+                crate::utils::truncate_chars(connector, 80)
             ));
         }
-        let code = parse_response_code(&line).ok_or_else(|| {
-            format!(
-                "Response line present but code unparsable: {}",
-                crate::utils::truncate_chars(&line, 120)
-            )
-        })?;
-        Ok((code, line))
+        return Ok(vec!["monitor".to_string(), connector.to_string()]);
     }
-
-    /// 提前放弃等待（gdbus call 本身已失败等路径）：杀掉滞留 monitor 子进程，
-    /// 防每次失败泄漏一条 timeout 全长的管道。
-    fn abort(mut self) {
-        if let Some(mut c) = self.child.take() {
-            let _ = c.kill();
-            let _ = c.wait();
+    if parts.len() == 5 && parts[0] == "area" {
+        let parse_i32 = |name: &str, s: &str| -> Result<i32, String> {
+            s.parse::<i32>()
+                .map_err(|_| format!("区域参数 {name} 不是整数: {s}"))
+        };
+        let x = parse_i32("x", parts[1])?;
+        let y = parse_i32("y", parts[2])?;
+        let w = parse_i32("w", parts[3])?;
+        let h = parse_i32("h", parts[4])?;
+        if !(1..=16384).contains(&w) || !(1..=16384).contains(&h) {
+            return Err(format!("区域宽高须在 1–16384 之间: {w}x{h}"));
         }
+        return Ok(vec![
+            "area".to_string(),
+            x.to_string(),
+            y.to_string(),
+            w.to_string(),
+            h.to_string(),
+        ]);
+    }
+    Err(format!(
+        "未知捕获规格: {}（支持 portal | monitor <名称> | area <x> <y> <w> <h>）",
+        crate::utils::truncate_chars(trimmed, 80)
+    ))
+}
+
+/// helper stdout 单行协议（纯函数解析，可单测）。
+#[derive(Debug, PartialEq, Eq)]
+pub enum HelperLine {
+    Progress(String),
+    Ok(u32),
+    Err(String),
+    Other(String),
+}
+
+pub fn parse_helper_line(line: &str) -> HelperLine {
+    let t = line.trim();
+    if t.is_empty() {
+        return HelperLine::Other(String::new());
+    }
+    if let Some(rest) = t.strip_prefix("PROGRESS ") {
+        HelperLine::Progress(rest.trim().to_string())
+    } else if let Some(rest) = t.strip_prefix("OK ") {
+        let val = rest.trim();
+        match val.parse::<u32>() {
+            Ok(id) if id > 0 => HelperLine::Ok(id),
+            _ => HelperLine::Err(format!(
+                "捕获助手返回非法节点 ID: {}",
+                crate::utils::truncate_chars(val, 120)
+            )),
+        }
+    } else if let Some(rest) = t.strip_prefix("ERR ") {
+        HelperLine::Err(rest.trim().to_string())
+    } else {
+        HelperLine::Other(t.to_string())
     }
 }
 
-/// 从 CreateSession 的 Response 信号中提取 session_handle
-/// Response 行形如（gdbus call 与 gdbus monitor 的引号/标注风格不同）:
-///   ... Response (uint32 0, {'session_handle': <'/org/freedesktop/portal/desktop/session/1_xxx/wcs1'>, ...})
-///   "session_handle": objectpath "/org/freedesktop/portal/desktop/session/1_xxx/wcs1"
-/// P1-4：旧实现只认"session_handle 之后第一对单引号"，在带类型标注
-/// （objectpath '/org/...'）或双引号打印时拿到的是 `: <objectpath ` 之类的
-/// 垃圾段而返回 None。改为扫描全行的引号片段（' 与 " 都认），取第一个
-/// 以 session 路径前缀开头的——对旧格式仍然成立（超集）。
-fn extract_session_handle(response: &str) -> Option<String> {
-    const PREFIX: &str = "/org/freedesktop/portal/desktop/session/";
-    let b = response.as_bytes();
-    let mut i = 0usize;
-    while i < b.len() {
-        let q = b[i];
-        if q == b'\'' || q == b'"' {
-            // 配对同类引号（对象路径本身不含引号）
-            if let Some(l) = response[i + 1..].find(q as char) {
-                let token = &response[i + 1..i + 1 + l];
-                if token.starts_with(PREFIX) {
-                    return Some(token.to_string());
-                }
-                i = i + 1 + l + 1; // 跳到闭引号之后
-                continue;
-            }
-        }
-        i += 1;
-    }
-    None
+/// spawn 捕获 helper（标准输出 piped 供协议读取；stderr 追加到诊断日志）。
+fn spawn_helper(args: &[String]) -> Result<Child, String> {
+    let stderr = match std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(HELPER_ERR_LOG)
+    {
+        Ok(f) => Stdio::from(f),
+        Err(_) => Stdio::null(),
+    };
+    let mut command = Command::new(python_program());
+    command
+        .arg("-c")
+        .arg(HELPER_SCRIPT)
+        .args(args)
+        .env("DBUS_SESSION_BUS_ADDRESS", session_bus())
+        .env("PYTHONIOENCODING", "utf-8")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(stderr);
+    let child = command
+        .spawn()
+        .map_err(|e| format!("启动捕获助手失败（缺少 python3 或 python3-gi？）: {e}"))?;
+    portal_log!(
+        "[portal] helper spawned: {} -c <script> {} (pid={})",
+        python_program(),
+        args.join(" "),
+        child.id()
+    );
+    Ok(child)
 }
 
-/// 通过 XDG Desktop Portal ScreenCast 启动捕获
-/// 返回 PipeWire 节点 ID。
+/// 启动一次桌面捕获（先回收上一轮残留，保持 P1-4 "一次 start 一个会话"语义）。
+/// 返回 PipeWire 节点 ID；内部已把节点接入 pw-stream 线程并登记 helper。
 ///
-/// 错误串规则（issue3 修复③④）：每一步失败都返回**带步骤名与原始原因**的
-/// Err（bridge 端截断 200 字符进 Java 异常，聊天回执可见是哪一步、为什么）；
-/// 同一信息以 [portal] step N/4 行落 kb.log。
-pub fn start_portal_capture() -> Result<u32, String> {
-    // P1-4：先回收上一轮残留（Java 侧漏 stop / start 失败半途），
-    // 保证"一次 start 对应一次会话+一个线程"，不再叠加泄漏。
+/// `spec` 见 `helper_args_for_spec`：`portal`（系统弹窗选窗口）/
+/// `monitor <connector>` / `area <x> <y> <w> <h>`。
+///
+/// 错误串带简短中文原因（经 bridge 截断进 Java 聊天回执），同时落 kb.log。
+pub fn start_portal_capture(spec: &str) -> Result<u32, String> {
     stop_portal_capture();
 
-    // 1. CreateSession
-    // P1-4：token 固定 wcs1/wcr1 → 第二次 start 被 portal 以重复 token 拒绝。
-    // 改为 pid+自增序列，进程内单调、重启后仍唯一（v1.6.4：下划线分隔）。
-    // v1.6.4 批 3：每轮（含重试）都生成**新 token** 并新建 waiter——失败
-    // attempt 可能已在 portal 侧留下同名 session/request，复用 token 会被
-    // 拒绝；失败路径先 abort() 回收 monitor 子进程再重试（不泄漏管道）。
-    let session = {
-        let mut attempt: u32 = 0;
-        loop {
-            let tok_session = portal_token("wcs");
-            let tok_request = portal_token("wcr");
-            if attempt == 0 {
-                portal_log!(
-                    "[portal] step 1/4 CreateSession (session_token={tok_session} request_token={tok_request})..."
-                );
-            } else {
-                portal_log!(
-                    "[portal] step 1/4 CreateSession retry {}/{} (session_token={tok_session} request_token={tok_request})...",
-                    attempt, CREATE_SESSION_MAX_RETRIES
-                );
+    let args = helper_args_for_spec(spec)?;
+    portal_log!(
+        "[portal] starting capture helper (spec={})",
+        crate::utils::truncate_chars(spec.trim(), 120)
+    );
+    let mut child = spawn_helper(&args)?;
+    let stdout = match child.stdout.take() {
+        Some(s) => s,
+        None => {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err("捕获助手 stdout 不可用".to_string());
+        }
+    };
+    let mut reader = BufReader::new(stdout);
+    let mut line = String::new();
+    let node_id = loop {
+        line.clear();
+        match reader.read_line(&mut line) {
+            Ok(0) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!(
+                    "捕获助手未返回节点即退出（stderr 见 {HELPER_ERR_LOG}）"
+                ));
             }
-            // 时序（bug② 修复）：先订阅，再发调用。
-            let waiter = match spawn_response_waiter(&tok_request, 10) {
-                Ok(w) => w,
-                Err(e) => {
-                    portal_log!("[portal] step 1/4 FAILED: monitor: {e}");
-                    return Err(format!("CreateSession monitor: {e}"));
+            Ok(_) => match parse_helper_line(&line) {
+                HelperLine::Progress(msg) => {
+                    portal_log!("[portal] {}", msg);
                 }
-            };
-            let session_opts = format!(
-                "{{'session_handle_token': <'{}'>, 'handle_token': <'{}'>}}",
-                tok_session, tok_request
-            );
-            let out = match gdbus_call(&[
-                "call", "--session",
-                "--dest", "org.freedesktop.portal.Desktop",
-                "--object-path", "/org/freedesktop/portal/desktop",
-                "--method", "org.freedesktop.portal.ScreenCast.CreateSession",
-                &session_opts,
-            ]) {
-                Ok(v) => v,
-                Err(e) => {
-                    waiter.abort();
-                    if should_retry_create_session(attempt, &e) {
-                        attempt += 1;
+                HelperLine::Ok(id) => break id,
+                HelperLine::Err(msg) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    portal_log!(
+                        "[portal] helper failed: {}",
+                        crate::utils::truncate_chars(&msg, 240)
+                    );
+                    return Err(format!("捕获失败: {msg}"));
+                }
+                HelperLine::Other(t) => {
+                    if !t.is_empty() {
                         portal_log!(
-                            "[portal] step 1/4 retry after NoReply ({}/{}, {}ms 后重建 waiter 与新 token): {}",
-                            attempt, CREATE_SESSION_MAX_RETRIES, CREATE_SESSION_RETRY_DELAY_MS, e
+                            "[portal] helper: {}",
+                            crate::utils::truncate_chars(&t, 240)
                         );
-                        std::thread::sleep(std::time::Duration::from_millis(
-                            CREATE_SESSION_RETRY_DELAY_MS,
-                        ));
-                        continue;
                     }
-                    portal_log!("[portal] step 1/4 FAILED: call: {e}");
-                    return Err(format!("CreateSession call failed: {e}"));
                 }
-            };
-            // 返回: (objectpath '/org/.../wcr…',)
-            let req1 = match extract_object_path(&out) {
-                Ok(p) => p,
-                Err(e) => {
-                    waiter.abort();
-                    portal_log!("[portal] step 1/4 FAILED: reply path ({e}) in: {}", crate::utils::truncate_chars(&out, 120));
-                    return Err(format!("CreateSession reply path: {e}"));
-                }
-            };
-            portal_log!("[portal] step 1/4 request object: {req1}");
-
-            let (code, create_response) = match waiter.wait() {
-                Ok(v) => v,
-                Err(e) => {
-                    portal_log!("[portal] step 1/4 FAILED: {e}");
-                    return Err(format!("CreateSession response: {e}"));
-                }
-            };
-            if code != 0 {
-                portal_log!("[portal] step 1/4 FAILED: portal 返回 code={code}（0=成功 1=用户取消 2=其他）");
-                return Err(format!("CreateSession refused: code={code}"));
+            },
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!("读取捕获助手输出失败: {e}"));
             }
-            // session_handle 从 Response 中提取，而不是靠固定 token 硬编码推导
-            // （硬编码 replace("wcr1","wcs1") 依赖 handle_token 恰好是 wcr1/wcs1，
-            //   一旦 portal 返回不同 token 就会得到错误路径）
-            let session = match extract_session_handle(&create_response) {
-                Some(s) => s,
-                None => {
-                    portal_log!("[portal] step 1/4 FAILED: cannot extract session_handle");
-                    return Err("CreateSession: cannot extract session_handle from Response".to_string());
-                }
-            };
-            portal_log!("[portal] step 1/4 OK — session={session}");
-            break session;
         }
     };
 
-    // 会话已建立——立即登记，此后任何失败路径都能被 stop_portal_capture 关闭
+    // 先登记 helper（之后任何失败路径 stop 都能杀掉它 → 撤会话/录屏指示），
+    // 再让 start_pw_stream 补 quit/线程句柄。锁 guard 必须在调用
+    // start_pw_stream 前释放（后者也会锁 CAPTURE）。
     match CAPTURE.lock() {
-        Ok(mut g) => *g = Some(CaptureEntry {
-            quit: Arc::new(AtomicBool::new(false)),
-            join: None,
-            session: Some(session.clone()),
-        }),
-        Err(e) => return Err(format!("lock: {e}")),
+        Ok(mut g) => {
+            *g = Some(CaptureEntry {
+                quit: Arc::new(AtomicBool::new(false)),
+                join: None,
+                helper: Some(child),
+            });
+        }
+        Err(e) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(format!("lock: {e}"));
+        }
     }
 
-    // 说明（v1.6.4）：仅 CreateSession 对 NoReply 重试（上一步已覆盖 portal
-    // 崩溃/重启场景）；后续步骤若 NoReply 说明会话已随 portal 崩溃，直接报错
-    // 由 stop_portal_capture 清理，不自动重试以免重复弹选窗确认。
-    // 2. SelectSources
-    let tok_select = portal_token("wcr");
-    portal_log!("[portal] step 2/4 SelectSources (token={tok_select})...");
-    let waiter = match spawn_response_waiter(&tok_select, 10) {
-        Ok(w) => w,
-        Err(e) => {
-            portal_log!("[portal] step 2/4 FAILED: {e}");
-            stop_portal_capture();
-            return Err(format!("SelectSources monitor: {e}"));
-        }
-    };
-    let select_opts = format!("{{'handle_token': <'{}'>, 'types': <uint32 2>, 'multiple': <false>}}", tok_select);
-    let out = match gdbus_call(&[
-        "call", "--session",
-        "--dest", "org.freedesktop.portal.Desktop",
-        "--object-path", "/org/freedesktop/portal/desktop",
-        "--method", "org.freedesktop.portal.ScreenCast.SelectSources",
-        &session,
-        &select_opts,
-    ]) {
-        Ok(v) => v,
-        Err(e) => {
-            waiter.abort();
-            portal_log!("[portal] step 2/4 FAILED: call: {e}");
-            stop_portal_capture();
-            return Err(format!("SelectSources call failed: {e}"));
-        }
-    };
-    let req2 = match extract_object_path(&out) {
-        Ok(p) => p,
-        Err(e) => {
-            waiter.abort();
-            portal_log!("[portal] step 2/4 FAILED: reply path: {e}");
-            stop_portal_capture();
-            return Err(format!("SelectSources reply path: {e}"));
-        }
-    };
-    portal_log!("[portal] step 2/4 request object: {req2}");
-    let (code, _) = match waiter.wait() {
-        Ok(v) => v,
-        Err(e) => {
-            portal_log!("[portal] step 2/4 FAILED: {e}");
-            stop_portal_capture();
-            return Err(format!("SelectSources response: {e}"));
-        }
-    };
-    if code != 0 {
-        portal_log!("[portal] step 2/4 FAILED: portal 返回 code={code}");
+    if let Err(e) = start_pw_stream(node_id) {
         stop_portal_capture();
-        return Err(format!("SelectSources refused: code={code}"));
+        return Err(format!("PipeWire 流连接失败（node {node_id}）: {e}"));
     }
-    portal_log!("[portal] step 2/4 OK");
-
-    // 3. Start (用户需要在弹窗中确认；60s 等待窗口——保留，见 v1.5.2 评审⑤)
-    let tok_start = portal_token("wcr");
-    portal_log!("[portal] step 3/4 Start (token={tok_start})——请在弹窗中选择窗口并点击分享（60s 内）...");
-    let waiter = match spawn_response_waiter(&tok_start, 60) {
-        Ok(w) => w,
-        Err(e) => {
-            portal_log!("[portal] step 3/4 FAILED: {e}");
-            stop_portal_capture();
-            return Err(format!("Start monitor: {e}"));
-        }
-    };
-    let start_opts = format!("{{'handle_token': <'{}'>}}", tok_start);
-    let out = match gdbus_call(&[
-        "call", "--session",
-        "--dest", "org.freedesktop.portal.Desktop",
-        "--object-path", "/org/freedesktop/portal/desktop",
-        "--method", "org.freedesktop.portal.ScreenCast.Start",
-        &session,
-        "''",
-        &start_opts,
-    ]) {
-        Ok(v) => v,
-        Err(e) => {
-            waiter.abort();
-            portal_log!("[portal] step 3/4 FAILED: call: {e}");
-            stop_portal_capture();
-            return Err(format!("Start call failed: {e}"));
-        }
-    };
-    let req3 = match extract_object_path(&out) {
-        Ok(p) => p,
-        Err(e) => {
-            waiter.abort();
-            portal_log!("[portal] step 3/4 FAILED: reply path: {e}");
-            stop_portal_capture();
-            return Err(format!("Start reply path: {e}"));
-        }
-    };
-    portal_log!("[portal] step 3/4 request object: {req3}");
-
-    let (code, response) = match waiter.wait() {
-        Ok(v) => v,
-        Err(e) => {
-            portal_log!("[portal] step 3/4 FAILED: {e}");
-            stop_portal_capture();
-            return Err(format!("Start response: {e}"));
-        }
-    };
-    if code != 0 {
-        // 用户在弹窗里点了取消/超时：会话同样必须关闭，否则"正在录屏"指示灯长亮
-        portal_log!("[portal] step 3/4 FAILED: portal 返回 code={code}（1=用户取消）");
-        stop_portal_capture();
-        return Err(format!("Start refused/cancelled: code={code}"));
-    }
-    portal_log!("[portal] step 3/4 OK — 用户已确认");
-
-    // 4. 从 Response 中提取 PipeWire 节点 ID
-    let node_id = match extract_node_id_from_response(&response) {
-        Ok(id) => id,
-        Err(e) => {
-            portal_log!("[portal] step 4/4 FAILED: {e}");
-            stop_portal_capture();
-            return Err(format!("node id extraction: {e}"));
-        }
-    };
-    portal_log!("[portal] step 4/4 OK — PipeWire node: {node_id}");
-
+    portal_log!(
+        "[portal] capture ready (node={}, spec={})",
+        node_id,
+        crate::utils::truncate_chars(spec.trim(), 120)
+    );
     Ok(node_id)
 }
 
-/// P1-4：关闭捕获——退线程、清帧槽、Close portal Session。幂等：未启动/已停止时空操作。
+/// 同步枚举可选显示器（GNOME Mutter DisplayConfig / DRM sysfs 兜底）。
+/// 成功返回多行文本：每行 `MON <connector> <W>x<H>`。
+pub fn list_portal_monitors() -> Result<String, String> {
+    let output = Command::new(python_program())
+        .arg("-c")
+        .arg(HELPER_SCRIPT)
+        .arg("list")
+        .env("DBUS_SESSION_BUS_ADDRESS", session_bus())
+        .env("PYTHONIOENCODING", "utf-8")
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|e| format!("启动捕获助手失败（缺少 python3 或 python3-gi？）: {e}"))?;
+    let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    if output.status.success() {
+        if stdout.is_empty() {
+            return Err("未发现任何可捕获的显示器".to_string());
+        }
+        return Ok(stdout);
+    }
+    let err_line = stdout
+        .lines()
+        .find_map(|l| l.trim().strip_prefix("ERR ").map(|s| s.trim().to_string()))
+        .or_else(|| {
+            let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+            if stderr.is_empty() {
+                None
+            } else {
+                Some(stderr)
+            }
+        })
+        .unwrap_or_else(|| {
+            format!(
+                "捕获助手 list 失败（退出码 {:?}）",
+                output.status.code()
+            )
+        });
+    Err(crate::utils::truncate_chars(&err_line, 200))
+}
+
+/// P1-4：关闭捕获——退线程、清帧槽、杀 helper（关闭 D-Bus 连接 → portal/Mutter
+/// 自动撤销会话与桌面"正在录屏"指示）。幂等：未启动/已停止时空操作。
 ///
 /// 由 portal_capture_stop（Java stop 路径）与 start 的失败/重入路径调用。
 /// join 有界（pw-stream 线程每 ≤50ms 检查一次 quit 标志），在 Java 调用线程上等待可接受。
@@ -510,65 +365,13 @@ pub fn stop_portal_capture() {
     if let Ok(mut g) = CAPTURE_FRAMES.lock() {
         *g = None;
     }
-    // 4. Session.Close：撤掉桌面的"正在录屏"指示并释放 portal 侧资源
-    if let Some(session) = entry.session.take() {
-        close_session(&session);
+    // 4. 杀 helper：D-Bus 连接关闭，portal/Mutter 撤销会话与录屏指示
+    if let Some(mut helper) = entry.helper.take() {
+        let pid = helper.id();
+        let _ = helper.kill();
+        let _ = helper.wait();
+        portal_log!("[portal] capture helper stopped (pid={})", pid);
     }
-}
-
-fn close_session(session_path: &str) {
-    match gdbus_call(&[
-        "call", "--session",
-        "--dest", "org.freedesktop.portal.Desktop",
-        "--object-path", session_path,
-        "--method", "org.freedesktop.portal.Session.Close",
-    ]) {
-        Ok(_) => portal_log!("[portal] Session closed: {}", session_path),
-        Err(e) => portal_log!("[portal] Session.Close {} failed: {}", session_path, e),
-    }
-}
-
-fn extract_object_path(s: &str) -> Result<String, String> {
-    // 格式: (objectpath '/org/freedesktop/portal/desktop/request/1_109/wr1',)
-    let start = s.find('\'').ok_or("no quote")?;
-    let rest = &s[start + 1..];
-    let end = rest.find('\'').ok_or("no closing quote")?;
-    Ok(rest[..end].to_string())
-}
-
-fn extract_node_id_from_response(response: &str) -> Result<u32, String> {
-    // Response 格式: Response(uint32 0, @a{sv} {...streams: [(uint32 NODE_ID, {...})]...})
-    // 取 "streams" 之后的第一个独立数字作为 node_id。
-    // P1-4 加固：旧实现按"非数字分段"取第一个数字串——带类型标注的打印
-    // （[(uint32 42, ...)]）会先撞上 "uint32" 里的 32，连到错误节点。
-    // 现在跳过紧跟在字母后面的数字段（uintNN/intNN 等类型名的一部分），
-    // 仍然取后面第一个 >0 的数；对无标注格式 [(42, ...)] 行为不变。
-    if let Some(pos) = response.find("streams") {
-        let rest = &response[pos..];
-        let b = rest.as_bytes();
-        let mut i = 0usize;
-        while i < b.len() {
-            if b[i].is_ascii_digit() {
-                let start = i;
-                while i < b.len() && b[i].is_ascii_digit() {
-                    i += 1;
-                }
-                // 前一个字符是字母 → 是类型名（uint32 等）的一部分，跳过
-                if start > 0 && (b[start - 1].is_ascii_alphabetic() || b[start - 1] == b'_') {
-                    continue;
-                }
-                if let Ok(id) = rest[start..i].parse::<u32>() {
-                    if id > 0 {
-                        return Ok(id);
-                    }
-                }
-            } else {
-                i += 1;
-            }
-        }
-    }
-
-    Err(format!("cannot extract node ID from: {}", &response[..response.len().min(500)]))
 }
 
 /// 把 PipeWire 常见的 BGRx/BGRA/RGBA 帧统一转换为 RGBA（每像素4字节，R,G,B,A）
@@ -621,7 +424,7 @@ pub fn start_pw_stream(node_id: u32) -> Result<(), String> {
 
     let mut guard = CAPTURE.lock().map_err(|e| format!("lock: {}", e))?;
     match guard.as_mut() {
-        // 正常路径：start_portal_capture 已建条目（含 session），补线程句柄
+        // 正常路径：start_portal_capture 已建条目（含 session/helper），补线程句柄
         Some(entry) => {
             entry.quit = quit;
             entry.join = Some(join);
@@ -629,7 +432,11 @@ pub fn start_pw_stream(node_id: u32) -> Result<(), String> {
         // 乱序调用防御（只有 start_pw_stream 没有 start_portal_capture）：
         // 也登记进 CAPTURE，保证 stop 能收线程
         None => {
-            *guard = Some(CaptureEntry { quit, join: Some(join), session: None });
+            *guard = Some(CaptureEntry {
+                quit,
+                join: Some(join),
+                helper: None,
+            });
         }
     }
 
@@ -792,150 +599,98 @@ pub fn get_frame() -> Option<FrameData> {
 mod portal_tests {
     use super::*;
 
-    // ── issue3 bug① 回归：Response 应答码锚定解析 ────────────────────
+    // ── v1.6.5 helper 协议/规格纯函数回归 ──────────────────────────
 
     #[test]
-    fn parse_code_object_path_digits_do_not_leak() {
-        // gdbus monitor 真实信号行：前缀数字 "6"、object path 的 "1_60" 与
-        // unique name ":1.24" 全部出现在 Response 之前——旧"行内第一个数字"
-        // 把它们当码，成功应答（uint32 0）被判成非 0 → 假失败。
-        let line = "signal[6, /org/freedesktop/portal/desktop/request/1_60/wcr4242_3, :1.24, org.freedesktop.portal.Request, Response, (uint32 0, {})]";
-        assert_eq!(parse_response_code(line), Some(0));
+    fn helper_args_portal_and_default() {
+        assert_eq!(helper_args_for_spec("portal").unwrap(), vec!["portal"]);
+        assert_eq!(helper_args_for_spec("").unwrap(), vec!["portal"]);
+        assert_eq!(helper_args_for_spec("  ").unwrap(), vec!["portal"]);
+        // 多余参数/未知模式拒收（不把半截规格传给 helper）
+        assert!(helper_args_for_spec("portal extra").is_err());
+        assert!(helper_args_for_spec("window").is_err());
     }
 
     #[test]
-    fn parse_code_new_and_legacy_styles() {
-        // 旧风格（gdbus call 打印）：无类型标注
-        assert_eq!(parse_response_code("Response (0, {'x': <1>})"), Some(0));
-        // 取消=1、其他=2 必须如实透出（聊天回执带码值）
-        assert_eq!(parse_response_code("Response (uint32 1, @a{sv} {})"), Some(1));
-        let cancelled = "signal[3, /org/freedesktop/portal/desktop/request/1_9/wcr7_2, :1.11, org.freedesktop.portal.Request, Response, (uint32 2, {\"message\": <'user dismissed'>})]";
-        assert_eq!(parse_response_code(cancelled), Some(2));
-        // JSON 双引号风格：payload 里 "1_7" 在应答码之后，不干扰
-        assert_eq!(parse_response_code("\"Response (0, {\\\"x\\\": <'1_7'>})\""), Some(0));
-    }
-
-    #[test]
-    fn parse_code_skips_type_annotations_and_junk() {
-        // uintNN 类型名的数字不能当应答码
-        assert_eq!(parse_response_code("Response (uint64 0, {})"), Some(0));
-        // 异常超长数字（解析溢出）跳过继续扫
-        assert_eq!(parse_response_code("Response (99999999999999999999, uint32 0)"), Some(0));
-        // 行内没有 Response 信号名 / 没有可解析数字 → None（调用方判失败）
-        assert_eq!(parse_response_code("signal[1, /org/freedesktop/portal/desktop/session/1_2/wcs3]"), None);
-        assert_eq!(parse_response_code("Response, ()"), None);
-        assert_eq!(parse_response_code(""), None);
-        // 小写 payload 键不是锚点，真正的 "Response" 才锚定
-        assert_eq!(parse_response_code("{\"response\": 7} Response (0,)"), Some(0));
-    }
-
-    #[test]
-    fn portal_tokens_are_unique_and_valid_dbus_tokens() {
-        // P1-4：固定 wcs1/wcr1 会让第二次 start 被 portal 以重复 token 拒绝。
-        // v1.6.4：token 必须是合法 D-Bus object path 元素（[A-Za-z0-9_]，字母
-        // 开头）；旧格式的 '-' 会让 portal 1.20.3 SIGSEGV。
-        let mut seen = std::collections::HashSet::new();
-        for _ in 0..200 {
-            let a = portal_token("wcs");
-            let b = portal_token("wcr");
-            assert!(a.starts_with("wcs"), "prefix 丢失: {a}");
-            assert!(b.starts_with("wcr"), "prefix 丢失: {b}");
-            for t in [&a, &b] {
-                assert!(
-                    t.chars().next().is_some_and(|c| c.is_ascii_alphabetic()),
-                    "token 须以字母开头: {t}"
-                );
-                assert!(!t.contains('-'), "token 不得含连字符: {t}");
-                assert!(
-                    t.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'),
-                    "非法 token 字符（portal 1.20.3 对 '-' SIGSEGV）: {t}"
-                );
-            }
-            assert!(seen.insert(a.clone()) && seen.insert(b.clone()), "token 重复: {a}/{b}");
-        }
-        // 进程内单调格式：<prefix><pid>_<seq>
-        let tok = portal_token("wcs");
-        let pid = std::process::id().to_string();
-        let rest = tok.strip_prefix("wcs").expect("prefix missing");
-        let expected_prefix = format!("{pid}_");
-        assert!(rest.starts_with(&expected_prefix), "unexpected token shape: {tok}");
-        assert!(
-            rest[expected_prefix.len()..].chars().all(|c| c.is_ascii_digit()),
-            "seq not numeric: {tok}"
-        );
-    }
-
-    #[test]
-    fn new_token_format_still_matches_monitor_response_line() {
-        // spawn_response_waiter 用 `grep -F <token>` 过滤 gdbus monitor 输出：
-        // 新下划线 token 仍出现在 request 对象路径与 Response 信号行内。
-        let tok = portal_token("wcr");
-        let sig = format!(
-            "signal[6, /org/freedesktop/portal/desktop/request/1000_42/{tok}, :1.24, org.freedesktop.portal.Request, Response, (uint32 0, {{'session_handle': <'/org/freedesktop/portal/desktop/session/1000_42/wcs1000_1'>}})]"
-        );
-        assert!(sig.contains(&tok));
-        assert_eq!(parse_response_code(&sig), Some(0));
+    fn helper_args_monitor_validates_connector() {
         assert_eq!(
-            extract_session_handle(&sig).as_deref(),
-            Some("/org/freedesktop/portal/desktop/session/1000_42/wcs1000_1")
+            helper_args_for_spec("monitor eDP-1").unwrap(),
+            vec!["monitor", "eDP-1"]
         );
-    }
-
-    #[test]
-    fn no_reply_error_detection_covers_real_portal_crash_stderr() {
-        // 用户真机复现的错误串（portal SIGSEGV 后调用方拿到的 NoReply）
-        let real = "gdbus failed: 错误：GDBus.Error:org.freedesktop.DBus.Error.NoReply: Message recipient disconnected from message bus without replying";
-        assert!(is_no_reply_error(real));
-        assert!(is_no_reply_error("GDBus.Error:org.freedesktop.DBus.Error.NoReply: x"));
-        assert!(!is_no_reply_error("gdbus failed: 错误：GDBus.Error:org.freedesktop.DBus.Error.ServiceUnknown: x"));
-        assert!(!is_no_reply_error("gdbus failed: 错误：GDBus.Error:org.freedesktop.DBus.Error.Failed: denied"));
-        assert!(!is_no_reply_error(""));
-    }
-
-    #[test]
-    fn create_session_retry_policy_is_bounded() {
-        let noreply = "GDBus.Error:org.freedesktop.DBus.Error.NoReply: disconnected";
-        assert!(should_retry_create_session(0, noreply));
-        assert!(should_retry_create_session(1, noreply));
-        // 最多重试 2 次（attempt=2 即已重试 2 次，不再继续）
-        assert!(!should_retry_create_session(2, noreply));
-        // 仅针对 NoReply；其他错误不重试
-        assert!(!should_retry_create_session(0, "ServiceUnknown"));
-        assert!(!should_retry_create_session(0, "Timeout was reached"));
-    }
-
-    #[test]
-    fn extract_session_handles_quoted_and_annotated_forms() {
-        // gdbus call 风格：'...' 直接包裹
-        let line = "Response (uint32 0, {'session_handle': <'/org/freedesktop/portal/desktop/session/1_42/wcs12345_7'>, })";
         assert_eq!(
-            extract_session_handle(line).as_deref(),
-            Some("/org/freedesktop/portal/desktop/session/1_42/wcs12345_7")
+            helper_args_for_spec("  monitor DP-2  ").unwrap(),
+            vec!["monitor", "DP-2"]
         );
-        // gdbus monitor 风格："..." + objectpath 类型标注
-        let line2 = "  \"session_handle\": objectpath \"/org/freedesktop/portal/desktop/session/1_7/wcs99_3\"\n";
-        assert_eq!(
-            extract_session_handle(line2).as_deref(),
-            Some("/org/freedesktop/portal/desktop/session/1_7/wcs99_3")
-        );
-        // 混入 request token 干扰也不误取
-        let line3 = "Response (uint32 0, {'x': <'wcs5_1'>, 'session_handle': <'/org/freedesktop/portal/desktop/session/1_9/wcs5_2'>})";
-        assert_eq!(
-            extract_session_handle(line3).as_deref(),
-            Some("/org/freedesktop/portal/desktop/session/1_9/wcs5_2")
-        );
-        assert_eq!(extract_session_handle("Response (uint32 1, {})"), None);
+        assert!(helper_args_for_spec("monitor").is_err());
+        assert!(helper_args_for_spec("monitor eDP-1 extra").is_err());
+        assert!(helper_args_for_spec("monitor -bad").is_err());
+        assert!(helper_args_for_spec("monitor 'x;rm'").is_err());
+        assert!(helper_args_for_spec("monitor ../x").is_err());
+        assert!(helper_args_for_spec(&format!("monitor {}", "a".repeat(200))).is_err());
     }
 
     #[test]
-    fn extract_node_id_skips_type_annotation_digits() {
-        // 带类型标注：uint32 的 "32" 是类型名的一部分，不能当 node id
-        let annotated = "Response (uint32 0, {'streams': [(uint32 1899, {'node.id': <1899>})], })";
-        assert_eq!(extract_node_id_from_response(annotated), Ok(1899));
-        // 无标注格式行为不变
-        let plain = "Response (0, {'streams': [(42, {})], })";
-        assert_eq!(extract_node_id_from_response(plain), Ok(42));
-        assert!(extract_node_id_from_response("nothing here").is_err());
+    fn helper_args_area_parses_negative_and_bounds() {
+        assert_eq!(
+            helper_args_for_spec("area -10 -20 640 480").unwrap(),
+            vec!["area", "-10", "-20", "640", "480"]
+        );
+        assert_eq!(
+            helper_args_for_spec("area 0 0 1 1").unwrap(),
+            vec!["area", "0", "0", "1", "1"]
+        );
+        assert_eq!(
+            helper_args_for_spec("area 0 0 16384 16384").unwrap(),
+            vec!["area", "0", "0", "16384", "16384"]
+        );
+        // w/h 越界或非法整数/缺参拒收
+        assert!(helper_args_for_spec("area 0 0 0 480").is_err());
+        assert!(helper_args_for_spec("area 0 0 640 0").is_err());
+        assert!(helper_args_for_spec("area 0 0 640 16385").is_err());
+        assert!(helper_args_for_spec("area 0 0 640").is_err());
+        assert!(helper_args_for_spec("area 0 0 640 480 12").is_err());
+        assert!(helper_args_for_spec("area a 0 640 480").is_err());
+    }
+
+    #[test]
+    fn parse_helper_line_protocol() {
+        assert_eq!(
+            parse_helper_line("PROGRESS step 1/4 CreateSession...\n"),
+            HelperLine::Progress("step 1/4 CreateSession...".to_string())
+        );
+        assert_eq!(parse_helper_line("OK 97\n"), HelperLine::Ok(97));
+        assert_eq!(
+            parse_helper_line("ERR 用户取消\n"),
+            HelperLine::Err("用户取消".to_string())
+        );
+        // 非法节点 ID 走 Err，不把 0 当合法节点（会导致连错流/静默失败）
+        assert_eq!(
+            parse_helper_line("OK 0\n"),
+            HelperLine::Err("捕获助手返回非法节点 ID: 0".to_string())
+        );
+        assert_eq!(
+            parse_helper_line("OK abc\n"),
+            HelperLine::Err("捕获助手返回非法节点 ID: abc".to_string())
+        );
+        // 空行忽略，未知行只记日志不当作成功
+        assert_eq!(parse_helper_line("\n"), HelperLine::Other(String::new()));
+        assert_eq!(
+            parse_helper_line("something else\n"),
+            HelperLine::Other("something else".to_string())
+        );
+    }
+
+    #[test]
+    fn helper_script_embeds_all_modes() {
+        // include_str! 在编译期嵌入脚本；确保关键协议/接口没被误删
+        assert!(HELPER_SCRIPT.contains("PROGRESS "));
+        assert!(HELPER_SCRIPT.contains("SelectSources"));
+        assert!(HELPER_SCRIPT.contains("CreateSession"));
+        assert!(HELPER_SCRIPT.contains("PipeWireStreamAdded"));
+        assert!(HELPER_SCRIPT.contains("RecordMonitor"));
+        assert!(HELPER_SCRIPT.contains("RecordArea"));
+        assert!(HELPER_SCRIPT.contains("GetCurrentState"));
+        assert!(HELPER_SCRIPT.contains("MON "));
     }
 
     #[test]
