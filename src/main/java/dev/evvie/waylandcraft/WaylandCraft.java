@@ -510,7 +510,12 @@ public class WaylandCraft implements ClientModInitializer {
 		// v1.6.6：虚拟捕获窗在首帧到达前 hasTexture=false（isValid 语义要求 alive&&纹理），
 		// 不能因此被当死窗移除——存活期间保留，等 CaptureSession 首帧/停止标死。
 		displays.removeIf((d) -> !d.isValid() && !(d.isVirtualCapture() && d.window.isAlive()));
-		displays.forEach((d) -> d.updateGeometry());
+		displays.forEach((d) -> {
+			d.updateGeometry();
+			// v1.6.7：100% 遵守分辨率——按逻辑目标覆盖显示尺寸（终端等客户端
+			// 自行 snap 到字符网格时，合成器在显示层强制缩放到目标尺寸）。
+			applyLogicalSize(d);
+		});
 		
 		// 窗口分辨率变化后重新执行垂直钳制（底部不低于地面 0.4 格）
 		displays.forEach((d) -> d.clampIfResized());
@@ -1934,6 +1939,32 @@ public class WaylandCraft implements ClientModInitializer {
 		displays.add(display);
 		
 		return display;
+	}
+
+	/**
+	 * v1.6.7（用户项 3：100% 遵守分辨率）：每 tick 为显示计算逻辑目标尺寸。
+	 * 常规 toplevel：/wl resize 首选（两维 >0）优先，否则显式全局分辨率
+	 * （无 per-window 尺寸时），与 physical geometry 相同/auto/无效 → 0/0 清除；
+	 * 虚拟捕获窗及非 toplevel 一律清除（永不覆盖）。实际缩放/命中换算在
+	 * WindowDisplay 内完成。
+	 */
+	private void applyLogicalSize(WindowDisplay d) {
+		if(d.isVirtualCapture() || !(d.window instanceof WLCToplevel toplevel)) {
+			d.setLogicalSize(0, 0);
+			return;
+		}
+		int geometryWidth = toplevel.geometry != null ? toplevel.geometry.width() : 0;
+		int geometryHeight = toplevel.geometry != null ? toplevel.geometry.height() : 0;
+		String globalResolution = settings != null ? settings.getGlobalResolution() : WindowSizePolicy.AUTO;
+		WindowSizePolicy.Resolution target = WindowSizePolicy.resolveLogicalDisplaySize(
+				toplevel.preferredWidth, toplevel.preferredHeight,
+				globalResolution, geometryWidth, geometryHeight);
+		if(target != null) {
+			d.setLogicalSize(target.width(), target.height());
+		}
+		else {
+			d.setLogicalSize(0, 0);
+		}
 	}
 	
 	public @Nullable WindowDisplay findCoreDisplay() {
