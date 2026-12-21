@@ -411,10 +411,9 @@ fn convert_frame_to_rgba(
         Some(n) => n,
         None => return Vec::new(),
     };
-    let max_out = match row_bytes.checked_mul(h) {
-        Some(n) => n,
-        None => return Vec::new(),
-    };
+    if row_bytes.checked_mul(h).is_none() {
+        return Vec::new();
+    }
     // 0 表示紧凑排列；小于一行宽度的 stride 视为无效，回退连续布局。
     let effective_stride = if stride >= row_bytes { stride } else { row_bytes };
 
@@ -445,8 +444,9 @@ fn convert_frame_to_rgba(
         _ => Layout::PassThrough,
     };
 
-    let mut out = Vec::with_capacity(max_out);
-    out.resize(available_pixels * 4, 0);
+    // 按实际可转换像素数一次性分配（旧实现按理论最大 max_out 预留容量，
+    // 短输入/异常尺寸下会多占内存）。
+    let mut out = vec![0u8; available_pixels * 4];
     let mut out_pixels = out.chunks_exact_mut(4);
     'rows: for row in 0..h {
         let row_start = match row.checked_mul(effective_stride) {
@@ -686,6 +686,131 @@ pub fn get_frame() -> Option<Arc<FrameData>> {
     latest.take()
 }
 
+// ═══════════════ v1.6.7：零 Java 堆分配的 direct-buffer 帧读取 ═══════════════
+//
+// 旧 JNI `portal_capture_frame` 每帧新建 Rust Vec + JNI byte[]（4.2MB/帧
+// @30fps），GC 压力与停顿明显。新 JNI `portal_capture_frame_into` 直接把
+// [width u32 LE][height u32 LE][rgba...] 拷进 Java 侧已分配的 direct buffer
+// （`MemoryUtil.memAddress`），Java 堆零分配。
+//
+// 返回约定：
+// - `0`：无新帧（不消费）或 ptr==0 / capacity<=0；
+// - `>0`：写入字节数（帧已消费）；
+// - `<0`：缓冲区不足（帧保留不消费），`-needed`；needed 超出 i32 范围时
+//   `i32::MIN`。
+
+/// 帧线协议头长度：`[width u32 LE][height u32 LE]`。
+pub const FRAME_HEADER_BYTES: usize = 8;
+
+/// 纯函数（可单测）：一帧的线协议字节数 = 8 字节头 + RGBA 数据。
+/// 溢出时返回 None（防御异常长度，绝不 panic/回绕）。
+pub fn frame_wire_size(data_len: usize) -> Option<usize> {
+    data_len.checked_add(FRAME_HEADER_BYTES)
+}
+
+/// 纯函数（可单测）：缓冲区不足时返回给 Java 的负哨兵。
+/// `needed <= i32::MAX` → `-(needed as i32)`；否则 `i32::MIN`
+/// （避免 `-needed` 在 i32 溢出/回绕成非负值）。
+pub fn buffer_too_small_code(needed: usize) -> i32 {
+    if needed <= i32::MAX as usize {
+        -(needed as i32)
+    } else {
+        i32::MIN
+    }
+}
+
+/// 纯函数（可单测）：判断 needed 字节能否写入 capacity 字节缓冲区。
+/// Ok(写入字节数) / Err(负哨兵：帧不消费，调用方放大缓冲后重试)。
+pub fn plan_frame_copy(needed: usize, capacity: usize) -> Result<i32, i32> {
+    // capacity 来自 jint（≤ i32::MAX）；needed 也可能 > i32::MAX（超大帧）。
+    // 先判容量，再判 i32 可表示性，避免 `needed as i32` 截断。
+    if needed > capacity || needed > i32::MAX as usize {
+        return Err(buffer_too_small_code(needed));
+    }
+    Ok(needed as i32)
+}
+
+/// 纯函数：线协议头 `[width u32 LE][height u32 LE]`。
+fn encode_frame_header(width: u32, height: u32) -> [u8; FRAME_HEADER_BYTES] {
+    let mut header = [0u8; FRAME_HEADER_BYTES];
+    header[..4].copy_from_slice(&width.to_le_bytes());
+    header[4..].copy_from_slice(&height.to_le_bytes());
+    header
+}
+
+/// 把一帧按线协议写入调用方原始缓冲区；先校验容量，不足时不写并返回
+/// 负哨兵（帧保留由调用方处理）。返回 Ok(写入字节数)。
+///
+/// # Safety
+/// `ptr` 非空且指向至少 `capacity` 字节可写内存，且该内存与 `frame.data`
+/// 不重叠；调用方保证（JNI 侧来自已分配 direct buffer）。
+unsafe fn write_frame_to_raw(
+    frame: &FrameData,
+    ptr: *mut u8,
+    capacity: usize,
+) -> Result<i32, i32> {
+    let Some(needed) = frame_wire_size(frame.data.len()) else {
+        return Err(i32::MIN);
+    };
+    let written = plan_frame_copy(needed, capacity)?;
+    let header = encode_frame_header(frame.width, frame.height);
+    unsafe {
+        std::ptr::copy_nonoverlapping(header.as_ptr(), ptr, FRAME_HEADER_BYTES);
+        if !frame.data.is_empty() {
+            std::ptr::copy_nonoverlapping(
+                frame.data.as_ptr(),
+                ptr.add(FRAME_HEADER_BYTES),
+                frame.data.len(),
+            );
+        }
+    }
+    Ok(written)
+}
+
+/// 零 Java 堆分配的帧读取：把最新新帧写入调用方提供的原始内存。
+///
+/// 返回：
+/// - `0`：无新帧（不消费），或 `ptr == 0` / `capacity <= 0`；
+/// - `>0`：写入字节数（帧已消费）；
+/// - `<0`：缓冲区不足，帧未消费（保留在槽内，下次更大缓冲可取）；
+///   值为 `-needed`，needed 超出 i32 范围时为 `i32::MIN`。
+///
+/// # Safety
+/// `ptr == 0` 时不解引用。非零时调用方必须保证 `ptr` 指向至少 `capacity`
+/// 字节可写内存（Java 侧传已分配 direct buffer 的 `MemoryUtil.memAddress`，
+/// `capacity` ≤ 该 buffer 的 capacity），且该内存不得与帧数据重叠。本函数
+/// 只在 `[0, capacity)` 内写入。
+pub unsafe fn frame_into_raw(ptr: *mut u8, capacity: i32) -> i32 {
+    if ptr.is_null() || capacity <= 0 {
+        return 0;
+    }
+    let capacity = capacity as usize;
+    // 与 get_frame() 同一帧槽协议：consume-on-new-frame。先在锁内取出最新帧；
+    // 容量不足/异常时原样放回（不消费），成功写入后才真正消费。
+    let guard = match CAPTURE_FRAMES.lock() {
+        Ok(g) => g,
+        Err(_) => return 0,
+    };
+    let Some(slot) = guard.as_ref() else {
+        return 0;
+    };
+    let mut latest = match slot.lock() {
+        Ok(l) => l,
+        Err(_) => return 0,
+    };
+    let frame = match latest.take() {
+        Some(f) => f,
+        None => return 0,
+    };
+    match unsafe { write_frame_to_raw(&frame, ptr, capacity) } {
+        Ok(written) => written,
+        Err(code) => {
+            *latest = Some(frame);
+            code
+        }
+    }
+}
+
 #[cfg(test)]
 mod portal_tests {
     use super::*;
@@ -865,5 +990,61 @@ mod portal_tests {
         assert!(convert_frame_to_rgba(&[], 2, 2, 0, VideoFormat::RGBA).is_empty());
         assert!(convert_frame_to_rgba(&[1, 2, 3, 4], 0, 2, 0, VideoFormat::RGBA).is_empty());
         assert!(convert_frame_to_rgba(&[1, 2, 3, 4], 2, 0, 0, VideoFormat::RGBA).is_empty());
+    }
+
+    // ── v1.6.7：零分配 direct-buffer 帧协议纯函数回归 ──────────────
+
+    #[test]
+    fn frame_wire_protocol_size_and_too_small_codes() {
+        assert_eq!(FRAME_HEADER_BYTES, 8);
+        assert_eq!(frame_wire_size(0), Some(8));
+        assert_eq!(frame_wire_size(1920 * 1080 * 4), Some(8 + 1920 * 1080 * 4));
+        // 长度溢出防御：不 panic、返回 None
+        assert_eq!(frame_wire_size(usize::MAX), None);
+
+        assert_eq!(buffer_too_small_code(8), -8);
+        assert_eq!(buffer_too_small_code(i32::MAX as usize), -i32::MAX);
+        assert_eq!(buffer_too_small_code(i32::MAX as usize + 1), i32::MIN);
+        assert_eq!(buffer_too_small_code(usize::MAX), i32::MIN);
+
+        assert_eq!(plan_frame_copy(16, 16), Ok(16));
+        assert_eq!(plan_frame_copy(16, 15), Err(-16));
+        assert_eq!(plan_frame_copy(16, 0), Err(-16));
+        assert_eq!(
+            plan_frame_copy(i32::MAX as usize + 1, usize::MAX),
+            Err(i32::MIN)
+        );
+    }
+
+    #[test]
+    fn write_frame_to_raw_encodes_header_and_rgba_without_overrun() {
+        let frame = FrameData {
+            data: vec![1, 2, 3, 4, 5, 6, 7, 8],
+            width: 2,
+            height: 1,
+        };
+        let mut buf = vec![0xEEu8; 16];
+        let ok = unsafe { write_frame_to_raw(&frame, buf.as_mut_ptr(), buf.len()) };
+        assert_eq!(ok, Ok(16));
+        assert_eq!(&buf[..4], &2u32.to_le_bytes()[..]);
+        assert_eq!(&buf[4..8], &1u32.to_le_bytes()[..]);
+        assert_eq!(&buf[8..], &[1u8, 2, 3, 4, 5, 6, 7, 8][..]);
+
+        // 缓冲差 1 字节：返回 -needed 且不写任何字节（帧保留给下次重试）
+        let mut small = vec![0xAAu8; 15];
+        let too_small = unsafe { write_frame_to_raw(&frame, small.as_mut_ptr(), small.len()) };
+        assert_eq!(too_small, Err(-16));
+        assert!(small.iter().all(|b| *b == 0xAA));
+    }
+
+    #[test]
+    fn frame_into_raw_rejects_null_or_nonpositive_capacity() {
+        // 契约：ptr==0 / capacity<=0 直接返回 0，不解引用也不消费帧槽
+        let mut buf = [0u8; 16];
+        unsafe {
+            assert_eq!(frame_into_raw(std::ptr::null_mut(), 4096), 0);
+            assert_eq!(frame_into_raw(buf.as_mut_ptr(), 0), 0);
+            assert_eq!(frame_into_raw(buf.as_mut_ptr(), -1), 0);
+        }
     }
 }

@@ -686,6 +686,11 @@ bind_java_type! {
             sig = (instance: jlong, toplevel_handle: jlong, width: jint, height: jint),
             fn = toplevel_fullscreen,
         },
+        // v1.6.7：统一关闭——向 xdg_toplevel 发送 close 事件（无关闭按钮/dialog 也能优雅关）
+        static extern fn toplevel_close {
+            sig = (toplevel_handle: jlong) -> void,
+            fn = toplevel_close,
+        },
         static extern fn popups {
             sig = (instance: jlong) -> jlong[],
             fn = popups,
@@ -1084,6 +1089,12 @@ bind_java_type! {
         static extern fn portal_capture_frame {
             sig = (instance: jlong) -> byte[],
             fn = portal_capture_frame,
+        },
+        // v1.6.7：零 Java 堆分配帧读取——写入 Java direct buffer 原始地址。
+        // 返回 0=无新帧、>0=写入字节数（帧已消费）、<0=容量不足（-needed，帧保留）。
+        static extern fn portal_capture_frame_into {
+            sig = (instance: jlong, ptr: jlong, capacity: jint) -> jint,
+            fn = portal_capture_frame_into,
         },
         static extern fn portal_capture_stop {
             sig = (instance: jlong) -> void,
@@ -3519,6 +3530,18 @@ fn toplevel_fullscreen<'local>(
     Ok(())
 }
 
+/// v1.6.7：向 xdg_toplevel 发送 close 事件（统一关闭入口：无关闭按钮/dialog
+/// 也能由客户端优雅关闭）。句柄无效 → NullToplevelPtr。
+fn toplevel_close<'local>(
+    _env: &mut Env<'local>,
+    _class: JClass<'local>,
+    toplevel_handle: jlong,
+) -> Result<(), BridgeError> {
+    let toplevel = jptr_to_toplevel!(toplevel_handle, "toplevelClose")?;
+    toplevel.send_close();
+    Ok(())
+}
+
 fn free_surface<'local>(
     _env: &mut Env<'local>,
     _class: JClass<'local>,
@@ -3977,6 +4000,32 @@ fn portal_capture_frame<'local>(
 
     let empty = env.byte_array_from_slice(&[])?;
     Ok(empty)
+}
+
+/// v1.6.7：零 Java 堆分配帧读取。
+///
+/// 调用方契约（Java）：`ptr` = 已分配 direct buffer 的 `MemoryUtil.memAddress`，
+/// `capacity` = 该 buffer 可用字节数（≤ 实际分配大小）；native 只在
+/// `[0, capacity)` 内写入，绝不越界解引用。
+///
+/// 返回：
+/// - `0`：无新帧（不消费）或 `ptr == 0` / `capacity <= 0`；
+/// - `>0`：写入的协议字节数（帧已消费），线格式
+///   `[width u32 LE][height u32 LE][rgba...]`；
+/// - `<0`：缓冲区不足（帧保留不消费，下次更大缓冲可取），
+///   `-needed`（needed 超出 i32 范围时 `i32::MIN`）。
+fn portal_capture_frame_into<'local>(
+    _env: &mut Env<'local>,
+    _class: JClass<'local>,
+    _instance: jlong,
+    ptr: jlong,
+    capacity: jint,
+) -> Result<jint, BridgeError> {
+    let dst = (ptr as usize) as *mut u8;
+    // SAFETY：由 Java 调用方保证 ptr/capacity 指向至少 capacity 字节的已分配
+    // direct buffer；frame_into_raw 对空指针/非正容量直接返回 0，且只在
+    // [0, capacity) 内写入。
+    Ok(unsafe { crate::portal_capture::frame_into_raw(dst, capacity) })
 }
 
 fn portal_capture_stop<'local>(

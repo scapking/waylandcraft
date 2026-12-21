@@ -6,18 +6,16 @@ use std::io::Write;
 use std::sync::{LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
-// ═══ A4：D-Bus 服务激活应用包裹（v1.5.2 issue2 根治 + v1.6.4 终端兼容）═══
+// ═══ 私有 D-Bus 会话隔离（A4 v1.5.2 + v1.6.4 终端兼容 + v1.6.7 portal 隔离）═══
 //
-// gnome-terminal 这类 **GApplication/D-Bus 激活**应用的 CLI 进程只是信使：
-// 启动后经宿主会话总线找到**已在跑的 server**（宿主桌面会话拉起的），
-// 新窗口开在宿主桌面上，我们的 WAYLAND_DISPLAY 注入对这条交接毫无作用
-// （用户实证：/wl launch gnome-terminal → 终端出现在桌面而非游戏内）。
-// 修复：spawn 计划里对名单命中的 argv 自动包一层
+// v1.5.2 issue2：gnome-terminal 这类 **GApplication/D-Bus 激活**应用的 CLI
+// 进程只是信使：启动后经宿主会话总线找到**已在跑的 server**（宿主桌面会话
+// 拉起的），新窗口开在宿主桌面上，我们的 WAYLAND_DISPLAY 注入对这条交接
+// 毫无作用（用户实证：/wl launch gnome-terminal → 终端出现在桌面而非游戏内）。
+// 修复：spawn 计划里把直接 exec 的 argv 包一层
 // `/usr/bin/dbus-run-session --config-file=<受限 session.conf> -- /bin/bash -c '<client>; <保活循环>'`
 // ——子进程树看到的全是**私有总线**，找不到旧 server，只能自己拉一个新的；
-// 新 server 连我们的 WAYLAND_DISPLAY。v1.6.5：客户端交办退出后保留私有总线
-// 直到被激活的 server（如 gnome-terminal-server / org.gnome.Terminal）也退出，
-// 否则总线被拆、server 失联、窗口从未 map（见 KEEPALIVE_LOOP）。
+// 新 server 连我们的 WAYLAND_DISPLAY。
 //
 // v1.6.4 批 3（终端兼容）：仅隔离总线仍不够。gnome-terminal-server 在私有
 // 总线上启动期会尝试激活 org.freedesktop.portal.Desktop → portal 再去激活
@@ -30,11 +28,26 @@ use std::time::{Duration, Instant};
 // 私有总线内 portal/secrets 激活立即 ServiceUnknown 快速失败，而
 // org.gnome.Terminal 等应用自身服务仍可激活。
 //
-// 保守白名单（命中不了就走原路径 + 8s 无窗 WARN 诊断指路），绝不无差别
-// 包——无差别包会切断嵌套应用访问宿主 portal/IMD 总线（v1.4.x C 方案）。
+// v1.6.5（保活）：客户端交办退出后保留私有总线直到被激活的 server（如
+// gnome-terminal-server / org.gnome.Terminal）也退出，否则总线被拆、server
+// 失联、窗口从未 map（见 KEEPALIVE_LOOP）。
 //
-// 副作用披露（设计内）：私有总线内应用互不可见、portal 不可用（截屏/
-// 文件选择器走 X11/GTK 本地降级）——对"在玩家窗口里用的终端"是正确取舍。
+// v1.6.7（用户反馈：ZCode/Electron 附件选择器以宿主桌面文件管理器窗口弹出，
+// 而非在 Minecraft 内）：根因是所有直接 exec 应用都继承宿主
+// DBUS_SESSION_BUS_ADDRESS，Chromium/Electron/GTK 走宿主
+// org.freedesktop.portal.Desktop 的 FileChooser，xdg-desktop-portal-gnome 把
+// 对话框开在宿主桌面。现在**所有非沙箱直接 exec 应用**（app_type == "app"）
+// 统一包进受限私有 session bus：portal 激活快速失败 → toolkit 回退进程内
+// 文件选择器（窗口在我们 WAYLAND_DISPLAY 上，回到 Minecraft）；另在通用
+// 环境注入 GTK_USE_PORTAL=0 兜底。flatpak/snap 是沙箱运行器，有自己的总线
+// 语义，保持原路径不包。
+//
+// SERVICE_ACTIVATED_EXECS 名单保留：仍用于日志标注已知的 D-Bus 服务激活
+// 应用（便于诊断），但不再决定是否包裹——v1.6.7 起所有非沙箱直接 exec 应用
+// 都会被包裹（系统缺 dbus-run-session 或 argv 已是 dbus-run-session 时除外）。
+//
+// 副作用披露（设计内）：私有总线内应用互不可见、portal 不可用（文件选择器/
+// 对话框走进程内降级，窗口在合成器内）——对"在玩家窗口里用的应用"是正确取舍。
 pub const SERVICE_ACTIVATED_EXECS: &[&str] = &[
     "gnome-terminal",
     "org.gnome.Terminal",
@@ -56,9 +69,8 @@ pub const SERVICE_ACTIVATED_EXECS: &[&str] = &[
     "gtklp",
 ];
 //
-// 刻意不收录普通终端客户端（xterm/uxterm/alacritty/kitty/foot/wezterm）：
-// 它们直接创建窗口、没有 D-Bus 单实例交接可隔离；包进私有总线只会无谓
-// 切断其 portal（文件对话框等）访问。
+// v1.6.7：不在名单里的普通直接 exec 应用（ZCode/Chrome/Firefox 等）现在
+// 同样无条件包进私有总线（portal 隔离）；名单仅保留作诊断标注与历史兼容。
 
 static DBUS_RUN_SESSION: LazyLock<bool> =
     LazyLock::new(|| Path::new("/usr/bin/dbus-run-session").exists());
@@ -287,10 +299,18 @@ pub fn build_wrapped_service_argv(argv: &[String], config_file: Option<&Path>) -
     out
 }
 
-/// 命中服务激活名单且 dbus-run-session 可用 → 包一层（带受限 session 配置）；
-/// 未命中 / 已包裹（幂等）/ 二进制不存在 → 原样返回。输入输出都是
-/// 完整 argv（argv[0]=程序，其余=参数）。
-pub fn wrap_service_activation_exec(argv: &[String], dbus_run_available: bool) -> Vec<String> {
+/// 纯函数：该启动命令是否应包进受限私有 D-Bus 会话。
+/// v1.6.7 起所有非沙箱直接 exec 应用（app_type == "app"）都包：
+/// portal/secrets 激活在私有总线快速失败，文件选择器/对话框回退进程内窗口。
+/// flatpak/snap 沙箱运行器有自己的总线语义，不包。
+pub fn should_wrap_in_private_dbus(cmd: &str) -> bool {
+    detect_app_type(cmd) == "app"
+}
+
+/// dbus-run-session 可用且目标是直接 exec 应用 → 包一层（带受限 session
+/// 配置）；flatpak/snap / 已包裹（幂等）/ 二进制不存在 → 原样返回。
+/// 输入输出都是完整 argv（argv[0]=程序，其余=参数）。
+pub fn wrap_portal_isolated_exec(argv: &[String], dbus_run_available: bool) -> Vec<String> {
     let Some(cmd) = argv.first() else {
         return Vec::new();
     };
@@ -301,22 +321,30 @@ pub fn wrap_service_activation_exec(argv: &[String], dbus_run_available: bool) -
     if a0 == "dbus-run-session" {
         return argv.to_vec(); // 幂等：已包裹不重复包
     }
-    if !is_service_activated_exec(cmd) {
-        return argv.to_vec();
+    if !should_wrap_in_private_dbus(cmd) {
+        return argv.to_vec(); // flatpak/snap 沙箱保持自身总线语义
     }
     let cached: &Option<PathBuf> = &RESTRICTED_DBUS_CONF;
     build_wrapped_service_argv(argv, cached.as_deref())
 }
 
+/// 兼容旧调用名（v1.5.2–v1.6.6）：v1.6.7 起语义等同
+/// `wrap_portal_isolated_exec`（不再按服务激活名单筛选）。
+#[allow(dead_code)]
+pub fn wrap_service_activation_exec(argv: &[String], dbus_run_available: bool) -> Vec<String> {
+    wrap_portal_isolated_exec(argv, dbus_run_available)
+}
+
 // ═══ A4 诊断：launch → 窗口缺席看门狗 ═══
 //
-// 名单外的服务激活应用（或 exec 后立即退出的 CLI 交接）没有包裹保护，
-// 症状回到"launch 报成功但窗口永远不出现"。收养登记表已经握着 pid，
-// 合成器每帧能看到 toplevel 的客户端 pid——把两者对上就能给出
-// "N 秒无窗 → 一条 WARN"的可操作提示（复用既有收养信号，不新建通道）。
+// 启动后客户端可能 exec 即退/交接失败/沙箱启动异常，症状是"launch 报成功
+// 但窗口永远不出现"。收养登记表已经握着 pid，合成器每帧能看到 toplevel 的
+// 客户端 pid——把两者对上就能给出"N 秒无窗 → 一条 WARN"的可操作提示
+// （复用既有收养信号，不新建通道）。v1.6.7 起按是否已包进私有 dbus 会话
+// 区分直接 exec 应用与 flatpak/snap 沙箱/缺 dbus-run-session 的降级路径。
 const LAUNCH_WINDOW_BUDGET_SECS: u64 = 8;
 
-/// 待观察的启动项：(收养 pid, appId, 登记时刻, 是否已按服务激活名单包
+/// 待观察的启动项：(收养 pid, appId, 登记时刻, 是否已包进
 /// dbus-run-session 私有总线)。
 static LAUNCH_PENDING: LazyLock<Mutex<Vec<(i32, String, Instant, bool)>>> =
     LazyLock::new(|| Mutex::new(Vec::new()));
@@ -331,10 +359,10 @@ fn note_launch_watch(pid: i32, app_id: &str, wrapped_in_dbus_session: bool) {
 }
 
 /// 纯函数（可单测）：8s 无窗 WARN 文案。
-/// - 已包裹（本次 launch 已按服务激活名单包进受限私有总线）：不再提示"加进
-///   SERVICE_ACTIVATED_EXECS"（它已在名单里），改为指向应用日志 / server 报错
-///   与反馈路径；
-/// - 未包裹：保留原诊断提示（服务激活应用需加名单）。
+/// - 已包裹（本次 launch 已包进受限私有总线 dbus-run-session）：指向应用日志
+///   与反馈路径（v1.6.7 起绝大多数直接 exec 应用都走此路径）；
+/// - 未包裹（flatpak/snap 沙箱自有总线语义，或系统缺少 dbus-run-session）：
+///   提示查对应日志与沙箱/启动报错。
 pub fn launch_watch_warning(
     app_id: &str,
     pid: i32,
@@ -346,11 +374,11 @@ pub fn launch_watch_warning(
     if wrapped_in_dbus_session {
         // 非沙箱路径经 /bin/bash 包装，应用 stdout/stderr 落 waylandcraft-app-bash.log
         format!(
-            "[launch] {app_id}（pid {pid}，{state}）{budget_secs}s 内没有窗口出现——已在私有总线（dbus-run-session，portal 已快速失败）内启动；若仍无窗口请查 /tmp/waylandcraft-app-bash.log 与 gnome-terminal-server 报错，或把应用名反馈以便核查"
+            "[launch] {app_id}（pid {pid}，{state}）{budget_secs}s 内没有窗口出现——已在私有总线（dbus-run-session，portal 已快速失败）内启动；若仍无窗口请查 /tmp/waylandcraft-app-bash.log 与应用日志，或把应用名反馈以便核查"
         )
     } else {
         format!(
-            "[launch] {app_id}（pid {pid}，{state}）{budget_secs}s 内没有窗口出现——可能是 D-Bus 服务激活应用（窗口经宿主会话总线开在了宿主桌面）。已知的可加进 process.rs SERVICE_ACTIVATED_EXECS 自动包 dbus-run-session"
+            "[launch] {app_id}（pid {pid}，{state}）{budget_secs}s 内没有窗口出现——未包进私有 dbus（flatpak/snap 沙箱自有总线语义，或系统缺少 dbus-run-session）；若仍无窗口请查 /tmp/waylandcraft-app-*.log 与沙箱/启动日志"
         )
     }
 }
@@ -571,7 +599,7 @@ fn app_log_file(cmd: &str) -> std::fs::File {
 fn detect_app_type(cmd: &str) -> &'static str {
     let cmd_lower = cmd.to_lowercase();
     if cmd_lower.ends_with("/flatpak") || cmd_lower == "flatpak"
-        || cmd_lower.ends_with("/flatpak-spawn") {
+        || cmd_lower.ends_with("/flatpak-spawn") || cmd_lower == "flatpak-spawn" {
         return "flatpak";
     }
     if cmd_lower.ends_with("/snap") || cmd_lower == "snap"
@@ -602,6 +630,12 @@ fn detect_app_type(cmd: &str) -> &'static str {
 /// 的关键变量。如果不传，应用会尝试默认 `$XDG_RUNTIME_DIR/bus`，但**嵌套
 /// 合成器里 `$XDG_RUNTIME_DIR` 是我们写的**（不是宿主），可能导致 bus
 /// 路径错误。显式传宿主的 bus 地址确保嵌套应用直接连宿主 IME daemon。
+///
+/// v1.6.7：非沙箱直接 exec 应用会被 `wrap_portal_isolated_exec` 包进
+/// `dbus-run-session` 私有总线，外层 bash 导出的宿主 `DBUS_SESSION_BUS_ADDRESS`
+/// 会被 dbus-run-session 为子进程覆盖（既有包裹终端路径已验证），因此这里
+/// 继续导出不会破坏隔离；它仅对未包裹路径（flatpak/snap 或系统缺
+/// dbus-run-session）及外层 bash 自身生效。
 fn build_universal_env_list(wayland_display: &str, display: &str, session_marker: &str) -> Vec<(String, String)> {
     let mut env = vec![
         ("WAYLAND_DISPLAY".to_string(), wayland_display.to_string()),
@@ -609,6 +643,10 @@ fn build_universal_env_list(wayland_display: &str, display: &str, session_marker
         // 会话类型告知：我们就是 wayland 会话（compositor 真实存在）
         ("XDG_SESSION_TYPE".to_string(), "wayland".to_string()),
         ("GDK_BACKEND".to_string(), "wayland,x11".to_string()),
+        // v1.6.7：禁用 GTK 的 portal 文件选择器——即便私有 bus 的 portal 激活
+        // 已快速失败，这里再兜底强制 GTK/Chromium 走进程内对话框（窗口在
+        // 我们的 WAYLAND_DISPLAY 上，回到 Minecraft 而非宿主桌面）。
+        ("GTK_USE_PORTAL".to_string(), "0".to_string()),
         ("QT_QPA_PLATFORM".to_string(), "wayland;xcb".to_string()),
         ("MOZ_ENABLE_WAYLAND".to_string(), "1".to_string()),
         ("OZONE_PLATFORM_HINT".to_string(), "auto".to_string()),
@@ -778,7 +816,7 @@ pub fn spawn(
     let runtime_dir = std::env::var("XDG_RUNTIME_DIR").unwrap_or_else(|_| "/run/user/1000".to_string());
     let session_marker = session_marker_for(&wayland_display);
 
-    let mut service_activation_wrapped = false;
+    let mut wrapped_in_dbus_session = false;
     let (final_cmd, final_args) = if app_type == "flatpak" {
         let mut flatpak_args = args.clone();
         inject_flatpak_env(&mut flatpak_args, &wayland_display, &display, &session_marker);
@@ -801,22 +839,24 @@ pub fn spawn(
         
         // 构建 bash 命令: export VAR=val; exec cmd args...
         //
-        // A4：exec 目标先过服务激活白名单——gnome-terminal/kate/konsole/
-        // gtklp/org.gnome.* 及常见 D-Bus 单实例终端，自动包带受限 session.conf
-        // 的 dbus-run-session 强制子树走私有总线（portal/secrets 快速失败）、
-        // 自拉 server 连我们。只覆盖"直接 exec"路径：flatpak/snap 有自己的
-        // 总线语义，不碰（detect_app_type 分支在上面已分流）。
+        // v1.6.7：所有非沙箱直接 exec 应用统一包带受限 session.conf 的
+        // dbus-run-session，强制子树走私有总线（portal/secrets 快速失败，
+        // 文件选择器/对话框回退进程内窗口，不再被宿主 portal 开在宿主桌面）。
+        // flatpak/snap 沙箱由 should_wrap_in_private_dbus 排除，保持原路径；
+        // dbus-run-session 缺失时原样返回（降级）。
         let raw_argv: Vec<String> = std::iter::once(cmd.clone()).chain(args.iter().cloned()).collect();
-        let exec_argv = wrap_service_activation_exec(&raw_argv, *DBUS_RUN_SESSION);
-        service_activation_wrapped = exec_argv != raw_argv;
-        if service_activation_wrapped {
+        let exec_argv = wrap_portal_isolated_exec(&raw_argv, *DBUS_RUN_SESSION);
+        wrapped_in_dbus_session = exec_argv != raw_argv;
+        if wrapped_in_dbus_session {
             let restricted_conf = exec_argv.iter().any(|a| a.starts_with("--config-file="));
             log(&format!(
-                "[spawn] service-activation hit: '{}' → dbus-run-session 包裹 (restricted_dbus_conf={})",
-                cmd, restricted_conf
+                "[spawn] portal-isolated: '{}' → dbus-run-session 包裹 (known_service_activated={}, restricted_dbus_conf={})",
+                cmd,
+                is_service_activated_exec(&cmd),
+                restricted_conf
             ));
             eprintln!(
-                "[waylandcraft] spawn: '{}' 按服务激活名单包进私有 session bus（dbus-run-session{}）",
+                "[waylandcraft] spawn: '{}' 包进受限私有 session bus（dbus-run-session{}；portal 不可用→文件选择器/对话框走进程内）",
                 cmd,
                 if restricted_conf { "，受限服务目录：portal/secrets 激活快速失败" } else { "" }
             );
@@ -944,7 +984,7 @@ pub fn spawn(
                     log("[spawn] second fork failed in child; launch reported as error");
                     return Err(());
                 }
-                g if g > 0 => record_adopted(g, middle, &cmd, &app_id, service_activation_wrapped),
+                g if g > 0 => record_adopted(g, middle, &cmd, &app_id, wrapped_in_dbus_session),
                 _ => {
                     // pipe 不可用/读失败：进程可能已正常 spawn，但本会话无法收养它。
                     log("[spawn] adopted pid unavailable - app running untracked this session");
@@ -1017,55 +1057,105 @@ mod tests {
                 "missing abspath terminal {name}"
             );
         }
-        // 名单外：直启应用/普通终端绝不误包（包了反而切断宿主总线依赖与 portal）
+        // 名单语义保留：仅作已知 D-Bus 服务激活应用的诊断标注；包裹已全量
         for name in [
             "chrome", "firefox", "flatpak", "snap", "xterm", "uxterm", "alacritty", "kitty",
             "foot", "wezterm", "",
         ] {
-            assert!(!is_service_activated_exec(name), "must not wrap {name}");
+            assert!(!is_service_activated_exec(name), "must not be classified {name}");
         }
     }
 
     #[test]
-    fn wrap_service_activation_hit_miss_idempotent() {
+    fn wrap_portal_isolated_exec_wraps_all_direct_execs_idempotent() {
         let argv = |s: &[&str]| -> Vec<String> { s.iter().map(|x| x.to_string()).collect() };
-        // 命中 → 包一层
+        // v1.6.7：所有非沙箱直接 exec 应用都包一层
         // `dbus-run-session --config-file=<受限 conf> -- /bin/bash -c '<client>; <保活循环>'`
-        let wrapped = wrap_service_activation_exec(&argv(&["gnome-terminal", "--tab"]), true);
-        assert_eq!(wrapped[0], "/usr/bin/dbus-run-session");
-        let conf_arg = wrapped.get(1).expect("missing --config-file arg");
-        assert!(
-            conf_arg.starts_with("--config-file="),
-            "expected restricted config arg, got {:?}",
-            wrapped
-        );
-        let conf_path = Path::new(conf_arg.strip_prefix("--config-file=").unwrap());
-        assert!(
-            conf_path.is_file(),
-            "restricted conf must exist: {}",
-            conf_path.display()
-        );
-        assert_eq!(wrapped[2], "--");
-        assert_eq!(wrapped[3], "/bin/bash");
-        assert_eq!(wrapped[4], "-c");
-        let script = wrapped.get(5).expect("missing keepalive script arg");
-        assert!(
-            script.starts_with("gnome-terminal --tab; "),
-            "client command must lead the script: {script}"
-        );
-        assert!(script.contains("ListNames"), "keepalive loop missing: {script}");
-        assert!(script.contains("command -v gdbus"), "gdbus guard missing: {script}");
-        assert_eq!(wrapped.len(), 6, "unexpected extra args: {wrapped:?}");
-        // 幂等：已包裹再喂回来 → 原样
-        let again = wrap_service_activation_exec(&wrapped, true);
-        assert_eq!(again, wrapped);
-        // 未命中 → 原样
+        for cmd in [
+            "gnome-terminal",
+            "google-chrome",
+            "/usr/share/code/code",
+            "/home/server/ZCode-4.2.1-linux-x64.AppImage",
+        ] {
+            let wrapped = wrap_portal_isolated_exec(&argv(&[cmd, "--tab"]), true);
+            assert_eq!(wrapped[0], "/usr/bin/dbus-run-session", "{cmd}");
+            let conf_arg = wrapped.get(1).expect("missing --config-file arg");
+            assert!(
+                conf_arg.starts_with("--config-file="),
+                "expected restricted config arg for {cmd}, got {:?}",
+                wrapped
+            );
+            let conf_path = Path::new(conf_arg.strip_prefix("--config-file=").unwrap());
+            assert!(
+                conf_path.is_file(),
+                "restricted conf must exist: {}",
+                conf_path.display()
+            );
+            assert_eq!(wrapped[2], "--", "{cmd}");
+            assert_eq!(wrapped[3], "/bin/bash", "{cmd}");
+            assert_eq!(wrapped[4], "-c", "{cmd}");
+            let script = wrapped.get(5).expect("missing keepalive script arg");
+            assert!(
+                script.starts_with(&format!("{cmd} --tab; ")),
+                "client command must lead the script: {script}"
+            );
+            assert!(script.contains("ListNames"), "keepalive loop missing: {script}");
+            assert!(script.contains("command -v gdbus"), "gdbus guard missing: {script}");
+            assert_eq!(wrapped.len(), 6, "unexpected extra args: {wrapped:?}");
+            // 幂等：已包裹再喂回来 → 原样
+            let again = wrap_portal_isolated_exec(&wrapped, true);
+            assert_eq!(again, wrapped, "{cmd}");
+        }
+        // 兼容旧调用名同样指向新全量包裹语义
         let plain = argv(&["chrome", "--new-window"]);
-        assert_eq!(wrap_service_activation_exec(&plain, true), plain);
+        let via_old_name = wrap_service_activation_exec(&plain, true);
+        assert_eq!(via_old_name, wrap_portal_isolated_exec(&plain, true));
+        assert_eq!(via_old_name[0], "/usr/bin/dbus-run-session");
+        assert!(
+            via_old_name[5].starts_with("chrome --new-window; "),
+            "chrome must be wrapped now: {:?}",
+            via_old_name
+        );
         // dbus-run-session 不存在（如极简发行版）→ 一律原样（宁可不隔离）
-        assert_eq!(wrap_service_activation_exec(&argv(&["gnome-terminal"]), false), argv(&["gnome-terminal"]));
+        assert_eq!(wrap_portal_isolated_exec(&argv(&["gnome-terminal"]), false), argv(&["gnome-terminal"]));
+        assert_eq!(
+            wrap_portal_isolated_exec(&argv(&["/usr/share/code/code"]), false),
+            argv(&["/usr/share/code/code"])
+        );
         // 空 argv 防御
+        assert!(wrap_portal_isolated_exec(&[], true).is_empty());
         assert!(wrap_service_activation_exec(&[], true).is_empty());
+    }
+
+    #[test]
+    fn portal_isolation_skips_flatpak_and_snap_sandboxes() {
+        for cmd in [
+            "/usr/share/code/code",
+            "/home/server/ZCode-4.2.1-linux-x64.AppImage",
+            "google-chrome",
+            "firefox",
+        ] {
+            assert!(should_wrap_in_private_dbus(cmd), "direct exec must wrap: {cmd}");
+        }
+        for cmd in [
+            "flatpak",
+            "/usr/bin/flatpak",
+            "flatpak-spawn",
+            "/usr/bin/flatpak-spawn",
+            "snap",
+            "/usr/bin/snap",
+            "/snap/bin/firefox",
+            "/usr/bin/snap-confine",
+            "/var/lib/snapd/snap-confine",
+        ] {
+            assert!(!should_wrap_in_private_dbus(cmd), "sandbox must not wrap: {cmd}");
+            let argv = vec![cmd.to_string(), "run".to_string()];
+            assert_eq!(
+                wrap_portal_isolated_exec(&argv, true),
+                argv,
+                "sandbox argv must stay unchanged: {cmd}"
+            );
+        }
     }
 
     #[test]
@@ -1139,6 +1229,28 @@ mod tests {
             assert!(
                 status.map(|s| s.success()).unwrap_or(false),
                 "keepalive script has bash syntax error: {script}"
+            );
+        }
+
+        // v1.6.7：带空格/单引号的 AppImage 路径也要整段安全引用
+        let appimage_args = vec![
+            "/home/server/ZCode 4.2.1-linux-x64.AppImage".to_string(),
+            "--title=it's $(id); touch /tmp/pwn".to_string(),
+        ];
+        let appimage_script = build_keepalive_script(&appimage_args);
+        assert!(
+            appimage_script.starts_with(
+                "'/home/server/ZCode 4.2.1-linux-x64.AppImage' '--title=it'\\''s $(id); touch /tmp/pwn'; "
+            ),
+            "appimage quoting wrong: {appimage_script}"
+        );
+        if Path::new("/bin/bash").exists() {
+            let status = Command::new("/bin/bash")
+                .args(["-n", "-c", &appimage_script])
+                .status();
+            assert!(
+                status.map(|s| s.success()).unwrap_or(false),
+                "appimage keepalive script has bash syntax error: {appimage_script}"
             );
         }
     }
@@ -1232,7 +1344,7 @@ mod tests {
 
     #[test]
     fn restricted_dbus_conf_generation_produces_valid_files_and_safe_links() {
-        let wrapped = wrap_service_activation_exec(&["gnome-terminal".to_string()], true);
+        let wrapped = wrap_portal_isolated_exec(&["gnome-terminal".to_string()], true);
         let conf_arg = wrapped
             .iter()
             .find(|a| a.starts_with("--config-file="))
@@ -1279,23 +1391,28 @@ mod tests {
 
     #[test]
     fn launch_watch_warning_branches_differ_by_wrapped_marker() {
-        let wrapped = launch_watch_warning("org.gnome.Terminal", 4242, true, true, 8);
+        let wrapped = launch_watch_warning("org.example.ElectronApp", 4242, true, true, 8);
         assert!(
             wrapped.contains("已在私有总线（dbus-run-session，portal 已快速失败）内启动"),
             "{wrapped}"
         );
         assert!(wrapped.contains("waylandcraft-app-bash.log"), "{wrapped}");
-        assert!(wrapped.contains("gnome-terminal-server"), "{wrapped}");
         assert!(wrapped.contains("进程仍在"), "{wrapped}");
         assert!(
             !wrapped.contains("SERVICE_ACTIVATED_EXECS"),
             "already-wrapped launch must not suggest whitelisting: {wrapped}"
         );
+        assert!(
+            !wrapped.contains("可能是 D-Bus 服务激活应用"),
+            "v1.6.7 wrapped warning no longer blames service activation: {wrapped}"
+        );
 
-        let unwrapped = launch_watch_warning("org.example.App", 4243, false, false, 8);
-        assert!(unwrapped.contains("SERVICE_ACTIVATED_EXECS"), "{unwrapped}");
+        let unwrapped = launch_watch_warning("org.example.FlatpakApp", 4243, false, false, 8);
+        assert!(unwrapped.contains("flatpak/snap"), "{unwrapped}");
         assert!(unwrapped.contains("进程已退出"), "{unwrapped}");
         assert!(!unwrapped.contains("已在私有总线"), "{unwrapped}");
+        assert!(!unwrapped.contains("SERVICE_ACTIVATED_EXECS"), "{unwrapped}");
+        assert!(!unwrapped.contains("可能是 D-Bus 服务激活应用"), "{unwrapped}");
     }
 
     #[test]
@@ -1357,6 +1474,27 @@ mod tests {
         // 空标记（理论不可达，防御）不注入垃圾变量
         let env2 = build_universal_env_list("wayland-3", ":0", "");
         assert!(!env2.iter().any(|(k, _)| k == "WAYLANDCRAFT_SESSION"));
+    }
+
+    #[test]
+    fn universal_env_disables_gtk_portal_and_keeps_core_vars() {
+        fn env_val<'a>(env: &'a [(String, String)], key: &str) -> Option<&'a str> {
+            env.iter()
+                .find(|(k, _)| k == key)
+                .map(|(_, v)| v.as_str())
+        }
+        let env = build_universal_env_list("wayland-1", ":2", "4242-wayland-1");
+        // v1.6.7：portal 隔离的 belt-and-suspenders —— 强制 GTK/Chromium
+        // 文件选择器走进程内对话框，不触发宿主 portal。
+        assert_eq!(env_val(&env, "GTK_USE_PORTAL"), Some("0"));
+        assert_eq!(env_val(&env, "WAYLAND_DISPLAY"), Some("wayland-1"));
+        assert_eq!(env_val(&env, "DISPLAY"), Some(":2"));
+        assert_eq!(env_val(&env, "XDG_SESSION_TYPE"), Some("wayland"));
+        assert_eq!(env_val(&env, "GDK_BACKEND"), Some("wayland,x11"));
+        assert_eq!(env_val(&env, "QT_QPA_PLATFORM"), Some("wayland;xcb"));
+        assert_eq!(env_val(&env, "MOZ_ENABLE_WAYLAND"), Some("1"));
+        assert_eq!(env_val(&env, "OZONE_PLATFORM_HINT"), Some("auto"));
+        assert_eq!(env_val(&env, "ELECTRON_OZONE_PLATFORM_HINT"), Some("auto"));
     }
 
     #[test]

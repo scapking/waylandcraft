@@ -33,3 +33,12 @@ pub fn stop_portal_capture() {}
 pub fn get_frame() -> Option<Arc<FrameData>> {
     None
 }
+
+/// 零分配 direct-buffer 帧读取的平台替身：无 portal 会话 → 始终 0（无新帧）。
+/// 与 Linux/Android 实现保持同签名，保证 bridge.rs 的 JNI 注册跨平台可编译。
+///
+/// # Safety
+/// 本平台实现不解引用指针；契约同真实实现（调用方保证 ptr/capacity 有效）。
+pub unsafe fn frame_into_raw(_ptr: *mut u8, _capacity: i32) -> i32 {
+    0
+}
