@@ -28,8 +28,14 @@ out vec4 fragColor;
 //  3) 平滑：avg = (center*4 + sum(12 邻域)) / 16，rgb = mix(center, avg, 1.0)，
 //     alpha 保持中心原值（透明语义不变）。
 //  4) 之后走既有 compat 光影预补偿链；写 8-bit 目标前对最终 clamp 后 rgb 加稳定
-//     像素坐标抖动 ±0.5 LSB（IGN 噪声），把平滑后的分数值正确量化成过渡；整数
-//     值像素加 ±0.5 LSB 量化后仍回原值（零副作用），静态内容每帧同值不闪。
+//     像素坐标抖动 ±0.5 LSB（非相干白噪声哈希），把平滑后的分数值正确量化成过渡；
+//     整数值像素加 ±0.5 LSB 量化后仍回原值（零副作用），静态内容每帧同值不闪。
+// v1.6.6 抖动噪声修正：原 IGN（interleaved gradient noise）是结构化低频周期图案，
+// 在曲面/透视/分辨率缩放（默认 1024x648 输出映射到全屏帧缓冲）下与显示像素网格
+// 相干干涉，形成随视角漂移的同心环/动态色斑（用户实测 "many rings following my
+// viewpoint"）。改为非相干白噪声哈希：无固定空间频率，线性采样缩放后仍呈细颗粒
+// 噪声；±0.5 LSB 幅值与全部 deband 语义（13-tap 邻域平滑/阈值/compat/clamp/alpha/
+// discard、deband<=0.5 关闭分支原单次采样）保持不变。
 // 性能：窗口离屏合成仅在内容更新/tick 更新时执行，13 次 NEAREST 采样成本可忽略。
 // 关闭（deband <= 0.5）走原单次 texture(Sampler0, texCoord) 路径，无额外采样、
 // 无噪声，与加入本功能前逐 bit 等价（红线）。
@@ -78,10 +84,14 @@ vec4 debandSample(vec2 uv, vec2 px) {
 	return mixed;
 }
 
-// 稳定、无时间依赖的 interleaved gradient noise（Jimenez 2014），返回 0..1；
-// 同一像素坐标每帧同值（静态内容不闪，不用随机/时间）。
+// v1.6.6：稳定、无时间依赖的非相干白噪声哈希（Dave Hoskins 风格 3 维 hash 截取），
+// 返回 0..1；同一像素坐标每帧同值（静态内容不闪，不用随机/时间）。
+// 不使用 IGN/有序抖动：其结构化低频图案在曲面/透视/缩放重采样下会与像素网格
+// 干涉成摩尔纹同心环/动态色斑；哈希白噪声无相干空间频率，线性过滤下只呈细颗粒。
 float ditherNoise(vec2 pixel) {
-	return fract(52.9829189 * fract(dot(pixel, vec2(0.06711056, 0.00583715))));
+	vec3 p3 = fract(vec3(pixel.xyx) * 0.1031);
+	p3 += dot(p3, p3.yzx + 33.33);
+	return fract((p3.x + p3.y) * p3.z);
 }
 
 void main() {
@@ -106,7 +116,7 @@ void main() {
 	c = vec3(l) + (c - vec3(l)) * compat.z;         // 对比（绕亮度轴，抗灰化）
 	color.rgb = clamp(c, 0.0, 1.0);
 	// v1.6.4 追加：抖动只作用于最终 8-bit 写入值（clamp 后、写 fragColor 前），
-	// 且仅 deband=1 时启用；±0.5 LSB = (noise - 0.5) / 255。
+	// 且仅 deband=1 时启用；±0.5 LSB = (noise - 0.5) / 255（v1.6.6 起 noise 为非相干哈希白噪声）。
 	if(deband > 0.5) {
 		color.rgb += vec3((ditherNoise(gl_FragCoord.xy) - 0.5) * DEBAND_DITHER_SCALE);
 	}

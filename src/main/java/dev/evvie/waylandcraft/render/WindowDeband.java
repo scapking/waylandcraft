@@ -8,8 +8,10 @@ import dev.evvie.waylandcraft.WaylandCraft;
  * <p>背景：应用（Chromium/Electron，XRGB8888 8-bit dmabuf）的深色渐变在源缓冲里
  * 已是 1 级色带台阶（纯 8-bit 量化，无法无损还原）。窗口显示端在离屏合成
  * {@code window.fsh} 里做去色带（deband）：对低对比台阶邻域做小半径加权平滑，
- * 把整数值变成带小数的中间值，再在写入 8-bit 目标前加稳定像素抖动（±0.5 LSB），
- * 让 1 级台阶变成亚像素抖动过渡；文字/图标等高对比边缘的邻域超出阈值，保持原值。
+ * 把整数值变成带小数的中间值，再在写入 8-bit 目标前加稳定像素哈希白噪声抖动
+ * （±0.5 LSB；v1.6.6 起改用非相干哈希，替代在曲面/缩放/透视下会产生摩尔纹的
+ * IGN 结构化噪声），让 1 级台阶变成亚像素抖动过渡；文字/图标等高对比边缘的
+ * 邻域超出阈值，保持原值。
  *
  * <p>本类只放可单测的纯函数/常量：默认开关、严格布尔解析、UBO 标志位换算，以及
  * 当前生效值（{@link #current()}，从 {@code WaylandCraft.instance.settings} 读取；
@@ -38,7 +40,7 @@ public final class WindowDeband {
 	public static final float STRENGTH = 1.0f;
 
 	/**
-	 * 抖动缩放：shader 中 {@code (noise - 0.5) * DITHER_SCALE}（noise∈[0,1)）即
+	 * 抖动缩放：shader 中 {@code (noise - 0.5) * DITHER_SCALE}（noise∈[0,1)，非相干哈希）即
 	 * ±0.5 LSB = ±0.5/255。整数值像素量化后仍回到原值。
 	 */
 	public static final float DITHER_SCALE = 1.0f / 255.0f;

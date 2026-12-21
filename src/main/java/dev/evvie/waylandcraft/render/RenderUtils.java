@@ -25,6 +25,7 @@ import net.minecraft.client.renderer.RenderPipelines;
 import net.minecraft.client.renderer.SubmitNodeCollector;
 import net.minecraft.client.renderer.SubmitNodeCollector.CustomGeometryRenderer;
 import net.minecraft.client.renderer.rendertype.RenderSetup;
+import net.minecraft.client.renderer.rendertype.RenderSetup.OutlineProperty;
 import net.minecraft.client.renderer.rendertype.RenderType;
 import net.minecraft.client.renderer.rendertype.RenderTypes;
 import net.minecraft.client.renderer.texture.OverlayTexture;
@@ -78,7 +79,11 @@ public class RenderUtils {
 			.withColorTargetState(new ColorTargetState(BlendFunction.TRANSLUCENT))
 			.build();
 	
-	public static final Supplier<GpuSampler> WINDOW_SAMPLER = () -> RenderSystem.getSamplerCache().getSampler(AddressMode.CLAMP_TO_EDGE, AddressMode.CLAMP_TO_EDGE, FilterMode.LINEAR, FilterMode.NEAREST, false);
+	// v1.6.6 采样修复：SamplerCache.getSampler 参数序为 (addrU, addrV, minFilter, magFilter, mipmap)。
+	// 原先 mag=NEAREST：默认输出 1024x648 映射到全屏帧缓冲及曲面/透视放大时，窗口纹理
+	// 最近邻采样产生随视角漂移的摩尔纹同心环（用户实报 "many rings following my viewpoint"）。
+	// min/mag 均为 LINEAR（CLAMP_TO_EDGE，无 mipmap）后，缩小/放大/斜视都平滑过渡。
+	public static final Supplier<GpuSampler> WINDOW_SAMPLER = () -> RenderSystem.getSamplerCache().getSampler(AddressMode.CLAMP_TO_EDGE, AddressMode.CLAMP_TO_EDGE, FilterMode.LINEAR, FilterMode.LINEAR, false);
 	
 	public static final Function<Identifier, RenderType> WINDOW_CUTOUT = Util.memoize(
 		(identifier) -> {
@@ -156,11 +161,41 @@ public class RenderUtils {
 	// clamp 到白；终段 notGamma(白)=白，与 SkyFactor/BrightnessFactor 完全无关。
 	// 取舍：shaderpack 启用时若出现包级泛光/TAA 伪影，优先保证用户红线（昼夜/亮度
 	// 无关）；composite 后处理的压暗/去饱和仍由既有 ShaderCompatPolicy 预补偿处理。
-	private static final Function<Identifier, RenderType> VANILLA_ENTITY_CUTOUT = Util.memoize(
-		(Identifier identifier) -> RenderTypes.entityCutout(identifier)
+	//
+	// v1.6.6 采样修复：RenderTypes.entityCutout/entityTranslucent 内部用 withTexture("Sampler0", id)
+	// 不传显式 sampler，RenderSetup.getTextures 会回退到纹理默认 sampler（DynamicTexture 为
+	// Repeat+NEAREST；WindowFramebuffer.FramebufferTexture 继承 AbstractTexture 默认
+	// Repeat+NEAREST min / LINEAR mag）→ 窗口在缩放/曲面/透视下仍被最近邻采样，出现摩尔纹
+	// 同心环（用户实报 "many rings following my viewpoint"）。这里改为仍用同一批原版管线
+	// （RenderPipelines.ENTITY_CUTOUT / ENTITY_TRANSLUCENT，Iris 认得，不改 Iris 兼容路径），
+	// 但显式绑定 WINDOW_SAMPLER（CLAMP_TO_EDGE + LINEAR/LINEAR）。RenderSetup 标志逐项照抄
+	// 原版 RenderTypes.entityCutout/entityTranslucent（无参重载传 outline=true）：
+	// useLightmap + useOverlay + affectsCrumbling + setOutline(AFFECTS_OUTLINE)，半透明再
+	// sortOnUpload，保证光照图/Overlay/排序/轮廓语义与回退前完全一致。
+	private static final Function<Identifier, RenderType> LINEAR_ENTITY_CUTOUT = Util.memoize(
+		(Identifier identifier) -> {
+			RenderSetup setup = RenderSetup.builder(RenderPipelines.ENTITY_CUTOUT)
+					.withTexture("Sampler0", identifier, WINDOW_SAMPLER)
+					.useLightmap()
+					.useOverlay()
+					.affectsCrumbling()
+					.setOutline(OutlineProperty.AFFECTS_OUTLINE)
+					.createRenderSetup();
+			return RenderType.create("waylandcraft_entity_cutout_linear", setup);
+		}
 	);
-	private static final Function<Identifier, RenderType> VANILLA_ENTITY_TRANSLUCENT = Util.memoize(
-		(Identifier identifier) -> RenderTypes.entityTranslucent(identifier)
+	private static final Function<Identifier, RenderType> LINEAR_ENTITY_TRANSLUCENT = Util.memoize(
+		(Identifier identifier) -> {
+			RenderSetup setup = RenderSetup.builder(RenderPipelines.ENTITY_TRANSLUCENT)
+					.withTexture("Sampler0", identifier, WINDOW_SAMPLER)
+					.useLightmap()
+					.useOverlay()
+					.affectsCrumbling()
+					.sortOnUpload()
+					.setOutline(OutlineProperty.AFFECTS_OUTLINE)
+					.createRenderSetup();
+			return RenderType.create("waylandcraft_entity_translucent_linear", setup);
+		}
 	);
 	
 	/** entity 顶点格式的写顶点辅助（Position+Color+UV0+UV1(overlay)+UV2(light)+Normal） */
@@ -240,7 +275,7 @@ public class RenderUtils {
 		
 		// Iris 光影兼容：自定义管线会被 Iris 拦截抛异常，改用原版 entity 管线
 		if(IrisCompat.isIrisLoaded()) {
-			Function<Identifier, RenderType> rt = cutout ? VANILLA_ENTITY_CUTOUT : VANILLA_ENTITY_TRANSLUCENT;
+			Function<Identifier, RenderType> rt = cutout ? LINEAR_ENTITY_CUTOUT : LINEAR_ENTITY_TRANSLUCENT;
 			// 正面：贴图白色
 			collector.submitCustomGeometry(poseStack, rt.apply(textureLocation), new VanillaWindowRenderInstance(tl, bl, br, tr, flipV, false, 255, 255, 255, 255));
 			// 背面：纯黑（与本地 NO_COLOR 的 vec4(vec3(0.0)) 一致）。
@@ -323,7 +358,7 @@ public class RenderUtils {
 		int n = WindowSurfaceGeometry.quadStrip(center, normal, down, width, height, angleDeg, segs);
 
 		if(IrisCompat.isIrisLoaded()) {
-			Function<Identifier, RenderType> rt = cutout ? VANILLA_ENTITY_CUTOUT : VANILLA_ENTITY_TRANSLUCENT;
+			Function<Identifier, RenderType> rt = cutout ? LINEAR_ENTITY_CUTOUT : LINEAR_ENTITY_TRANSLUCENT;
 			for(int i = 0; i < n; i++) {
 				int b = i * WindowSurfaceGeometry.SEG_STRIDE;
 				Vec3 tl = segCorner(segs, b, WindowSurfaceGeometry.SEG_OFF_TL);
@@ -399,7 +434,7 @@ public class RenderUtils {
 		if(n <= 0) return; // 退化参数窗口：不提交（调用方保证正常候选 rect 下 u1>u0）
 
 		if(IrisCompat.isIrisLoaded()) {
-			Function<Identifier, RenderType> rt = cutout ? VANILLA_ENTITY_CUTOUT : VANILLA_ENTITY_TRANSLUCENT;
+			Function<Identifier, RenderType> rt = cutout ? LINEAR_ENTITY_CUTOUT : LINEAR_ENTITY_TRANSLUCENT;
 			for(int i = 0; i < n; i++) {
 				int b = i * WindowSurfaceGeometry.SEG_STRIDE;
 				Vec3 tl = segCorner(segs, b, WindowSurfaceGeometry.SEG_OFF_TL);

@@ -1,6 +1,7 @@
 package dev.evvie.waylandcraft.render;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.io.IOException;
@@ -115,7 +116,7 @@ class WindowDebandShaderTest {
 	}
 
 	@Test
-	@DisplayName("window.fsh：13-tap 邻域 + 低对比门槛 + 权重平均 + (compat 后) clamp 后 IGN 抖动")
+	@DisplayName("window.fsh：13-tap 邻域 + 低对比门槛 + 权重平均 + (compat 后) clamp 后非相干哈希抖动")
 	void fshDebandStructure() throws IOException {
 		String raw = read(FSH);
 		String code = stripComments(raw);
@@ -135,6 +136,20 @@ class WindowDebandShaderTest {
 		assertTrue(code.contains("center * 4.0") && code.contains("/ 16.0"), "加权平均须为 center*4 + 12 邻居 / 16");
 		assertTrue(code.contains("mixed.a = center.a;"), "alpha 必须保持中心原值");
 		assertEquals(2, count(code, "if(deband > 0.5)"), "采样与抖动两处都仅由 deband 开关控制");
+
+		// v1.6.6：抖动噪声必须是非相干白噪声哈希（不得回退到 IGN 等结构化低频图案，
+		// 其在曲面/透视/缩放重采样下会与像素网格干涉成摩尔纹同心环/动态色斑）。
+		assertFalse(code.contains("52.9829189"), "不得使用 IGN 噪声（结构化低频图案会随视角产生摩尔纹）");
+		assertFalse(code.contains("0.06711056"), "不得使用 IGN 点积系数");
+		assertEquals(1, count(code, "float ditherNoise(vec2 pixel)"), "ditherNoise 函数须唯一");
+		assertTrue(code.contains("vec3 p3 = fract(vec3(pixel.xyx) * 0.1031);"),
+				"抖动须为非相干哈希：初始 fract 混淆");
+		assertTrue(code.contains("p3 += dot(p3, p3.yzx + 33.33);"),
+				"抖动须为非相干哈希：点积混合");
+		assertTrue(code.contains("return fract((p3.x + p3.y) * p3.z);"),
+				"抖动须为非相干哈希：最终输出 0..1");
+		assertTrue(code.contains("ditherNoise(gl_FragCoord.xy)"),
+				"噪声须取稳定屏幕像素坐标 gl_FragCoord.xy（静态内容不闪、无时间 uniform）");
 
 		// 关闭分支必须是原单次采样路径
 		int elseIdx = code.indexOf("} else {");
