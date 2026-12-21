@@ -746,8 +746,8 @@ public class WaylandCraftCommand {
 			" §e/wl screen angle <度数>§7 — 显式设曲面角（0–120，0=直屏），持久保存为默认角度；120° 为硬上限（≥180° 圆柱自叠，几何无意义）§r",
 			" §e/wl screen status§7     — 查看当前直屏/曲面模式与角度（仅本机视图生效，观众各自命令各自生效，不影响共享对端）§r",
 			" §e/wl brightness [0.2-3.0]§7 — 全部窗口默认亮度（0.2 变暗 / 1 原样 / 3 提亮；无参看当前，reset 恢复 1.0；持久化；窗口亮度不受 MC 昼夜/亮度/光影影响）§r",
-			" §e/wl deband [on|off]§7 — 窗口离屏合成去色带（默认 on：低对比台阶邻域平滑 + ±0.5 LSB 静态抖动，消 8-bit 深色渐变同心环；文字/图标高对比区零改动；无参看当前；off=逐 bit 旧行为；持久化 windowDeband）§r",
-			" §e/wl childlayout [above|left|right|auto]§7 — 子窗口新开摆位（above=父窗正上方(默认，Y=父半高+间距+子半高，世界方块计)；left/right=父窗左/右侧同高(含曲面矢高安全余量)；auto=子宽≥父宽×0.6 取右否则上(父窗曲面核心时优先上，启发式)；无参看当前；持久化；仅新子窗生效，拖拽可覆写）§r",
+			" §e/wl deband [on|off]§7 — 窗口最终显示分辨率去色带/抖动（默认 on：屏幕空间13-tap低对比邻域平滑 + 仅梯度区 TPDF ±1 LSB 白噪抖动；纯平区不加噪；文字/图标高对比区零改动；无参看当前；off=逐 bit 旧行为；持久化 windowDeband）§r",
+			" §e/wl childlayout [above|left|right|auto]§7 — 子窗口新开摆位（above=父窗正上方(默认，同 x/z，Y=父半高+0.4 间距+子半高，世界方块计；overlay 为同义兼容别名)；left/right=父窗左/右侧同高(含曲面矢高安全余量)；auto=子宽≥父宽×0.6 取右否则上(父窗曲面核心时优先上，启发式)；无参看当前；持久化；仅新子窗生效，拖拽可覆写）§r",
 			" §e/wl localitems [auto|items|display]§7 — 显示档：auto=无 mod 服本地直显（默认）；items=可信无 mod 服客户端自维护物品（§c反作弊服可能判定刷物品§c）；display=强制直显；世界内设置按服务器记忆§r",
 			" §e/wl share start|stop|quality|preset|config|reset|info|resolution|stats <handle> [...]§7 — 共享管理（start/stop 支持 all 一键全部）§r",
 			" §e/wl share grant <handle> <player> [level] [时长]§7 / §erevoke <handle> <player>§7 / §eacl [handle]§7 — 按窗口授权（VIEW/INTERACT/CONTROL，限时如 10m/1h）与 ACL 报表§r",
@@ -1672,9 +1672,9 @@ public class WaylandCraftCommand {
 		source.sendFeedback(Component.literal(" §emoveStep§7 = §e" + wlc.settingsManager.getDoubleSetting(WaylandCraftSettings.MOVE_STEP) + "§r  §8(double, 手动 Ctrl+方向键平移步长格)§r"));
 		source.sendFeedback(Component.literal(" §escreenCurveAngle§7 = §e" + wlc.settingsManager.getDoubleSetting(WaylandCraftSettings.SCREEN_CURVE_ANGLE) + "°§r  §8(double 0–120, 曲面角：0=直屏(默认)，>0 边缘向观看者包绕(IMAX 内凹)，任意角度可用；弧面自动等距补偿（后移矢高），边缘不再放大；120° 为几何硬上限；纯客户端视图状态，/wl screen flat|curve|angle|status)§r"));
 		source.sendFeedback(Component.literal(" §ewindowBrightness§7 = §e" + WindowBrightness.format(wlc.settings.getWindowBrightness()) + "§r  §8(double 0.2–3.0, 全部窗口默认亮度：<1 变暗 / 1 原样 / >1 提亮(过曝为预期)；本地+观众侧共享窗口即时生效；不受 MC 昼夜/亮度/光影影响；/wl brightness [值|reset])§r"));
-		source.sendFeedback(Component.literal(" §ewindowDeband§7 = §e" + wlc.settingsManager.getBooleanSetting(WaylandCraftSettings.WINDOW_DEBAND) + "§r  §8(bool, 默认 true；离屏合成去色带：低对比台阶邻域平滑+±0.5 LSB 静态抖动消 8-bit 深色渐变同心环；文字/图标高对比区零改动；false=逐 bit 旧行为；/wl deband [on|off])§r"));
+		source.sendFeedback(Component.literal(" §ewindowDeband§7 = §e" + wlc.settingsManager.getBooleanSetting(WaylandCraftSettings.WINDOW_DEBAND) + "§r  §8(bool, 默认 true；最终显示分辨率去色带：屏幕空间13-tap低对比邻域平滑+梯度区 TPDF ±1 LSB 白噪抖动；纯平区不加噪；文字/图标高对比区零改动；false=逐 bit 旧行为；/wl deband [on|off])§r"));
 		source.sendFeedback(Component.literal(" §eglobalResolution§7 = §e" + wlc.settings.getGlobalResolution() + "§r  §8(string auto|WxH 1–10000, 默认 1024x648；全局分辨率：auto=跟随 MC 窗口；显式档作为新窗口默认尺寸，并立即应用到未单独 resize 的既有窗口；/wl resolution [auto|<宽> <高>]；/wl resize 单窗尺寸不受它限制)§r"));
-		source.sendFeedback(Component.literal(" §echildWindowPlacement§7 = §e" + wlc.settings.getChildWindowPlacement() + "§r  §8(string overlay|above|left|right|auto, 子窗口新开摆位：overlay=居中叠在父窗正面(默认，A 躺在 B 上面)；above=父窗正上方；left/right=左/右侧同高(含曲面矢高余量)；auto=子宽≥父宽×0.6 取右否则上(父窗曲面核心优先上，启发式)；仅新子窗生效，/wl childlayout [overlay|above|left|right|auto])§r"));
+		source.sendFeedback(Component.literal(" §echildWindowPlacement§7 = §e" + wlc.settings.getChildWindowPlacement() + "§r  §8(string above|left|right|auto, 子窗口新开摆位：above=父窗正上方(默认，同 x/z，间距 0.4 格)；overlay=旧版兼容别名(同 above)；left/right=左/右侧同高(含曲面矢高余量)；auto=子宽≥父宽×0.6 取右否则上(父窗曲面核心优先上，启发式)；仅新子窗生效，/wl childlayout [above|left|right|auto])§r"));
 		source.sendFeedback(Component.literal(" §eescExitPresses§7 = §e" + wlc.settings.getEscExitPresses() + "§r  §8(int 2–20, 默认 4；连续按 ESC 退出键盘捕获的次数；/wl escpress [2-20] 立即生效并持久化；捕获中修改会重置进度；/wl settings set escExitPresses <n> 同键)§r"));
 		source.sendFeedback(Component.literal(" §eautoLaunchEnabled§7 = §e" + wlc.settings.getAutoLaunchEnabled() + "§r  §8(bool, 默认 true；进入世界自动创建窗口总开关；/wl autolaunch off|on)§r"));
 		source.sendFeedback(Component.literal(" §eautoLaunchApps§7 = §e" + (wlc.settings.getAutoLaunchApps().isEmpty() ? "空" : wlc.settings.getAutoLaunchApps()) + "§r  §8(string 逗号分隔 token, 默认 chrome,zcode,visual_studio_code,terminal；/wl autolaunch [set|add|remove|clear] ...)§r"));
@@ -2202,7 +2202,7 @@ public class WaylandCraftCommand {
 			return 0;
 		}
 		boolean on = wlc.settings.getWindowDeband();
-		source.sendFeedback(Component.literal(" §e窗口去色带§7 = §e" + WindowDeband.format(on) + "§7  §8(默认 on；最终显示分辨率对低对比台阶邻域平滑 + 屏幕像素 ±0.5 LSB 静态抖动，消除 8-bit 深色渐变色带/摩尔纹；文字/图标高对比区零改动；off=逐 bit 旧行为；持久化 windowDeband)§r"));
+		source.sendFeedback(Component.literal(" §e窗口去色带§7 = §e" + WindowDeband.format(on) + "§7  §8(默认 on；最终显示分辨率屏幕空间13-tap低对比邻域平滑 + 仅梯度区 TPDF ±1 LSB 白噪抖动，消除 8-bit 深色渐变色带/摩尔纹/动态色差；纯平区不加噪；文字/图标高对比区零改动；off=逐 bit 旧行为；持久化 windowDeband)§r"));
 		source.sendFeedback(Component.literal(" §7用法：§e/wl deband on|off§7 设置；§e/wl settings set windowDeband true|false§7 同键；§e/wl settings list§7 查看§r"));
 		return 1;
 	}
@@ -2226,7 +2226,7 @@ public class WaylandCraftCommand {
 		}
 		wlc.settingsManager.setBooleanSetting(WaylandCraftSettings.WINDOW_DEBAND, enabled);
 		source.sendFeedback(Component.literal("§a✔ §e窗口去色带§r = §e" + WindowDeband.format(enabled) + "§r（"
-				+ (enabled ? "最终显示分辨率低对比台阶平滑 + 屏幕像素 ±0.5 LSB 静态抖动；文字/图标高对比区不改" : "已关闭，走原采样路径（逐 bit 旧行为）")
+				+ (enabled ? "最终显示分辨率屏幕空间低对比邻域平滑 + 梯度区 TPDF ±1 LSB 白噪抖动；纯平区不加噪；文字/图标高对比区不改" : "已关闭，走原采样路径（逐 bit 旧行为）")
 				+ "）  §8(下一帧窗口合成生效，已持久化)§r"));
 		return 1;
 	}
@@ -2243,8 +2243,8 @@ public class WaylandCraftCommand {
 		}
 		String current = wlc.settings.getChildWindowPlacement();
 		source.sendFeedback(Component.literal(" §e子窗口摆位§7 = §e" + current + "§7（" + describeChildLayout(current) + "）§r"));
-		source.sendFeedback(Component.literal(" §7用法：§e/wl childlayout overlay|above|left|right|auto§7 设置并持久化；"
-				+ "§8overlay=子窗居中叠在父窗正面、沿法线略前移(默认，A 躺在 B 上面)；above=父窗正上方(同 x/z，Y=父半高+间距+子半高，世界方块计)；left/right=父窗左/右侧同高(含曲面矢高安全余量)；"
+		source.sendFeedback(Component.literal(" §7用法：§e/wl childlayout above|left|right|auto§7 设置并持久化；"
+				+ "§8above=父窗正上方(默认，同 x/z，Y=父半高+0.4 格间距+子半高，世界方块计；overlay=同义兼容旧名)；left/right=父窗左/右侧同高(含曲面矢高安全余量)；"
 				+ "auto=子窗宽≥父窗宽×0.6 取右否则上(父窗曲面核心时优先上；启发式，可用 /wl childlayout 或拖拽覆写)；"
 				+ "仅影响之后新开的 auto-child，已存在子窗不瞬移；拖拽子窗可覆写相对偏移§r"));
 		return 1;
@@ -2268,11 +2268,11 @@ public class WaylandCraftCommand {
 	/** 摆位模式中文说明（与 /wl childlayout 回显共用）。 */
 	private static String describeChildLayout(String id) {
 		return switch(id) {
-			case ChildWindowPolicy.PLACEMENT_OVERLAY -> "叠放：子窗与父窗中心重合、沿父窗法线朝观众略前移（A 躺在 B 上面，无共面闪烁；默认）";
+			case ChildWindowPolicy.PLACEMENT_OVERLAY -> "上方(兼容别名)：同 above，堆叠在父窗正上方并保留 0.4 格间距";
 			case ChildWindowPolicy.PLACEMENT_LEFT -> "左侧：父窗中心左方（同高度；含父窗曲面矢高安全余量；子窗 Y 仍做地面钳制）";
 			case ChildWindowPolicy.PLACEMENT_RIGHT -> "右侧：父窗中心右方（同高度；含父窗曲面矢高安全余量；子窗 Y 仍做地面钳制）";
 			case ChildWindowPolicy.PLACEMENT_AUTO -> "自动：子窗宽 ≥ 父窗宽×0.6 → 右侧（配套大窗如 DevTools/并排编辑器），否则上方；父窗当前为曲面核心时优先上方（启发式，可用 /wl childlayout 或拖拽覆写）";
-			default -> "上方：父窗正上方（同 x/z，Y = 父半高 + 间距 + 子半高，世界方块计；弧面顶点不影响抬升）";
+			default -> "上方：父窗正上方（同 x/z，Y = 父半高 + 0.4 格间距 + 子半高，世界方块计；默认；弧面顶点不影响抬升）";
 		};
 	}
 
