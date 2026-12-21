@@ -19,9 +19,9 @@ import net.minecraft.world.phys.Vec3;
 
 /**
  * v1.6.4 任务2 + 追加双方案纯函数测试：auto-child 判定真值表、初始摆放
- * （above/left/right/auto + 多子窗堆叠 + 曲面矢高安全余量与曲面无关性）、
- * 父窗刚性跟随 delta（平移/旋转/跨 ±180° 环绕/父不变零漂移/用户拖拽偏移保留）、
- * 物品过滤。
+ * （above/left/right/auto + overlay 兼容别名 + 多子窗堆叠 + 曲面矢高安全余量
+ * 与曲面无关性）、父窗刚性跟随 delta（平移/旋转/跨 ±180° 环绕/父不变零漂移/
+ * 用户拖拽偏移保留）、物品过滤。
  */
 class ChildWindowPolicyTest {
 
@@ -52,59 +52,65 @@ class ChildWindowPolicyTest {
 	}
 
 	@Test
-	@DisplayName("默认/above 摆位：父窗正上方同 x/z，Y = 父半高 + 间距 + 子半高（世界方块计）")
+	@DisplayName("默认/above 摆位：父窗正上方同 x/z，Y = 父半高 + 0.40 间距 + 子半高（世界方块计）")
 	void defaultPlacementAbove() {
 		Vec3 pivot = new Vec3(1, 2, 3);
 		Vec3 normal = new Vec3(0, 0, 1);
 		Vec3 right = new Vec3(1, 0, 0);
 		Vec3 down = new Vec3(0, -1, 0);
-		// 父宽 4 高 2、子宽 2 高 1，间距 PLACE_GAP=0.20 → lift = 1 + 0.20 + 0.5 = 1.70
+		// 父宽 4 高 2、子宽 2 高 1，间距 PLACE_GAP=0.40 → lift = 1 + 0.40 + 0.5 = 1.90
 		double expectedY = 2.0 + 2.0 / 2.0 + ChildWindowPolicy.PLACE_GAP + 1.0 / 2.0;
 		Vec3 got = ChildWindowPolicy.placeChild(Placement.ABOVE,
 				pivot, normal, right, down, 4.0, 2.0, 2.0, 1.0, 0);
 		assertEquals(1.0, got.x, 1e-9, "above 同父 x");
 		assertEquals(expectedY, got.y, 1e-9);
 		assertEquals(3.0, got.z, 1e-9, "above 同父 z");
-		// 间距常量在 0.15–0.25 格区间；无需前向偏移（物理分离无共面 z-fight）
-		assertTrue(ChildWindowPolicy.PLACE_GAP >= 0.15 && ChildWindowPolicy.PLACE_GAP <= 0.25);
-		// v1.6.7：null 模式回退 overlay（不再是 above）
-		Vec3 overlayDefault = ChildWindowPolicy.placeChild(null,
+		// v1.6.9：垂直净间距固定 0.40 格（用户反馈"距离下面的窗口 0.4 个方块"）
+		assertEquals(0.40, ChildWindowPolicy.PLACE_GAP, 1e-12);
+		// 默认模式（null）与显式 above 完全一致：垂直上方堆叠、0.40 格间距
+		assertEquals("above", ChildWindowPolicy.DEFAULT_PLACEMENT);
+		Vec3 defaultGot = ChildWindowPolicy.placeChild(null,
 				pivot, normal, right, down, 4.0, 2.0, 2.0, 1.0, 0);
-		assertEquals(pivot.add(normal.scale(ChildWindowPolicy.OVERLAY_DEPTH)), overlayDefault);
-		assertEquals(pivot.x, overlayDefault.x, 1e-9);
-		assertEquals(pivot.y, overlayDefault.y, 1e-9);
-		assertTrue(overlayDefault.z > pivot.z, "overlay 朝观众（+normal）略前移，盖在父窗上");
+		assertEquals(got, defaultGot);
+		assertEquals(pivot.x, defaultGot.x, 1e-9);
+		assertEquals(pivot.z, defaultGot.z, 1e-9);
+		assertEquals(expectedY, defaultGot.y, 1e-9);
 		// AUTO 且窄子窗（< 父宽×0.6）同样落 above（显式 auto 语义保留）
 		assertEquals(got, ChildWindowPolicy.placeChild(Placement.AUTO,
 				pivot, normal, right, down, 4.0, 2.0, 2.0, 1.0, 0));
 	}
 
 	@Test
-	@DisplayName("v1.6.7 overlay 摆位：子窗与父窗同中心、沿父窗法线分层前移（A 躺在 B 上面）")
-	void overlayPlacementCentersOnParent() {
+	@DisplayName("v1.6.9 overlay 兼容别名：与 above 完全一致（父窗正上方垂直堆叠，同 x/z、0.40 间距，不再居中重合）")
+	void overlayPlacementBehavesAsAbove() {
 		Vec3 pivot = new Vec3(1, 2, 3);
 		Vec3 normal = new Vec3(0, 0, 1);
 		Vec3 right = new Vec3(1, 0, 0);
 		Vec3 down = new Vec3(0, -1, 0);
+		Vec3 above = ChildWindowPolicy.placeChild(Placement.ABOVE,
+				pivot, normal, right, down, 4.0, 2.0, 2.0, 1.0, 0, 0.0);
 		Vec3 first = ChildWindowPolicy.placeChild(Placement.OVERLAY,
 				pivot, normal, right, down, 4.0, 2.0, 2.0, 1.0, 0, 0.0);
+		assertEquals(above, first, "overlay 兼容别名必须与 above 逐值一致");
 		assertEquals(pivot.x, first.x, 1e-9);
-		assertEquals(pivot.y, first.y, 1e-9);
-		assertEquals(pivot.z + ChildWindowPolicy.OVERLAY_DEPTH, first.z, 1e-9);
-		// 多子窗按 siblingIndex 逐层前移；负数/0 同层
+		assertEquals(pivot.z, first.z, 1e-9, "不再沿法线偏移/与父窗重合");
+		assertEquals(pivot.y + 2.0 / 2.0 + 0.40 + 1.0 / 2.0, first.y, 1e-9);
+		// 多子窗按 siblingIndex 垂直逐层堆叠（每层多抬 子高+0.40）；负数/0 同层
 		Vec3 second = ChildWindowPolicy.placeChild(Placement.OVERLAY,
 				pivot, normal, right, down, 4.0, 2.0, 2.0, 1.0, 1, 0.0);
-		assertEquals(pivot.z + ChildWindowPolicy.OVERLAY_DEPTH * 2.0, second.z, 1e-9);
+		assertEquals(first.y + 1.0 + 0.40, second.y, 1e-9);
+		assertEquals(first.x, second.x, 1e-9);
+		assertEquals(first.z, second.z, 1e-9);
 		assertEquals(first, ChildWindowPolicy.placeChild(Placement.OVERLAY,
 				pivot, normal, right, down, 4.0, 2.0, 2.0, 1.0, -2, 0.0));
-		// 父窗法线倾斜时沿法线前移（不强制世界 +Z）；曲面角不影响 overlay 位置
+		// 父窗法线倾斜/曲面角不影响：overlay 兼容仍固定世界 +Y 抬升
 		Vec3 tiltedNormal = new Vec3(0.3, 0.4, 0.8).normalize();
 		Vec3 tilted = ChildWindowPolicy.placeChild(Placement.OVERLAY,
 				pivot, tiltedNormal, right, down, 4.0, 2.0, 2.0, 1.0, 0, 45.0);
-		assertEquals(pivot.add(tiltedNormal.scale(ChildWindowPolicy.OVERLAY_DEPTH)), tilted);
-		// 显式解析：OVERLAY 不被 auto 启发式改写
-		assertEquals(Placement.OVERLAY, ChildWindowPolicy.resolvePlacement(Placement.OVERLAY, 10.0, 6.0, 45.0));
-		assertEquals(Placement.OVERLAY, ChildWindowPolicy.resolvePlacement(null, 10.0, 6.0, 45.0));
+		assertEquals(first, tilted);
+		// 显式解析：OVERLAY 兼容归一为 ABOVE；null 默认同样 ABOVE
+		assertEquals(Placement.ABOVE, ChildWindowPolicy.resolvePlacement(Placement.OVERLAY, 10.0, 6.0, 45.0));
+		assertEquals(Placement.ABOVE, ChildWindowPolicy.resolvePlacement(null, 10.0, 6.0, 45.0));
 	}
 
 	@Test
@@ -138,7 +144,7 @@ class ChildWindowPolicyTest {
 		Vec3 normal = new Vec3(0, 0, 1);
 		Vec3 right = new Vec3(1, 0, 0);
 		Vec3 down = new Vec3(0, -1, 0);
-		// 父宽 4、子宽 2，间距 0.20 → 3.20
+		// 父宽 4、子宽 2，间距 0.40 → 3.40
 		double offset = 4.0 / 2.0 + ChildWindowPolicy.PLACE_GAP + 2.0 / 2.0;
 		Vec3 rightGot = ChildWindowPolicy.placeChild(Placement.RIGHT,
 				pivot, normal, right, down, 4.0, 2.0, 2.0, 1.0, 0);
@@ -166,8 +172,8 @@ class ChildWindowPolicyTest {
 		Vec3 normal = new Vec3(0, 0, 1);
 		Vec3 right = new Vec3(1, 0, 0);
 		Vec3 down = new Vec3(0, -1, 0);
-		double base = 2.0 / 2.0 + ChildWindowPolicy.PLACE_GAP + 1.0 / 2.0; // 1.70
-		double step = 1.0 + ChildWindowPolicy.PLACE_GAP;                   // 1.20
+		double base = 2.0 / 2.0 + ChildWindowPolicy.PLACE_GAP + 1.0 / 2.0; // 1.90
+		double step = 1.0 + ChildWindowPolicy.PLACE_GAP;                   // 1.40
 		for(int i = 0; i < 3; i++) {
 			Vec3 got = ChildWindowPolicy.placeChild(Placement.ABOVE,
 					pivot, normal, right, down, 4.0, 2.0, 2.0, 1.0, i);
@@ -187,8 +193,8 @@ class ChildWindowPolicyTest {
 		Vec3 normal = new Vec3(0, 0, 1);
 		Vec3 right = new Vec3(1, 0, 0);
 		Vec3 down = new Vec3(0, -1, 0);
-		double base = 4.0 / 2.0 + ChildWindowPolicy.PLACE_GAP + 2.0 / 2.0; // 3.20
-		double step = 2.0 + ChildWindowPolicy.PLACE_GAP;                   // 2.20
+		double base = 4.0 / 2.0 + ChildWindowPolicy.PLACE_GAP + 2.0 / 2.0; // 3.40
+		double step = 2.0 + ChildWindowPolicy.PLACE_GAP;                   // 2.40
 		for(int i = 0; i < 3; i++) {
 			Vec3 r = ChildWindowPolicy.placeChild(Placement.RIGHT,
 					pivot, normal, right, down, 4.0, 2.0, 2.0, 1.0, i);
@@ -231,22 +237,22 @@ class ChildWindowPolicyTest {
 		Vec3 normal = new Vec3(0, 0, 1);
 		Vec3 right = new Vec3(1, 0, 0);
 		Vec3 down = new Vec3(0, -1, 0);
-		// parentW=10,parentH=8,childW=6,childH=2：right offset = 5+0.2+3 = 8.2
+		// parentW=10,parentH=8,childW=6,childH=2：right offset = 5+0.4+3 = 8.4
 		Vec3 side = ChildWindowPolicy.placeChild(Placement.AUTO,
 				pivot, normal, right, down, 10.0, 8.0, 6.0, 2.0, 0, 0.0);
-		assertEquals(8.2, side.x, 1e-9);
+		assertEquals(8.4, side.x, 1e-9);
 		assertEquals(0.0, side.y, 1e-9);
-		// 曲面核心父窗（45°）：above lift = 4+0.2+1 = 5.2，且不再叠加 sagitta
+		// 曲面核心父窗（45°）：above lift = 4+0.4+1 = 5.4，且不再叠加 sagitta
 		Vec3 over = ChildWindowPolicy.placeChild(Placement.AUTO,
 				pivot, normal, right, down, 10.0, 8.0, 6.0, 2.0, 0, 45.0);
 		assertEquals(0.0, over.x, 1e-12);
-		assertEquals(5.2, over.y, 1e-9);
+		assertEquals(5.4, over.y, 1e-9);
 		assertEquals(0.0, over.z, 1e-12);
-		// 窄子窗（6 → 5）平面下也落 above：lift = 4+0.2+1 = 5.2（childH 2）
+		// 窄子窗（6 → 5）平面下也落 above：lift = 4+0.4+1 = 5.4（childH 2）
 		Vec3 small = ChildWindowPolicy.placeChild(Placement.AUTO,
 				pivot, normal, right, down, 10.0, 8.0, 5.0, 2.0, 0, 0.0);
 		assertEquals(0.0, small.x, 1e-12);
-		assertEquals(5.2, small.y, 1e-9);
+		assertEquals(5.4, small.y, 1e-9);
 	}
 
 	@Test
@@ -262,7 +268,7 @@ class ChildWindowPolicyTest {
 		assertEquals(0.0, ChildWindowPolicy.curvedSideMargin(parentW, Double.NaN), 0.0);
 		assertEquals(WindowSurfaceGeometry.sagitta(parentW, 120.0),
 				ChildWindowPolicy.curvedSideMargin(parentW, 180.0), 1e-12, "角度上限按 sagitta 既有 clamp");
-		// 父子窗宽各 4/2：flat offset=3.2；45° 曲面额外 sagitta；LEFT/RIGHT 对称
+		// 父子窗宽各 4/2：flat offset=3.4；45° 曲面额外 sagitta；LEFT/RIGHT 对称
 		Vec3 pivot = new Vec3(0, 0, 0);
 		Vec3 normal = new Vec3(0, 0, 1);
 		Vec3 right = new Vec3(1, 0, 0);
@@ -298,12 +304,12 @@ class ChildWindowPolicyTest {
 		Vec3 got = ChildWindowPolicy.placeChild(Placement.ABOVE,
 				new Vec3(0, 0, 0), new Vec3(0, 0, 1), new Vec3(1, 0, 0), new Vec3(0, -1, 0),
 				parentW, parentH, parentW, parentH, 0);
-		// 0.5 + 0.2 + 0.5 = 1.2
-		assertEquals(1.2, got.y, 1e-9);
+		// 0.5 + 0.4 + 0.5 = 1.4
+		assertEquals(1.4, got.y, 1e-9);
 	}
 
 	@Test
-	@DisplayName("摆位字符串规范化：overlay|above|left|right|auto（大小写/空白容错），非法/空白/null 回退 overlay")
+	@DisplayName("摆位字符串规范化：overlay|above|left|right|auto（大小写/空白容错），非法/空白/null 回退 above")
 	void normalizeAndParsePlacement() {
 		assertEquals("overlay", ChildWindowPolicy.normalizePlacement("overlay"));
 		assertEquals("above", ChildWindowPolicy.normalizePlacement("above"));
@@ -313,22 +319,22 @@ class ChildWindowPolicyTest {
 		assertEquals("left", ChildWindowPolicy.normalizePlacement("  LEFT "));
 		assertEquals("auto", ChildWindowPolicy.normalizePlacement("Auto\n"));
 		assertEquals("overlay", ChildWindowPolicy.normalizePlacement("  OVERLAY "));
-		assertEquals("overlay", ChildWindowPolicy.normalizePlacement("garbage"));
-		assertEquals("overlay", ChildWindowPolicy.normalizePlacement(""));
-		assertEquals("overlay", ChildWindowPolicy.normalizePlacement("   "));
-		assertEquals("overlay", ChildWindowPolicy.normalizePlacement(null));
+		assertEquals("above", ChildWindowPolicy.normalizePlacement("garbage"));
+		assertEquals("above", ChildWindowPolicy.normalizePlacement(""));
+		assertEquals("above", ChildWindowPolicy.normalizePlacement("   "));
+		assertEquals("above", ChildWindowPolicy.normalizePlacement(null));
 		assertEquals(Placement.OVERLAY, Placement.fromId("overlay"));
 		assertEquals(Placement.RIGHT, Placement.fromId("right"));
 		assertEquals(Placement.AUTO, Placement.fromId(" auto "));
 		assertEquals(null, Placement.fromId("top"));
 		assertEquals(null, Placement.fromId(null));
-		assertEquals(Placement.OVERLAY, ChildWindowPolicy.resolvePlacement(null, 4.0, 2.0));
+		assertEquals(Placement.ABOVE, ChildWindowPolicy.resolvePlacement(null, 4.0, 2.0));
 		assertEquals("overlay", ChildWindowPolicy.PLACEMENT_OVERLAY);
 		assertEquals("above", ChildWindowPolicy.PLACEMENT_ABOVE);
 		assertEquals("left", ChildWindowPolicy.PLACEMENT_LEFT);
 		assertEquals("right", ChildWindowPolicy.PLACEMENT_RIGHT);
 		assertEquals("auto", ChildWindowPolicy.PLACEMENT_AUTO);
-		assertEquals("overlay", ChildWindowPolicy.DEFAULT_PLACEMENT);
+		assertEquals("above", ChildWindowPolicy.DEFAULT_PLACEMENT);
 	}
 
 	@Test

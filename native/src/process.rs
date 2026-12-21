@@ -651,6 +651,15 @@ fn build_universal_env_list(wayland_display: &str, display: &str, session_marker
         ("MOZ_ENABLE_WAYLAND".to_string(), "1".to_string()),
         ("OZONE_PLATFORM_HINT".to_string(), "auto".to_string()),
         ("ELECTRON_OZONE_PLATFORM_HINT".to_string(), "auto".to_string()),
+        // v1.6.9：固定深色主题环境变量（只作用于子应用，不改宿主桌面/gsettings）。
+        // v1.6.7 起非沙箱直接 exec 应用被包进私有受限 D-Bus，GTK/libadwaita 无法再
+        // 通过宿主 portal/GSettings 读取 color-scheme=prefer-dark，文件选择器/
+        // 对话框与 Chromium/Electron 的 GTK UI 会回退亮色（用户反馈"桌面深色、
+        // 应用窗口/对话框亮色"）。这里强制 GTK 深色变体与 libadwaita 深色方案，
+        // 让子应用在隔离总线下仍与深色桌面观感一致。
+        ("GTK_THEME".to_string(), "Adwaita:dark".to_string()),
+        ("ADW_DEBUG_COLOR_SCHEME".to_string(), "prefer-dark".to_string()),
+        ("GTK_APPLICATION_PREFER_DARK_THEME".to_string(), "1".to_string()),
     ];
     // 会话标记：本 mod spawn 的每个进程都带上 "<jvmPid>-<wayland-N>"。
     // 旧会话孤儿（jvmPid 已死）与新会话（N 可能因 socket 文件删除+重建而重名）
@@ -720,6 +729,11 @@ fn inject_flatpak_env(args: &mut Vec<String>, wayland_display: &str, display: &s
         // 显式给上，即使 manifest 没声明（如部分微信/QQ 版本）沙箱内也有音频能力；
         // flatpak bind 宿主 pulse socket（pipewire-pulse 兼容），宿主无音频服务时跳过不影响启动。
         "--socket=pulseaudio".to_string(),
+        // v1.6.9：与 build_universal_env_list 同等深色主题注入（沙箱内看不到宿主
+        // portal/GSettings 的 prefer-dark；只影响应用外观，不改宿主桌面）。
+        "--env=GTK_THEME=Adwaita:dark".to_string(),
+        "--env=ADW_DEBUG_COLOR_SCHEME=prefer-dark".to_string(),
+        "--env=GTK_APPLICATION_PREFER_DARK_THEME=1".to_string(),
     ];
 
     // 会话标记进沙箱：flatpak 沙箱内应用同样带 WAYLANDCRAFT_SESSION，
@@ -1495,6 +1509,10 @@ mod tests {
         assert_eq!(env_val(&env, "MOZ_ENABLE_WAYLAND"), Some("1"));
         assert_eq!(env_val(&env, "OZONE_PLATFORM_HINT"), Some("auto"));
         assert_eq!(env_val(&env, "ELECTRON_OZONE_PLATFORM_HINT"), Some("auto"));
+        // v1.6.9：私有总线隔离下仍强制深色主题（不依赖宿主 portal/gsettings）
+        assert_eq!(env_val(&env, "GTK_THEME"), Some("Adwaita:dark"));
+        assert_eq!(env_val(&env, "ADW_DEBUG_COLOR_SCHEME"), Some("prefer-dark"));
+        assert_eq!(env_val(&env, "GTK_APPLICATION_PREFER_DARK_THEME"), Some("1"));
     }
 
     #[test]
@@ -1510,6 +1528,18 @@ mod tests {
         let run_pos = args.iter().position(|a| a == "run").unwrap();
         assert!(run_pos < marker_pos && marker_pos < app_pos);
         assert!(args.iter().any(|a| a == "--env=WAYLAND_DISPLAY=wayland-1"));
+        // v1.6.9：flatpak --env 路径与通用环境一致注入深色主题变量
+        for dark_opt in [
+            "--env=GTK_THEME=Adwaita:dark",
+            "--env=ADW_DEBUG_COLOR_SCHEME=prefer-dark",
+            "--env=GTK_APPLICATION_PREFER_DARK_THEME=1",
+        ] {
+            let pos = args
+                .iter()
+                .position(|a| a == dark_opt)
+                .unwrap_or_else(|| panic!("missing {}", dark_opt));
+            assert!(run_pos < pos && pos < app_pos, "{} 须在 run 之后 app_id 之前", dark_opt);
+        }
     }
 
     #[test]

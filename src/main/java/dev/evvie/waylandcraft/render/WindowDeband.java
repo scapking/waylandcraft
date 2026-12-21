@@ -16,9 +16,16 @@ import dev.evvie.waylandcraft.WaylandCraft;
  * <p>v1.6.7：离屏纹理级 deband 经 LINEAR 重采样到最终帧缓冲并重新 8-bit 量化后
  * 不可见（色带又变回硬台阶），故可见的 deband/dither 移到世界着色器
  * {@code assets/waylandcraft/shaders/core/rendertype_window.fsh} 的 {@code DEBAND}
- * 路径（最终显示分辨率邻域平滑 + 屏幕像素白噪声 ±0.5 LSB 抖动），由
- * {@link RenderUtils} 按本开关选择带 {@code DEBAND} 宏的管线；离屏
- * {@code window.fsh} 保留同开关逻辑以兼容/关闭时逐 bit 旧路径。
+ * 路径，由 {@link RenderUtils} 按本开关选择带 {@code DEBAND} 宏的管线。
+ *
+ * <p>v1.6.9：世界着色器 {@code DEBAND} 路径改为按屏幕空间导数 dFdx/dFdy 取
+ * 13-tap 邻域（与窗口缩放/曲面/透视无关），低对比平滑后仅在邻域存在台阶
+ * （range &gt; 0，纯平背景不加噪）时施加 TPDF 双白噪声哈希三角分布 ±1 LSB
+ * 抖动，打破 8-bit 整数平台/硬色环；高对比邻域与 NO_COLOR/off 路径不变。
+ * 为避免双重 deband/dither，{@link WindowFramebuffer} 正常路径（未启用 Iris
+ * 光影包）保持离屏原始纹理，仅当 Iris 光影包启用、世界窗口回退原版
+ * {@code LINEAR_ENTITY} 管线（无世界 {@code DEBAND}）时离屏 {@code window.fsh}
+ * 才承担去色带；{@code /wl deband off} 两处同时关闭。
  *
  * <p>本类只放可单测的纯函数/常量：默认开关、严格布尔解析、UBO 标志位换算，以及
  * 当前生效值（{@link #current()}，从 {@code WaylandCraft.instance.settings} 读取；
@@ -30,7 +37,7 @@ import dev.evvie.waylandcraft.WaylandCraft;
  * 原单次采样路径，无额外采样、无抖动噪声，与本功能加入前逐 bit 等价。
  * 覆盖范围：所有经 {@link RenderUtils} 提交的世界窗口正面（本地/共享/虚拟捕获，
  * flat/曲面/裁切/ArcBox/手持/物品展示框/IME 候选）；离屏 {@code window.fsh}
- * 仅覆盖经 {@link WindowFramebuffer} 合成的本地窗口纹理。
+ * 覆盖经 {@link WindowFramebuffer} 合成的本地窗口纹理（仅 Iris 光影包启用回退时）。
  */
 public final class WindowDeband {
 
@@ -48,8 +55,10 @@ public final class WindowDeband {
 	public static final float STRENGTH = 1.0f;
 
 	/**
-	 * 抖动缩放：shader 中 {@code (noise - 0.5) * DITHER_SCALE}（noise∈[0,1)，非相干哈希）即
-	 * ±0.5 LSB = ±0.5/255。整数值像素量化后仍回到原值。
+	 * 抖动幅值缩放：世界着色器 DEBAND 路径用 {@code ((n1 + n2) - 1.0) * DITHER_SCALE}
+	 * （n1/n2 为两路独立屏幕像素白噪声哈希，∈[0,1)）形成峰值 ±1 LSB 的 TPDF 三角分布
+	 * （零均值、无偏；仅低对比且邻域 range&gt;0 时启用，纯平背景不加噪）。
+	 * 离屏 `window.fsh` 旧兼容路径仍以 {@code (noise - 0.5) * DITHER_SCALE} 表示 ±0.5 LSB。
 	 */
 	public static final float DITHER_SCALE = 1.0f / 255.0f;
 

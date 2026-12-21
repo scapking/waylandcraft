@@ -24,8 +24,8 @@ import net.minecraft.world.phys.Vec3;
  *   <li>{@link #push}/{@link #releaseTop}/{@link #onClosed}/{@link #reconcile}：
  *       嵌套压栈、释放栈顶、窗口关闭弹栈与失效条目清理（关闭时若 previous 已死
  *       沿栈链继续回退，仍无存活目标回 0 由调用方退回 hover/最近焦点）；</li>
- *   <li>{@link #chooseNewWindowPlacement}/{@link #placeOverlayOnTarget}：新窗口
- *       摆位优先级与叠放位置纯函数。</li>
+ *   <li>{@link #chooseNewWindowPlacement}/{@link #placeAboveTarget}：新窗口
+ *       摆位优先级与垂直上方堆叠位置纯函数。</li>
  * </ul>
  */
 public final class WindowTakeoverPolicy {
@@ -35,11 +35,11 @@ public final class WindowTakeoverPolicy {
 
 	/** 新窗口初始摆位优先级结果。 */
 	public enum PlacementKind {
-		/** 父窗已有显示：沿用 auto-child 摆位（overlay 居中叠在父窗正面）。 */
+		/** 父窗已有显示：沿用 auto-child 摆位（above 垂直上方堆叠，0.40 格间距）。 */
 		AUTO_CHILD,
-		/** 本地键盘绑定激活且有存活绑定显示：叠放在绑定窗口正面。 */
+		/** 本地键盘绑定激活且有存活绑定显示：垂直摆放在绑定窗口上方（0.40 格间距，枚举名沿用旧称）。 */
 		BOUND_OVERLAY,
-		/** 无绑定但存在核心显示：叠放在核心窗口正面。 */
+		/** 无绑定但存在核心显示：垂直摆放在核心窗口上方（0.40 格间距，枚举名沿用旧称）。 */
 		CORE_OVERLAY,
 		/** 无绑定无核心：默认摆位（布局中心/玩家面前）并成为核心。 */
 		DEFAULT
@@ -273,8 +273,8 @@ public final class WindowTakeoverPolicy {
 	/**
 	 * 新窗口摆位优先级：
 	 * a) 有父窗显示（auto-child）→ AUTO_CHILD；
-	 * b) 本地键盘绑定激活且绑定显示存活 → BOUND_OVERLAY；
-	 * c) 存在核心显示 → CORE_OVERLAY；
+	 * b) 本地键盘绑定激活且绑定显示存活 → BOUND_OVERLAY（摆到绑定窗口上方）；
+	 * c) 存在核心显示 → CORE_OVERLAY（摆到核心窗口上方）；
 	 * d) 其余 → DEFAULT。
 	 */
 	public static PlacementKind chooseNewWindowPlacement(boolean parentHasDisplay,
@@ -286,14 +286,17 @@ public final class WindowTakeoverPolicy {
 	}
 
 	/**
-	 * 叠放在目标窗口正面：复制 pivot/yaw 后沿目标法线向观看者前移一层
-	 * {@link ChildWindowPolicy#OVERLAY_DEPTH}，避免与目标窗共面 z-fighting，
-	 * 多层接管时目标本身已前移，自然逐层叠放。法线零/非法时退化为不偏移。
+	 * 摆放在目标窗口正上方（v1.6.9）：同 x/z（调用方负责复制目标 yaw），
+	 * Y = targetPivot.y + targetHeightBlocks / 2 + gap + newHeightBlocks / 2。
+	 * 与目标窗物理分离，不存在共面 z-fighting；不再沿法线前移（旧叠放会导致
+	 * 新窗口与下方窗口中心完全重合，用户反馈上下位置重合重叠）。
+	 * gap 传 {@link ChildWindowPolicy#PLACE_GAP}（0.40 格）。
 	 */
-	public static Vec3 placeOverlayOnTarget(@Nullable Vec3 targetPivot, @Nullable Vec3 targetNormal) {
+	public static Vec3 placeAboveTarget(@Nullable Vec3 targetPivot, double targetHeightBlocks,
+			double newHeightBlocks, double gap) {
 		if(targetPivot == null) return Vec3.ZERO;
-		if(targetNormal == null || targetNormal.lengthSqr() < 1e-9) return targetPivot;
-		return targetPivot.add(targetNormal.normalize().scale(ChildWindowPolicy.OVERLAY_DEPTH));
+		double lift = targetHeightBlocks / 2.0 + gap + newHeightBlocks / 2.0;
+		return targetPivot.add(0.0, lift, 0.0);
 	}
 
 	/** 是否为本连接首次见到的新 mapped 句柄（seen 为 null/空集合按未见处理；handle=0 恒 false）。 */

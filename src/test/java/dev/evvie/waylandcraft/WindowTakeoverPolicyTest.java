@@ -22,7 +22,7 @@ import net.minecraft.world.phys.Vec3;
 /**
  * v1.6.7 任务1 纯函数测试：接管栈 push/pop/restore、嵌套、关闭弹栈、
  * 恢复链跳过已死条目、无绑定核心接管、Ctrl+方向键释放栈顶、布局排除判定、
- * 新窗口摆位优先级与叠放偏移。
+ * 新窗口摆位优先级与垂直上方堆叠位置。
  */
 class WindowTakeoverPolicyTest {
 
@@ -250,22 +250,20 @@ class WindowTakeoverPolicyTest {
 	}
 
 	@Test
-	@DisplayName("叠放位置：复制 pivot/yaw 后沿目标法线前移 OVERLAY_DEPTH；零/非法法线不偏移")
-	void overlayPlacement() {
+	@DisplayName("上方堆叠位置：同 x/z，Y = 目标半高 + gap + 新窗半高（gap=PLACE_GAP=0.40）")
+	void abovePlacement() {
 		Vec3 pivot = new Vec3(1, 2, 3);
-		Vec3 normal = new Vec3(0, 0, 1);
-		Vec3 placed = WindowTakeoverPolicy.placeOverlayOnTarget(pivot, normal);
-		assertEquals(1.0, placed.x, 1e-12);
-		assertEquals(2.0, placed.y, 1e-12);
-		assertEquals(3.0 + ChildWindowPolicy.OVERLAY_DEPTH, placed.z, 1e-12);
-		// 倾斜法线先归一化再前移
-		Vec3 tilted = WindowTakeoverPolicy.placeOverlayOnTarget(pivot, new Vec3(0.3, 0, 0.4));
-		assertEquals(1.0 + 0.6 * ChildWindowPolicy.OVERLAY_DEPTH, tilted.x, 1e-9);
-		assertEquals(3.0 + 0.8 * ChildWindowPolicy.OVERLAY_DEPTH, tilted.z, 1e-9);
-		// 零/非法法线与 null pivot 防御
-		assertEquals(pivot, WindowTakeoverPolicy.placeOverlayOnTarget(pivot, Vec3.ZERO));
-		assertEquals(pivot, WindowTakeoverPolicy.placeOverlayOnTarget(pivot, null));
-		assertEquals(Vec3.ZERO, WindowTakeoverPolicy.placeOverlayOnTarget(null, normal));
+		double targetH = 2.0;
+		double newH = 1.0;
+		Vec3 placed = WindowTakeoverPolicy.placeAboveTarget(pivot, targetH, newH, ChildWindowPolicy.PLACE_GAP);
+		assertEquals(1.0, placed.x, 1e-12, "同目标 x（不沿法线偏移）");
+		assertEquals(2.0 + 1.0 + ChildWindowPolicy.PLACE_GAP + 0.5, placed.y, 1e-12);
+		assertEquals(3.0, placed.z, 1e-12, "同目标 z（不沿法线前移）");
+		// 显式 gap 支持任意间距（含 0）；不依赖目标法线
+		Vec3 touching = WindowTakeoverPolicy.placeAboveTarget(pivot, 2.0, 1.0, 0.0);
+		assertEquals(2.0 + 1.0 + 0.5, touching.y, 1e-12);
+		// null pivot 防御
+		assertEquals(Vec3.ZERO, WindowTakeoverPolicy.placeAboveTarget(null, targetH, newH, ChildWindowPolicy.PLACE_GAP));
 	}
 
 	@Test
