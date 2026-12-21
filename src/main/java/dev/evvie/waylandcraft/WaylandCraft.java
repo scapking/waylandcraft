@@ -583,6 +583,9 @@ public class WaylandCraft implements ClientModInitializer {
 			long[] giveHandles = new long[giveTargets.length + virtualHandles.length];
 			for(int i = 0; i < giveTargets.length; i++) giveHandles[i] = giveTargets[i].getHandle();
 			System.arraycopy(virtualHandles, 0, giveHandles, giveTargets.length, virtualHandles.length);
+			// v1.6.7：即使当前没有任何可给物品的窗口（例如捕获停止后桌面无其它窗），
+			// 也要同步 alive_windows 让服务端回收已失效的捕获物品；有差异才发包。
+			if(serverHasMod) itemManager.syncToplevels();
 			if(giveHandles.length > 0) {
 				if(serverHasMod) {
 					// 标准档：payload 仅在服务端真有 mod 时发送（反作弊红线：客户端零背包写入）
