@@ -179,8 +179,11 @@ public class WindowFramebuffer {
 		// 亮度=1.0 时 effectiveCompat 逐值返回原 compat（恒等红线，不改既有光影预补偿）；所有经
 		// WindowFramebuffer 离屏合成的本地窗口（普通/曲面/弧带/候选/预览等）统一经此颜色出口。
 		float[] compat = WindowBrightness.effectiveCompat(ShaderCompatPolicy.current(), WindowBrightness.current());
-		GpuBufferSlice alphaUniforms = uniformStorage.writeUniform(new WindowInfoUniform(poseStack.last().pose(), true, compat));
-		GpuBufferSlice opaqueUniforms = uniformStorage.writeUniform(new WindowInfoUniform(poseStack.last().pose(), false, compat));
+		// v1.6.4 追加：窗口去色带开关（持久化 windowDeband，默认 true）。false 时
+		// window.fsh 走原单次采样路径（无额外采样/噪声，逐 bit 旧行为）。
+		boolean deband = WindowDeband.current();
+		GpuBufferSlice alphaUniforms = uniformStorage.writeUniform(new WindowInfoUniform(poseStack.last().pose(), true, compat, deband));
+		GpuBufferSlice opaqueUniforms = uniformStorage.writeUniform(new WindowInfoUniform(poseStack.last().pose(), false, compat, deband));
 		
 		try {
 			try(RenderPass pass = RenderSystem.getDevice().createCommandEncoder().createRenderPass(() -> "window framebuffer", tempTarget.getColorTextureView(), OptionalInt.of(0x00000000))) {
@@ -374,14 +377,18 @@ public class WindowFramebuffer {
 	
 	// compat = 光影预补偿系数 (brightness, saturation, contrast, gamma)，
 	// 由 ShaderCompatPolicy 数据表给出；恒等 (1,1,1,1) = 不干预（非光影模式默认）。
-	// std140: mat4(64) + float(16 对齐槽) + vec4(16) = 96。
-	private static record WindowInfoUniform(Matrix4fc mat, boolean alpha, float[] compat) implements DynamicUniform {
+	// deband = v1.6.4 追加的去色带开关（1.0=开 0.0=关），与 window.vsh/fsh 的
+	// WindowInfo 块同步：deband 填在 alphaBlend 后的 std140 对齐空洞（offset 68），
+	// std140 布局 mat4@0(64) + alphaBlend@64(4) + deband@68(4) + compat@80(16) = 96，
+	// 块大小与原实现相同（SIZE=96，计算：64+4+4→align16→80+16=96）。
+	private static record WindowInfoUniform(Matrix4fc mat, boolean alpha, float[] compat, boolean deband) implements DynamicUniform {
 		
-		public static final int SIZE = new Std140SizeCalculator().putMat4f().putFloat().putVec4().get();
+		public static final int SIZE = new Std140SizeCalculator().putMat4f().putFloat().putFloat().putVec4().get();
 		
 		@Override
 		public void write(ByteBuffer byteBuffer) {
 			Std140Builder.intoBuffer(byteBuffer).putMat4f(mat).putFloat(alpha ? 0.0f : 1.0f)
+					.putFloat(WindowDeband.shaderFlag(deband))
 					.putVec4(new Vector4f(compat[0], compat[1], compat[2], compat[3]));
 		}
 		

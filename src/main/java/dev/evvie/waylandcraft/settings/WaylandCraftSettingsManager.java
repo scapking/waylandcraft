@@ -134,6 +134,8 @@ public class WaylandCraftSettingsManager {
 				loaded.globalResolution = dev.evvie.waylandcraft.WindowSizePolicy.normalize(loaded.globalResolution);
 				// v1.6.4 追加：子窗口摆位规范化（above|left|right|auto；非法/空白回退 above）。
 				loaded.childWindowPlacement = dev.evvie.waylandcraft.ChildWindowPolicy.normalizePlacement(loaded.childWindowPlacement);
+				// v1.6.4 追加：windowDeband 为新增 boolean 键，旧 settings.json 缺键时
+				// Gson 保留字段初始化默认 true（无需迁移；writeSettings 会补写该键）。
 				wlc.settings = loaded;
 			}
 		} catch(IOException e) {

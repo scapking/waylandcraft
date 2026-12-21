@@ -29,6 +29,7 @@ import dev.evvie.waylandcraft.localmode.LocalModePolicy;
 import dev.evvie.waylandcraft.localmode.LocalModePolicy.WindowDisplayMode;
 import dev.evvie.waylandcraft.render.SharedWindowDisplay;
 import dev.evvie.waylandcraft.render.WindowBrightness;
+import dev.evvie.waylandcraft.render.WindowDeband;
 import dev.evvie.waylandcraft.render.WindowSurfaceGeometry;
 import dev.evvie.waylandcraft.placement.WindowPlacementMemory;
 import dev.evvie.waylandcraft.network.PermissionCommandPayload;
@@ -230,6 +231,16 @@ public class WaylandCraftCommand {
 							return builder.buildFuture();
 						})
 						.executes(WaylandCraftCommand::setWindowBrightness)
+					)
+				)
+				// v1.6.4 追加：窗口离屏合成去色带开关（持久化 windowDeband；默认 on）
+				.then(ClientCommands.literal("deband")
+					.executes(WaylandCraftCommand::showWindowDeband)
+					.then(ClientCommands.literal("on")
+						.executes(WaylandCraftCommand::enableWindowDeband)
+					)
+					.then(ClientCommands.literal("off")
+						.executes(WaylandCraftCommand::disableWindowDeband)
 					)
 				)
 				// v1.6.4 追加：子窗口新开摆位（above|left|right|auto；持久化 childWindowPlacement）
@@ -642,6 +653,7 @@ public class WaylandCraftCommand {
 		source.sendFeedback(Component.literal(" §e/wl screen angle <度数>§7 — 显式设曲面角（0–120，0=直屏），持久保存为默认角度；120° 为硬上限（≥180° 圆柱自叠，几何无意义）§r"));
 		source.sendFeedback(Component.literal(" §e/wl screen status§7     — 查看当前直屏/曲面模式与角度（仅本机视图生效，观众各自命令各自生效，不影响共享对端）§r"));
 		source.sendFeedback(Component.literal(" §e/wl brightness [0.2-3.0]§7 — 全部窗口默认亮度（0.2 变暗 / 1 原样 / 3 提亮；无参看当前，reset 恢复 1.0；持久化；窗口亮度不受 MC 昼夜/亮度/光影影响）§r"));
+		source.sendFeedback(Component.literal(" §e/wl deband [on|off]§7 — 窗口离屏合成去色带（默认 on：低对比台阶邻域平滑 + ±0.5 LSB 静态抖动，消 8-bit 深色渐变同心环；文字/图标高对比区零改动；无参看当前；off=逐 bit 旧行为；持久化 windowDeband）§r"));
 		source.sendFeedback(Component.literal(" §e/wl childlayout [above|left|right|auto]§7 — 子窗口新开摆位（above=父窗正上方(默认，Y=父半高+间距+子半高，世界方块计)；left/right=父窗左/右侧同高(含曲面矢高安全余量)；auto=子宽≥父宽×0.6 取右否则上(父窗曲面核心时优先上，启发式)；无参看当前；持久化；仅新子窗生效，拖拽可覆写）§r"));
 		source.sendFeedback(Component.literal(" §e/wl localitems [auto|items|display]§7 — 显示档：auto=无 mod 服本地直显（默认）；items=可信无 mod 服客户端自维护物品（§c反作弊服可能判定刷物品§c）；display=强制直显；世界内设置按服务器记忆§r"));
 		source.sendFeedback(Component.literal(" §e/wl share start|stop|quality|preset|config|reset|info|resolution|stats <handle> [...]§7 — 共享管理（start/stop 支持 all 一键全部）§r"));
@@ -1478,6 +1490,7 @@ public class WaylandCraftCommand {
 		source.sendFeedback(Component.literal(" §emoveStep§7 = §e" + wlc.settingsManager.getDoubleSetting(WaylandCraftSettings.MOVE_STEP) + "§r  §8(double, 手动 Ctrl+方向键平移步长格)§r"));
 		source.sendFeedback(Component.literal(" §escreenCurveAngle§7 = §e" + wlc.settingsManager.getDoubleSetting(WaylandCraftSettings.SCREEN_CURVE_ANGLE) + "°§r  §8(double 0–120, 曲面角：0=直屏(默认)，>0 边缘向观看者包绕(IMAX 内凹)，任意角度可用；弧面自动等距补偿（后移矢高），边缘不再放大；120° 为几何硬上限；纯客户端视图状态，/wl screen flat|curve|angle|status)§r"));
 		source.sendFeedback(Component.literal(" §ewindowBrightness§7 = §e" + WindowBrightness.format(wlc.settings.getWindowBrightness()) + "§r  §8(double 0.2–3.0, 全部窗口默认亮度：<1 变暗 / 1 原样 / >1 提亮(过曝为预期)；本地+观众侧共享窗口即时生效；不受 MC 昼夜/亮度/光影影响；/wl brightness [值|reset])§r"));
+		source.sendFeedback(Component.literal(" §ewindowDeband§7 = §e" + wlc.settingsManager.getBooleanSetting(WaylandCraftSettings.WINDOW_DEBAND) + "§r  §8(bool, 默认 true；离屏合成去色带：低对比台阶邻域平滑+±0.5 LSB 静态抖动消 8-bit 深色渐变同心环；文字/图标高对比区零改动；false=逐 bit 旧行为；/wl deband [on|off])§r"));
 		source.sendFeedback(Component.literal(" §eglobalResolution§7 = §e" + wlc.settings.getGlobalResolution() + "§r  §8(string auto|WxH 1–10000, 全局输出/全屏分辨率：auto=跟随 MC 窗口(默认)；显式档 output 与未 resize 窗口全屏统一为该尺寸；/wl resolution [auto|<宽> <高>]；/wl resize 单窗尺寸不受它限制)§r"));
 		source.sendFeedback(Component.literal(" §echildWindowPlacement§7 = §e" + wlc.settings.getChildWindowPlacement() + "§r  §8(string above|left|right|auto, 子窗口新开摆位：above=父窗正上方(默认)；left/right=左/右侧同高(含曲面矢高余量)；auto=子宽≥父宽×0.6 取右否则上(父窗曲面核心优先上，启发式)；仅新子窗生效，/wl childlayout [above|left|right|auto])§r"));
 		// v0.14 嵌套输入法守护进程
@@ -1667,6 +1680,18 @@ public class WaylandCraftCommand {
 					source.sendFeedback(Component.literal("§a✔ §eglobalResolution§r = §e" + norm + "§r  §8(下一帧生效；/wl resize 单窗尺寸不受此限制)§r"));
 					return 1;
 				}
+				// v1.6.4 追加：窗口离屏合成去色带开关（与 /wl deband 同一持久化入口；
+				// 严格 true|false，与 verboseLogging 同样拒收 Boolean.parseBoolean 会吞掉的脏值）
+				case "windowDeband" -> {
+					Boolean b = WindowDeband.parse(value);
+					if(b == null) {
+						source.sendError(Component.literal("§c✘ windowDeband 只能是 true|false（当前: " + value + "）§r"));
+						return 0;
+					}
+					wlc.settingsManager.setBooleanSetting(WaylandCraftSettings.WINDOW_DEBAND, b);
+					source.sendFeedback(Component.literal("§a✔ §ewindowDeband§r = §e" + b + "§r  §8(" + (b ? "去色带+抖动开（低对比台阶平滑，文字/图标不改）" : "已关闭，走原采样路径（逐 bit 旧行为）") + "；下一帧窗口合成生效，已持久化)§r"));
+					return 1;
+				}
 				// v1.6.4 追加：子窗口新开摆位（与 /wl childlayout 同一持久化入口）
 				case "childWindowPlacement" -> {
 					ChildWindowPolicy.Placement p = ChildWindowPolicy.Placement.fromId(value);
@@ -1772,7 +1797,7 @@ public class WaylandCraftCommand {
 				}
 				default -> {
 					source.sendError(Component.literal("§c✘ Unknown setting: §f" + key + "§r"));
-					source.sendFeedback(Component.literal(" §7Available: pixelsPerBlock, windowAntialiasing, focusOnHover, hideCursor, layoutEnabled, layoutAutoJoin, layoutRadius, layoutSpacing, layoutStackSpacing, moveStep, windowBrightness, childWindowPlacement§r"));
+					source.sendFeedback(Component.literal(" §7Available: pixelsPerBlock, windowAntialiasing, focusOnHover, hideCursor, layoutEnabled, layoutAutoJoin, layoutRadius, layoutSpacing, layoutStackSpacing, moveStep, windowBrightness, childWindowPlacement, windowDeband§r"));
 					return 0;
 				}
 			}
@@ -1910,6 +1935,46 @@ public class WaylandCraftCommand {
 		String effect = v < 1.0 ? "变暗" : (v > 1.0 ? "提亮（超 1 区域过曝为预期）" : "原样（恒等）");
 		source.sendFeedback(Component.literal("§a✔ §e窗口亮度§r = §e" + WindowBrightness.format(v) + "§r（" + effect
 				+ "）  §8(全部本地窗口+观众侧共享窗口即时生效，已持久化；与 MC 昼夜/亮度设置无关)§r"));
+		return 1;
+	}
+
+	// ===== v1.6.4 追加：/wl deband 窗口离屏合成去色带 =====
+
+	/** /wl deband — 无参查看当前去色带开关与用法提示。 */
+	private static int showWindowDeband(CommandContext<FabricClientCommandSource> context) {
+		FabricClientCommandSource source = context.getSource();
+		WaylandCraft wlc = WaylandCraft.instance;
+		if(wlc == null || wlc.settingsManager == null || wlc.settings == null) {
+			source.sendError(Component.literal("§c✘ Settings not initialized§r"));
+			return 0;
+		}
+		boolean on = wlc.settings.getWindowDeband();
+		source.sendFeedback(Component.literal(" §e窗口去色带§7 = §e" + WindowDeband.format(on) + "§7  §8(默认 on；离屏合成对低对比台阶邻域平滑 + ±0.5 LSB 静态抖动，消除 8-bit 深色渐变同心环；文字/图标高对比区零改动；off=逐 bit 旧行为；持久化 windowDeband)§r"));
+		source.sendFeedback(Component.literal(" §7用法：§e/wl deband on|off§7 设置；§e/wl settings set windowDeband true|false§7 同键；§e/wl settings list§7 查看§r"));
+		return 1;
+	}
+
+	/** /wl deband on — 开启去色带（默认即开；写 settings.windowDeband=true）。 */
+	private static int enableWindowDeband(CommandContext<FabricClientCommandSource> context) {
+		return applyWindowDeband(context, true);
+	}
+
+	/** /wl deband off — 关闭去色带（走原单次采样路径，逐 bit 旧行为）。 */
+	private static int disableWindowDeband(CommandContext<FabricClientCommandSource> context) {
+		return applyWindowDeband(context, false);
+	}
+
+	private static int applyWindowDeband(CommandContext<FabricClientCommandSource> context, boolean enabled) {
+		FabricClientCommandSource source = context.getSource();
+		WaylandCraft wlc = WaylandCraft.instance;
+		if(wlc == null || wlc.settingsManager == null) {
+			source.sendError(Component.literal("§c✘ Settings not initialized§r"));
+			return 0;
+		}
+		wlc.settingsManager.setBooleanSetting(WaylandCraftSettings.WINDOW_DEBAND, enabled);
+		source.sendFeedback(Component.literal("§a✔ §e窗口去色带§r = §e" + WindowDeband.format(enabled) + "§r（"
+				+ (enabled ? "低对比台阶平滑 + ±0.5 LSB 静态抖动；文字/图标高对比区不改" : "已关闭，走原采样路径（逐 bit 旧行为）")
+				+ "）  §8(下一帧窗口合成生效，已持久化)§r"));
 		return 1;
 	}
 

@@ -150,6 +150,16 @@ public class WaylandCraftSettings {
 	 * 只影响之后新开的 auto-child，已存在子窗不瞬移；拖拽可覆写相对位置。
 	 */
 	String childWindowPlacement = "above";
+	/* ---- v1.6.4 追加：窗口离屏合成去色带（windowDeband）---- */
+	/**
+	 * 窗口离屏合成去色带开关（boolean，默认 true）：window.fsh 在 deband=1 时对
+	 * 低对比台阶邻域（13-tap，逐通道 max-min ≤ 2.5/255）做加权平滑，并在写入
+	 * 8-bit 目标前加稳定像素抖动 ±0.5 LSB，消除 8-bit 深色渐变的同心环；文字/
+	 * 图标等高对比区保持原值。false=走原单次采样路径（无额外采样、无噪声，逐 bit
+	 * 旧行为）。见 render.WindowDeband 与 /wl deband。旧 settings.json 缺键 →
+	 * Gson 保留字段初始化默认 true。
+	 */
+	boolean windowDeband = true;
 	/**
 	 * 按服务器记忆显示档：serverKey → auto|items|display。
 	 * 用户在可信服选一次 items 后该服默认（/wl localitems 在世界内设置时写入）。
@@ -204,6 +214,7 @@ public class WaylandCraftSettings {
 	public static final String WINDOW_BRIGHTNESS = "windowBrightness";
 	public static final String GLOBAL_RESOLUTION = "globalResolution";
 	public static final String CHILD_WINDOW_PLACEMENT = "childWindowPlacement";
+	public static final String WINDOW_DEBAND = "windowDeband";
 	
 	/* This is where the getters go */
 	
@@ -335,6 +346,11 @@ public class WaylandCraftSettings {
 	/** 子窗口新开摆位（规范化：above|left|right|auto；非法/空白/null 回退 above）。 */
 	public String getChildWindowPlacement() {
 		return dev.evvie.waylandcraft.ChildWindowPolicy.normalizePlacement(childWindowPlacement);
+	}
+
+	/** 窗口离屏合成去色带开关（默认 true；false = 逐 bit 旧行为）。 */
+	public boolean getWindowDeband() {
+		return windowDeband;
 	}
 
 	// 以下三个容器字段由 WindowPlacementMemory 纯函数读写（编码/键派生规则见该类），
