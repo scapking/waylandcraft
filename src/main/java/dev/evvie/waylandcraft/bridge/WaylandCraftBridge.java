@@ -1259,6 +1259,20 @@ public class WaylandCraftBridge {
 	public void setOutputBounds(int width, int height) {
 		outputSetBounds(instance, width, height);
 	}
+
+	/**
+	 * v1.6.6：新窗口默认尺寸（全局分辨率显式档下发；0,0 清除回跟随 output）。
+	 * native 名与 Rust bind_java_type 注册表逐字一致（setWindowDefaultSize），
+	 * 旧 .so 缺符号时静默跳过（不致命）。
+	 */
+	public void setDefaultWindowSize(int width, int height) {
+		if(!nativeAvailable || instance == 0) return;
+		try {
+			setWindowDefaultSize(instance, width, height);
+		} catch(Throwable t) {
+			WaylandCraftCommon.LOGGER.warn("[window-size] setWindowDefaultSize unavailable: {}", t.toString());
+		}
+	}
 	
 	public Size getOutputSize() {
 		int[] size = outputSize(instance);
@@ -1715,6 +1729,9 @@ public class WaylandCraftBridge {
 	
 	// Update virtual output maximum window bounds
 	private static native void outputSetBounds(long instance, int width, int height);
+	
+	// v1.6.6：全局分辨率显式档 → 新窗口默认尺寸（0,0 清除，跟随 output；Rust set_default_window_size）
+	private static native void setWindowDefaultSize(long instance, int width, int height);
 	
 	private static native void freeSurface(long instance, long surfaceHandle);
 	private static native void freeToplevel(long instance, long toplevelHandle);

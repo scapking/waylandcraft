@@ -5,7 +5,9 @@ import java.util.Collections;
 import java.util.HashSet;
 import java.util.List;
 
+import dev.evvie.waylandcraft.bridge.WLCAbstractWindow;
 import dev.evvie.waylandcraft.bridge.WLCToplevel;
+import dev.evvie.waylandcraft.capture.VirtualCaptureWindow;
 import dev.evvie.waylandcraft.settings.WaylandCraftSettings;
 import net.minecraft.client.Minecraft;
 import net.minecraft.world.level.levelgen.Heightmap;
@@ -110,16 +112,46 @@ public class WindowLayoutManager {
 
 		boolean autoJoin = wlc.settings != null && wlc.settings.getLayoutAutoJoin();
 		for(WindowDisplay d : wlc.displays) {
-			if(!(d.window instanceof WLCToplevel)) continue;
-			long handle = ((WLCToplevel) d.window).getHandle();
+			if(!isLayoutWindow(d)) continue;
+			long handle = d.window.getHandle();
 			// v1.6.4 任务2：auto-child 常态化贴随父窗（ChildWindowPolicy），不进入布局
 			// 自动槽位——否则会被布局搬到远处槽位、脱离父窗（即使 layoutAutoJoin 或手动 add）。
-			if(wlc.isAutoChild(handle)) continue;
+			// v1.6.6：虚拟捕获窗（Portal/PipeWire）与普通本地窗一样参与布局（不是 auto-child）。
+			if(!(d.window instanceof VirtualCaptureWindow) && wlc.isAutoChild(handle)) continue;
 			if(autoJoin || manualHandles.contains(handle)) {
 				result.add(d);
 			}
 		}
 		return result;
+	}
+
+	/** v1.6.6：可参与布局的窗口 = 真实 WLCToplevel 或虚拟捕获窗（WLCAbstractWindow 句柄口径）。 */
+	private static boolean isLayoutWindow(WindowDisplay d) {
+		return d != null && d.window != null && (d.window instanceof WLCToplevel || d.window instanceof VirtualCaptureWindow);
+	}
+
+	/** v1.6.6：布局日志用窗口名（真实 toplevel 用标题，虚拟捕获窗用其标题）。 */
+	private static String windowDisplayName(WLCAbstractWindow window) {
+		if(window instanceof WLCToplevel t) return WaylandCraft.getWindowName(t);
+		if(window instanceof VirtualCaptureWindow v) return v.getTitle();
+		return window != null ? window.getClass().getSimpleName() : "?";
+	}
+
+	/** v1.6.6：显示被显式移除（如虚拟捕获会话停止）时立即清理布局顺序/手动集合/核心标记。 */
+	public void forgetDisplay(WindowDisplay d) {
+		if(d == null) return;
+		if(ordered.remove(d)) {
+			// 立即紧凑排布序号（与 tick 内 syncOrdered 移除窗口时同口径），避免留下空洞
+			for(int i = 0; i < ordered.size(); i++) {
+				ordered.get(i).layoutAltIndex = i;
+			}
+			nextAltIndex = ordered.size();
+		}
+		if(d.window != null) {
+			long handle = d.window.getHandle();
+			manualHandles.remove(handle);
+			if(coreHandle == handle) coreHandle = 0;
+		}
 	}
 
 	/** 每 tick 重排所有参与布局的窗口（围绕初始化坐标，不跟随玩家） */
@@ -157,7 +189,7 @@ public class WindowLayoutManager {
 
 		// 核心窗口保底：默认第一个
 		if(coreHandle == 0 || !containsHandleIn(ordered, coreHandle)) {
-			coreHandle = ((WLCToplevel) ordered.get(0).window).getHandle();
+			coreHandle = ordered.get(0).window.getHandle();
 		}
 	}
 
@@ -256,9 +288,9 @@ public class WindowLayoutManager {
 		}
 
 		if(next < 0 || next >= n || next == idx) return false;
-		coreHandle = ((WLCToplevel) ordered.get(next).window).getHandle();
+		coreHandle = ordered.get(next).window.getHandle();
 		WaylandCraftCommon.LOGGER.info("[move] 核心 -> {} (dir={}, layerIdx={}/{})",
-			WaylandCraft.getWindowName((WLCToplevel) ordered.get(next).window), dir, next - start + 1, size);
+			windowDisplayName(ordered.get(next).window), dir, next - start + 1, size);
 		return true;
 	}
 
@@ -331,8 +363,7 @@ public class WindowLayoutManager {
 		b.layoutAltIndex = tmpAlt;
 
 		WaylandCraftCommon.LOGGER.info("[swap] 核心 {} <-> {} (dir={}, alt {}<->{})",
-			WaylandCraft.getWindowName((WLCToplevel) a.window),
-			WaylandCraft.getWindowName((WLCToplevel) b.window), dir,
+			windowDisplayName(a.window), windowDisplayName(b.window), dir,
 			b.layoutAltIndex, a.layoutAltIndex);
 		return true;
 	}
@@ -370,7 +401,7 @@ public class WindowLayoutManager {
 	/** 当前核心窗口在 ordered 中的索引；不在列表中返回 -1 */
 	private int indexOfCore() {
 		for(int i = 0; i < ordered.size(); i++) {
-			if(((WLCToplevel) ordered.get(i).window).getHandle() == coreHandle) return i;
+			if(ordered.get(i).window.getHandle() == coreHandle) return i;
 		}
 		return -1;
 	}
@@ -407,7 +438,7 @@ public class WindowLayoutManager {
 
 	private boolean containsHandleIn(List<WindowDisplay> list, long handle) {
 		for(WindowDisplay d : list) {
-			if(((WLCToplevel) d.window).getHandle() == handle) return true;
+			if(d.window.getHandle() == handle) return true;
 		}
 		return false;
 	}

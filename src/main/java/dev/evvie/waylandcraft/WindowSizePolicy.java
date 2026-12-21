@@ -122,6 +122,23 @@ public final class WindowSizePolicy {
 	}
 
 	/**
+	 * v1.6.6 纯函数：该窗口是否没有显式 per-window 尺寸（/wl resize 首选
+	 * preferredWidth/Height 任一 ≤0）→ 新窗口默认尺寸/全局分辨率改动应立即套用。
+	 * 有任意一维显式首选（两维 >0）的窗口不受全局分辨率覆盖/裁剪。
+	 */
+	public static boolean usesGlobalDefaultSize(int preferredWidth, int preferredHeight) {
+		return preferredWidth <= 0 || preferredHeight <= 0;
+	}
+
+	/**
+	 * v1.6.6 纯函数：显式全局分辨率档 → 新窗口默认尺寸（clamp 后的 WxH）；
+	 * auto/非法 → null（native 侧对应 (0,0) 清除、跟随 output）。
+	 */
+	public static @Nullable Resolution resolveDefaultWindowSize(String globalResolutionSetting) {
+		return parse(globalResolutionSetting);
+	}
+
+	/**
 	 * 纯函数：全屏尺寸选择优先级——首选有效用首选（用户设定），否则用输出
 	 * 尺寸（旧行为/未显式 resize 窗口 + 全局分辨率档）。
 	 */

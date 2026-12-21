@@ -581,9 +581,27 @@ public class RemoteWindowRenderer {
 	 * 字节顺序为 R,G,B,A（与 NativeImage Format.RGBA 内存布局一致，直接写入）
 	 */
 	public void updateTextureRGBA(long windowHandle, int width, int height, byte[] rgbaData) {
-		if(width <= 0 || height <= 0 || rgbaData == null) return;
-		if(rgbaData.length < width * height * 4) {
-			LOGGER.warn("RGBA data too small: {} bytes for {}x{}", rgbaData.length, width, height);
+		updateTextureRGBA(windowHandle, width, height, rgbaData, 0);
+	}
+
+	/**
+	 * v1.6.6（Portal 捕获性能）：带源偏移的 RGBA 上传入口——native 帧
+	 * `[width(4), height(4), rgba...]` 直接整体传入，offset=8 跳过头部，
+	 * 不再每个新帧都 `System.arraycopy` 出一份等大像素数组。
+	 *
+	 * <p>亮度 = 1.0（{@link WindowBrightness#DEFAULT}）时输入字节已是 [R,G,B,A]
+	 * 且与 NativeImage Format.RGBA 内存布局逐字节相同 → 复用直接 ByteBuffer
+	 * scratch + 一次 `MemoryUtil.memCopy` 批量拷贝（避免逐像素 LUT+memPutInt 循环）；
+	 * 亮度 ≠1 仍走 LUT 路径（按 offset 读取源像素）。
+	 */
+	public void updateTextureRGBA(long windowHandle, int width, int height, byte[] rgbaData, int offset) {
+		if(width <= 0 || height <= 0 || rgbaData == null || offset < 0) return;
+		long pixelBytesLong = (long) width * (long) height * 4L;
+		if(pixelBytesLong <= 0L || pixelBytesLong > Integer.MAX_VALUE) return;
+		int pixelBytes = (int) pixelBytesLong;
+		if(offset > rgbaData.length || rgbaData.length - offset < pixelBytes) {
+			LOGGER.warn("RGBA data too small: {} bytes at offset {} for {}x{} (need {})",
+				rgbaData.length, offset, width, height, pixelBytes);
 			return;
 		}
 		
@@ -612,16 +630,50 @@ public class RemoteWindowRenderer {
 			}
 			
 			// NativeImage Format.RGBA 内存布局 = [R,G,B,A]（byte0 = R）
-			// Portal 帧字节序已是 R,G,B,A → 直接 memPutInt（little-endian 先写 R）
-			writeRgbaBytesToNative(ptr, rgbaData, width * height, WindowBrightness.brightnessLut(brightness));
+			// Portal 帧字节序已是 R,G,B,A。
+			if(brightness == WindowBrightness.DEFAULT) {
+				// 恒等亮度：源字节与 NativeImage 布局完全一致 → 一次原生 memcpy（零转换）
+				try {
+					bulkCopyRgbaToNative(ptr, rgbaData, offset, pixelBytes);
+				} catch(OutOfMemoryError e) {
+					// scratch 分配失败兜底：旧逐像素路径（语义不变）
+					writeRgbaBytesToNative(ptr, rgbaData, offset, width * height, WindowBrightness.brightnessLut(brightness));
+				}
+			}
+			else {
+				writeRgbaBytesToNative(ptr, rgbaData, offset, width * height, WindowBrightness.brightnessLut(brightness));
+			}
 			
 			entry.texture.upload();
 			entry.lastUpdate = System.currentTimeMillis();
 			entry.appliedBrightness = brightness;
-			retainSource(entry, null, rgbaData);
+			// 源帧引用 + 偏移一起保留（亮度切换时按同一 offset 重传，不再拷贝切片）
+			retainSource(entry, null, rgbaData, offset);
 		} catch(Exception e) {
 			LOGGER.error("Failed to update RGBA texture for window 0x{}", Long.toHexString(windowHandle), e);
 		}
+	}
+
+	/** v1.6.6 批量 RGBA 拷贝 scratch（仅渲染线程触碰，无同步）。 */
+	private static java.nio.ByteBuffer rgbaBulkScratch;
+
+	/**
+	 * v1.6.6：源 RGBA 字节（[R,G,B,A]）→ NativeImage 原生内存，单次 bulk copy。
+	 * 复用直接 ByteBuffer（必要时扩容），copy 后一次 memCopy；scratch 容量不足/失败
+	 * 抛 OutOfMemoryError 由调用方回退逐像素路径。仅渲染线程调用。
+	 */
+	private static void bulkCopyRgbaToNative(long ptr, byte[] rgbaData, int offset, int pixelBytes) {
+		if(rgbaBulkScratch == null || rgbaBulkScratch.capacity() < pixelBytes) {
+			if(rgbaBulkScratch != null) {
+				MemoryUtil.memFree(rgbaBulkScratch);
+				rgbaBulkScratch = null; // 分配失败时保持 null（调用方 OOM 回退，不悬空复用）
+			}
+			rgbaBulkScratch = MemoryUtil.memAlloc(pixelBytes);
+		}
+		rgbaBulkScratch.clear();
+		rgbaBulkScratch.put(rgbaData, offset, pixelBytes);
+		// 显式取基址（put 后 position=pixelBytes；不依赖 memAddress(ByteBuffer) 是否含 position）
+		MemoryUtil.memCopy(MemoryUtil.memAddress(rgbaBulkScratch, 0), ptr, (long) pixelBytes);
 	}
 	
 	/**
@@ -754,15 +806,21 @@ public class RemoteWindowRenderer {
 	
 	/** Portal/本地采集 RGBA 字节流 → NativeImage 内存布局（[R,G,B,A]），按亮度 LUT 缩放 RGB。 */
 	private static void writeRgbaBytesToNative(long ptr, byte[] rgbaData, int pixelCount, int[] lut) {
+		writeRgbaBytesToNative(ptr, rgbaData, 0, pixelCount, lut);
+	}
+
+	/** v1.6.6：带源偏移版本（Portal 帧头 8 字节跳过，不额外拷贝像素数组）。 */
+	private static void writeRgbaBytesToNative(long ptr, byte[] rgbaData, int sourceOffset, int pixelCount, int[] lut) {
 		long offset = ptr;
+		int base = sourceOffset;
 		for(int i = 0; i < pixelCount; i++) {
-			int base = i * 4;
 			int r = lut[rgbaData[base] & 0xFF];
 			int g = lut[rgbaData[base + 1] & 0xFF];
 			int b = lut[rgbaData[base + 2] & 0xFF];
 			int a = rgbaData[base + 3] & 0xFF;
 			MemoryUtil.memPutInt(offset, (a << 24) | (b << 16) | (g << 8) | r);
 			offset += 4;
+			base += 4;
 		}
 	}
 	
@@ -782,7 +840,7 @@ public class RemoteWindowRenderer {
 					uploadSourceArgb(entry, entry.sourceArgb, current);
 					entry.appliedBrightness = current;
 				} else if(entry.sourceRgba != null) {
-					uploadSourceRgba(entry, entry.sourceRgba, entry.width, entry.height, current);
+					uploadSourceRgba(entry, entry.sourceRgba, entry.sourceRgbaOffset, entry.width, entry.height, current);
 					entry.appliedBrightness = current;
 				} else {
 					// 未保留源帧：标记为已尝试，下一帧 applyDecodedFrame/updateTextureRGBA
@@ -807,12 +865,12 @@ public class RemoteWindowRenderer {
 		return true;
 	}
 
-	private static boolean uploadSourceRgba(TextureEntry entry, byte[] rgba, int width, int height, double brightness) {
+	private static boolean uploadSourceRgba(TextureEntry entry, byte[] rgba, int offset, int width, int height, double brightness) {
 		NativeImage nativeImage = entry.texture.getPixels();
 		if(nativeImage == null || nativeImage.isClosed()) return false;
 		long ptr = nativeImage.getPointer();
 		if(ptr == 0L) return false;
-		writeRgbaBytesToNative(ptr, rgba, width * height, WindowBrightness.brightnessLut(brightness));
+		writeRgbaBytesToNative(ptr, rgba, offset, width * height, WindowBrightness.brightnessLut(brightness));
 		entry.texture.upload();
 		entry.lastUpdate = System.currentTimeMillis();
 		return true;
@@ -824,6 +882,11 @@ public class RemoteWindowRenderer {
 	 * 本身超限则不保留（下次该窗帧到达即用新亮度，仅静态画面延迟生效）。
 	 */
 	private void retainSource(TextureEntry entry, int[] argb, byte[] rgba) {
+		retainSource(entry, argb, rgba, 0);
+	}
+
+	/** v1.6.6：源 RGBA 可带 offset（Portal 帧头）——记录偏移，亮度切换重传按同偏移读取，不拷贝切片。 */
+	private void retainSource(TextureEntry entry, int[] argb, byte[] rgba, int rgbaOffset) {
 		releaseSource(entry);
 		long bytes = argb != null ? (long) argb.length * 4L : (rgba != null ? rgba.length : 0L);
 		if(bytes <= 0L || bytes > MAX_RETAINED_SOURCE_BYTES) return;
@@ -837,6 +900,7 @@ public class RemoteWindowRenderer {
 		if(retainedSourceBytes + bytes > MAX_RETAINED_SOURCE_BYTES) return;
 		entry.sourceArgb = argb;
 		entry.sourceRgba = rgba;
+		entry.sourceRgbaOffset = rgba != null ? rgbaOffset : 0;
 		retainedSourceBytes += bytes;
 	}
 
@@ -848,6 +912,7 @@ public class RemoteWindowRenderer {
 		if(entry.sourceRgba != null) {
 			retainedSourceBytes -= entry.sourceRgba.length;
 			entry.sourceRgba = null;
+			entry.sourceRgbaOffset = 0;
 		}
 		if(retainedSourceBytes < 0L) retainedSourceBytes = 0L;
 	}
@@ -1146,6 +1211,8 @@ public class RemoteWindowRenderer {
 		/** 最近一帧源像素（ARGB int[] 或 RGBA byte[]，二者其一），用于亮度变更即时重传。 */
 		int[] sourceArgb;
 		byte[] sourceRgba;
+		/** v1.6.6：sourceRgba 中有效像素起始偏移（Portal 帧头 8 字节；其余路径为 0）。 */
+		int sourceRgbaOffset;
 		
 		TextureEntry(DynamicTexture texture, Identifier location, int width, int height) {
 			this.texture = texture;

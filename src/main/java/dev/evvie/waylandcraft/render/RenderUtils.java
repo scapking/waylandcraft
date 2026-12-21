@@ -213,42 +213,36 @@ public class RenderUtils {
 	 * 支持双面：正面（reverse=false）贴图白色，背面（reverse=true）反向绕序纯色，
 	 * 与本地自定义管线的 front/back 双四边形行为一致。
 	 */
-	public static final record VanillaWindowRenderInstance(Vec3 tl, Vec3 bl, Vec3 br, Vec3 tr, boolean flipV, boolean reverse, int r, int g, int b, int a, float u0, float u1) implements CustomGeometryRenderer {
+	// v1.6.6（裁切/虚拟渲染）：VanillaWindowRenderInstance 增加 v0/v1（记录尾部），
+	// 旧构造器（无 UV / 仅 u 区间）保留并委托全域 v，现有调用零改动。
+	public static final record VanillaWindowRenderInstance(Vec3 tl, Vec3 bl, Vec3 br, Vec3 tr, boolean flipV, boolean reverse, int r, int g, int b, int a, float u0, float v0, float u1, float v1) implements CustomGeometryRenderer {
 
-		/** 旧单 quad 调用零改动：u 全域 [0,1]。 */
+		/** 旧单 quad 调用零改动：u/v 全域 [0,1]。 */
 		public VanillaWindowRenderInstance(Vec3 tl, Vec3 bl, Vec3 br, Vec3 tr, boolean flipV, boolean reverse, int r, int g, int b, int a) {
-			this(tl, bl, br, tr, flipV, reverse, r, g, b, a, 0.0f, 1.0f);
+			this(tl, bl, br, tr, flipV, reverse, r, g, b, a, 0.0f, 0.0f, 1.0f, 1.0f);
+		}
+
+		/** 旧曲面分段调用零改动：仅 u 区间，v 全域 [0,1]。 */
+		public VanillaWindowRenderInstance(Vec3 tl, Vec3 bl, Vec3 br, Vec3 tr, boolean flipV, boolean reverse, int r, int g, int b, int a, float u0, float u1) {
+			this(tl, bl, br, tr, flipV, reverse, r, g, b, a, u0, 0.0f, u1, 1.0f);
 		}
 
 		@Override
 		public void render(Pose pose, VertexConsumer buffer) {
+			// flipV 仅交换 v0/v1 的上下端点：v0=0,v1=1 时与旧逐值路径完全一致
+			float vt = flipV ? v1 : v0;
+			float vb = flipV ? v0 : v1;
 			if(!reverse) {
-				if(!flipV) {
-					writeVanillaVertex(buffer, pose, tl, u0, 0.0f, r, g, b, a);
-					writeVanillaVertex(buffer, pose, bl, u0, 1.0f, r, g, b, a);
-					writeVanillaVertex(buffer, pose, br, u1, 1.0f, r, g, b, a);
-					writeVanillaVertex(buffer, pose, tr, u1, 0.0f, r, g, b, a);
-				}
-				else {
-					writeVanillaVertex(buffer, pose, tl, u0, 1.0f, r, g, b, a);
-					writeVanillaVertex(buffer, pose, bl, u0, 0.0f, r, g, b, a);
-					writeVanillaVertex(buffer, pose, br, u1, 0.0f, r, g, b, a);
-					writeVanillaVertex(buffer, pose, tr, u1, 1.0f, r, g, b, a);
-				}
+				writeVanillaVertex(buffer, pose, tl, u0, vt, r, g, b, a);
+				writeVanillaVertex(buffer, pose, bl, u0, vb, r, g, b, a);
+				writeVanillaVertex(buffer, pose, br, u1, vb, r, g, b, a);
+				writeVanillaVertex(buffer, pose, tr, u1, vt, r, g, b, a);
 			}
 			else {
-				if(!flipV) {
-					writeVanillaVertex(buffer, pose, tr, u1, 0.0f, r, g, b, a);
-					writeVanillaVertex(buffer, pose, br, u1, 1.0f, r, g, b, a);
-					writeVanillaVertex(buffer, pose, bl, u0, 1.0f, r, g, b, a);
-					writeVanillaVertex(buffer, pose, tl, u0, 0.0f, r, g, b, a);
-				}
-				else {
-					writeVanillaVertex(buffer, pose, tr, u1, 1.0f, r, g, b, a);
-					writeVanillaVertex(buffer, pose, br, u1, 0.0f, r, g, b, a);
-					writeVanillaVertex(buffer, pose, bl, u0, 0.0f, r, g, b, a);
-					writeVanillaVertex(buffer, pose, tl, u0, 1.0f, r, g, b, a);
-				}
+				writeVanillaVertex(buffer, pose, tr, u1, vt, r, g, b, a);
+				writeVanillaVertex(buffer, pose, br, u1, vb, r, g, b, a);
+				writeVanillaVertex(buffer, pose, bl, u0, vb, r, g, b, a);
+				writeVanillaVertex(buffer, pose, tl, u0, vt, r, g, b, a);
 			}
 		}
 
@@ -257,6 +251,13 @@ public class RenderUtils {
 	public static void renderFramebuffer(WindowFramebuffer framebuffer, PoseStack poseStack, SubmitNodeCollector collector, boolean cutout, Vec3 tl, Vec3 bl, Vec3 br, Vec3 tr) {
 		if(!framebuffer.isValid()) return;
 		renderWindowTexture(framebuffer.getTextureLocation(), poseStack, collector, cutout, false, tl, bl, br, tr);
+	}
+
+	/** v1.6.6（裁切）：带 UV 矩形的本地帧缓冲渲染入口（裁掉 CSD 阴影等外部像素）。 */
+	public static void renderFramebuffer(WindowFramebuffer framebuffer, PoseStack poseStack, SubmitNodeCollector collector, boolean cutout,
+			Vec3 tl, Vec3 bl, Vec3 br, Vec3 tr, float u0, float v0, float u1, float v1) {
+		if(!framebuffer.isValid()) return;
+		renderWindowTexture(framebuffer.getTextureLocation(), poseStack, collector, cutout, false, tl, bl, br, tr, u0, v0, u1, v1);
 	}
 	
 	/**
@@ -271,20 +272,31 @@ public class RenderUtils {
 	 * cutout=false: WINDOW_TRANSLUCENT管线（半透明内容）
 	 */
 	public static void renderWindowTexture(Identifier textureLocation, PoseStack poseStack, SubmitNodeCollector collector, boolean cutout, boolean flipV, Vec3 tl, Vec3 bl, Vec3 br, Vec3 tr) {
+		renderWindowTexture(textureLocation, poseStack, collector, cutout, flipV, tl, bl, br, tr, 0.0f, 0.0f, 1.0f, 1.0f);
+	}
+
+	/**
+	 * v1.6.6（裁切/虚拟渲染）：带纹理 UV 矩形 [u0,v0]–[u1,v1]（整纹理归一化分数）
+	 * 的统一窗口纹理渲染入口。UV 全域 0,0,1,1 时逐值等价旧单 quad 路径；
+	 * flipV 仅决定 v0/v1 上下翻转（与旧语义一致）。
+	 */
+	public static void renderWindowTexture(Identifier textureLocation, PoseStack poseStack, SubmitNodeCollector collector, boolean cutout, boolean flipV, Vec3 tl, Vec3 bl, Vec3 br, Vec3 tr,
+			float u0, float v0, float u1, float v1) {
 		if(textureLocation == null) return;
 		
 		// Iris 光影兼容：自定义管线会被 Iris 拦截抛异常，改用原版 entity 管线
 		if(IrisCompat.isIrisLoaded()) {
 			Function<Identifier, RenderType> rt = cutout ? LINEAR_ENTITY_CUTOUT : LINEAR_ENTITY_TRANSLUCENT;
 			// 正面：贴图白色
-			collector.submitCustomGeometry(poseStack, rt.apply(textureLocation), new VanillaWindowRenderInstance(tl, bl, br, tr, flipV, false, 255, 255, 255, 255));
+			collector.submitCustomGeometry(poseStack, rt.apply(textureLocation),
+					new VanillaWindowRenderInstance(tl, bl, br, tr, flipV, false, 255, 255, 255, 255, u0, v0, u1, v1));
 			// 背面：纯黑（与本地 NO_COLOR 的 vec4(vec3(0.0)) 一致）。
 			// 原版 entity 管线无 cull，若不偏移两面会 z-fighting；沿法线反向退后一点，
 			// 从前面看正面获胜、从后面看背面纯黑获胜。
 			Vec3 n = bl.subtract(tl).cross(br.subtract(tl)).normalize();
 			Vec3 off = n.scale(-0.01);
 			collector.submitCustomGeometry(poseStack, rt.apply(textureLocation), new VanillaWindowRenderInstance(
-				tl.add(off), bl.add(off), br.add(off), tr.add(off), flipV, true, 0, 0, 0, 255));
+				tl.add(off), bl.add(off), br.add(off), tr.add(off), flipV, true, 0, 0, 0, 255, u0, v0, u1, v1));
 			return;
 		}
 		
@@ -295,7 +307,7 @@ public class RenderUtils {
 		boolean antialias = WaylandCraft.instance.settings != null && WaylandCraft.instance.settings.getAntialiasing();
 		if(antialias) renderType = cutout ? WINDOW_CUTOUT_ANTIALIAS : WINDOW_TRANSLUCENT_ANTIALIAS;
 		else renderType = cutout ? WINDOW_CUTOUT : WINDOW_TRANSLUCENT;
-		collector.submitCustomGeometry(poseStack, renderType.apply(textureLocation), new WindowRenderInstance(tl, bl, br, tr, false, flipV));
+		collector.submitCustomGeometry(poseStack, renderType.apply(textureLocation), new WindowRenderInstance(tl, bl, br, tr, false, flipV, u0, v0, u1, v1));
 		
 		// Back quad — 沿法线反向退 0.01 block：
 		// 共面双四边形 + 严格 LESS 深度测试时，背面 quad 会因深度相等被 front 挡住，
@@ -304,7 +316,7 @@ public class RenderUtils {
 		Vec3 n = bl.subtract(tl).cross(br.subtract(tl)).normalize();
 		Vec3 off = n.scale(-0.01);
 		renderType = cutout ? WINDOW_BACKGROUND_CUTOUT : WINDOW_BACKGROUND_TRANSLUCENT;
-		collector.submitCustomGeometry(poseStack, renderType.apply(textureLocation), new WindowRenderInstance(tl.add(off), bl.add(off), br.add(off), tr.add(off), true, flipV));
+		collector.submitCustomGeometry(poseStack, renderType.apply(textureLocation), new WindowRenderInstance(tl.add(off), bl.add(off), br.add(off), tr.add(off), true, flipV, u0, v0, u1, v1));
 	}
 	
 	/**
@@ -414,6 +426,99 @@ public class RenderUtils {
 	}
 
 	/**
+	 * v1.6.6（裁切）：曲面 UV 子窗口渲染——只提交整窗弧同一圆柱上参数窗口
+	 * [u0,u1]×[v0,v1] 的 quad 带，纹理 UV 重新映射到整纹理 [u0,u1]×[v0,v1]。
+	 * 用途：本地窗口按 xdg geometry 裁掉 CSD 阴影边（整窗弧锚/尺寸仍是整 buffer
+	 * 口径，命中/IME 数学不变）。全 UV / 退化区间走既有 renderWindowTextureCurved。
+	 */
+	public static void renderWindowTextureCurved(Identifier textureLocation, PoseStack poseStack, SubmitNodeCollector collector, boolean cutout, boolean flipV,
+			Vec3 center, Vec3 normal, Vec3 down, double width, double height, double angleDeg,
+			float u0, float v0, float u1, float v1) {
+		if(textureLocation == null) return;
+		// 红线：全 UV 区间逐值委托既有整窗曲面渲染
+		if(u0 <= 0.0f && v0 <= 0.0f && u1 >= 1.0f && v1 >= 1.0f) {
+			renderWindowTextureCurved(textureLocation, poseStack, collector, cutout, flipV, center, normal, down, width, height, angleDeg);
+			return;
+		}
+		if(!(u1 > u0) || !(v1 > v0)) return;
+
+		Vec3 nrm = normal.normalize();
+		Vec3 dwn = down.normalize();
+		if(angleDeg <= 0) {
+			// flat 退化：整窗平面中心 + 法线/右下取 UV 子矩形单 quad（同纹理 UV 区间）
+			Vec3 right = nrm.cross(dwn);
+			Vec3 stepX = right.scale(width);
+			Vec3 stepY = dwn.scale(height);
+			Vec3 tl = center.add(stepX.scale(u0 - 0.5)).add(stepY.scale(v0 - 0.5));
+			Vec3 tr = center.add(stepX.scale(u1 - 0.5)).add(stepY.scale(v0 - 0.5));
+			Vec3 bl = center.add(stepX.scale(u0 - 0.5)).add(stepY.scale(v1 - 0.5));
+			Vec3 br = center.add(stepX.scale(u1 - 0.5)).add(stepY.scale(v1 - 0.5));
+			renderWindowTexture(textureLocation, poseStack, collector, cutout, flipV, tl, bl, br, tr, u0, v0, u1, v1);
+			return;
+		}
+
+		// 整窗弧参数帧（center 已由调用方经 ArcFrame.anchored 矢高后移——这里不得再施加）
+		WindowSurfaceGeometry.ArcFrame frame = new WindowSurfaceGeometry.ArcFrame(center, nrm, dwn, width, height, angleDeg);
+		double[] segs = CURVE_STRIP_BUFFER.get();
+		int n = WindowSurfaceGeometry.stripWindow(frame, u0, u1, v0, v1, 0.0, segs);
+		if(n <= 0) return;
+		float du = u1 - u0;
+
+		if(IrisCompat.isIrisLoaded()) {
+			Function<Identifier, RenderType> rt = cutout ? VANILLA_ENTITY_CUTOUT : VANILLA_ENTITY_TRANSLUCENT;
+			for(int i = 0; i < n; i++) {
+				int b = i * WindowSurfaceGeometry.SEG_STRIDE;
+				Vec3 tl = segCorner(segs, b, WindowSurfaceGeometry.SEG_OFF_TL);
+				Vec3 bl = segCorner(segs, b, WindowSurfaceGeometry.SEG_OFF_BL);
+				Vec3 br = segCorner(segs, b, WindowSurfaceGeometry.SEG_OFF_BR);
+				Vec3 tr = segCorner(segs, b, WindowSurfaceGeometry.SEG_OFF_TR);
+				// stripWindow 输出本片局部 0..1 → 还原为整纹理归一化 [u0,u1]
+				float tu0 = u0 + (float) segs[b + WindowSurfaceGeometry.SEG_OFF_U0] * du;
+				float tu1 = u0 + (float) segs[b + WindowSurfaceGeometry.SEG_OFF_U1] * du;
+				collector.submitCustomGeometry(poseStack, rt.apply(textureLocation),
+						new VanillaWindowRenderInstance(tl, bl, br, tr, flipV, false, 255, 255, 255, 255, tu0, v0, tu1, v1));
+				Vec3 nseg = bl.subtract(tl).cross(br.subtract(tl)).normalize();
+				Vec3 off = nseg.scale(-0.01);
+				collector.submitCustomGeometry(poseStack, rt.apply(textureLocation),
+						new VanillaWindowRenderInstance(tl.add(off), bl.add(off), br.add(off), tr.add(off), flipV, true, 0, 0, 0, 255, tu0, v0, tu1, v1));
+			}
+			return;
+		}
+
+		boolean antialias = WaylandCraft.instance.settings != null && WaylandCraft.instance.settings.getAntialiasing();
+		Function<Identifier, RenderType> frontType = antialias
+				? (cutout ? WINDOW_CUTOUT_ANTIALIAS : WINDOW_TRANSLUCENT_ANTIALIAS)
+				: (cutout ? WINDOW_CUTOUT : WINDOW_TRANSLUCENT);
+		Function<Identifier, RenderType> backType = cutout ? WINDOW_BACKGROUND_CUTOUT : WINDOW_BACKGROUND_TRANSLUCENT;
+
+		for(int i = 0; i < n; i++) {
+			int b = i * WindowSurfaceGeometry.SEG_STRIDE;
+			Vec3 tl = segCorner(segs, b, WindowSurfaceGeometry.SEG_OFF_TL);
+			Vec3 bl = segCorner(segs, b, WindowSurfaceGeometry.SEG_OFF_BL);
+			Vec3 br = segCorner(segs, b, WindowSurfaceGeometry.SEG_OFF_BR);
+			Vec3 tr = segCorner(segs, b, WindowSurfaceGeometry.SEG_OFF_TR);
+			float tu0 = u0 + (float) segs[b + WindowSurfaceGeometry.SEG_OFF_U0] * du;
+			float tu1 = u0 + (float) segs[b + WindowSurfaceGeometry.SEG_OFF_U1] * du;
+
+			collector.submitCustomGeometry(poseStack, frontType.apply(textureLocation),
+					new WindowRenderInstance(tl, bl, br, tr, false, flipV, tu0, v0, tu1, v1));
+			Vec3 nseg = bl.subtract(tl).cross(br.subtract(tl)).normalize();
+			Vec3 off = nseg.scale(-0.01);
+			collector.submitCustomGeometry(poseStack, backType.apply(textureLocation),
+					new WindowRenderInstance(tl.add(off), bl.add(off), br.add(off), tr.add(off), true, flipV, tu0, v0, tu1, v1));
+		}
+	}
+
+	/** v1.6.6（裁切）：带 UV 矩形的曲面本地帧缓冲入口（flipV=false）。 */
+	public static void renderFramebufferCurved(WindowFramebuffer framebuffer, PoseStack poseStack, SubmitNodeCollector collector, boolean cutout,
+			Vec3 center, Vec3 normal, Vec3 down, double width, double height, double angleDeg,
+			float u0, float v0, float u1, float v1) {
+		if(!framebuffer.isValid()) return;
+		renderWindowTextureCurved(framebuffer.getTextureLocation(), poseStack, collector, cutout, false,
+				center, normal, down, width, height, angleDeg, u0, v0, u1, v1);
+	}
+
+	/**
 	 * 子弧带纹理渲染入口（v1.6.2 报障①：IME 候选窗贴合弧面）。
 	 *
 	 * 在整窗弧 {@code windowArc} 的同一圆柱上取参数窗口 [u0,u1]×[v0,v1]、沿局部
@@ -483,44 +588,37 @@ public class RenderUtils {
 
 	/**
 	 * 统一窗口几何实例 — 本地（flipV=false）与远程（flipV=true）共用
-	 * reverse=true 渲染背面（内容翻转），flipV=true 时 UV 的 V 坐标 0↔1 翻转
+	 * reverse=true 渲染背面（内容翻转），flipV=true 时 UV 的 V 坐标上下翻转。
+	 * v1.6.6（裁切/虚拟渲染）：支持完整 UV 矩形 [u0,v0]–[u1,v1]；旧构造器保留。
 	 */
-	public static final record WindowRenderInstance(Vec3 tl, Vec3 bl, Vec3 br, Vec3 tr, boolean reverse, boolean flipV, float u0, float u1) implements CustomGeometryRenderer {
+	public static final record WindowRenderInstance(Vec3 tl, Vec3 bl, Vec3 br, Vec3 tr, boolean reverse, boolean flipV, float u0, float v0, float u1, float v1) implements CustomGeometryRenderer {
 
-		/** 旧单 quad 调用零改动：u 全域 [0,1]（flat 路径逐值不变的保证）。 */
+		/** 旧单 quad 调用零改动：u/v 全域 [0,1]（flat 路径逐值不变的保证）。 */
 		public WindowRenderInstance(Vec3 tl, Vec3 bl, Vec3 br, Vec3 tr, boolean reverse, boolean flipV) {
-			this(tl, bl, br, tr, reverse, flipV, 0.0f, 1.0f);
+			this(tl, bl, br, tr, reverse, flipV, 0.0f, 0.0f, 1.0f, 1.0f);
+		}
+
+		/** 旧曲面分段调用零改动：仅 u 区间，v 全域 [0,1]。 */
+		public WindowRenderInstance(Vec3 tl, Vec3 bl, Vec3 br, Vec3 tr, boolean reverse, boolean flipV, float u0, float u1) {
+			this(tl, bl, br, tr, reverse, flipV, u0, 0.0f, u1, 1.0f);
 		}
 
 		@Override
 		public void render(Pose pose, VertexConsumer buffer) {
+			// flipV 仅交换 v0/v1 的上下端点：v0=0,v1=1 时与旧逐值路径完全一致
+			float vt = flipV ? v1 : v0;
+			float vb = flipV ? v0 : v1;
 			if(!reverse) {
-				if(!flipV) {
-					buffer.addVertex(pose, tl.toVector3f()).setUv(u0, 0.0f);
-					buffer.addVertex(pose, bl.toVector3f()).setUv(u0, 1.0f);
-					buffer.addVertex(pose, br.toVector3f()).setUv(u1, 1.0f);
-					buffer.addVertex(pose, tr.toVector3f()).setUv(u1, 0.0f);
-				}
-				else {
-					buffer.addVertex(pose, tl.toVector3f()).setUv(u0, 1.0f);
-					buffer.addVertex(pose, bl.toVector3f()).setUv(u0, 0.0f);
-					buffer.addVertex(pose, br.toVector3f()).setUv(u1, 0.0f);
-					buffer.addVertex(pose, tr.toVector3f()).setUv(u1, 1.0f);
-				}
+				buffer.addVertex(pose, tl.toVector3f()).setUv(u0, vt);
+				buffer.addVertex(pose, bl.toVector3f()).setUv(u0, vb);
+				buffer.addVertex(pose, br.toVector3f()).setUv(u1, vb);
+				buffer.addVertex(pose, tr.toVector3f()).setUv(u1, vt);
 			}
 			else {
-				if(!flipV) {
-					buffer.addVertex(pose, tr.toVector3f()).setUv(u1, 0.0f);
-					buffer.addVertex(pose, br.toVector3f()).setUv(u1, 1.0f);
-					buffer.addVertex(pose, bl.toVector3f()).setUv(u0, 1.0f);
-					buffer.addVertex(pose, tl.toVector3f()).setUv(u0, 0.0f);
-				}
-				else {
-					buffer.addVertex(pose, tr.toVector3f()).setUv(u1, 1.0f);
-					buffer.addVertex(pose, br.toVector3f()).setUv(u1, 0.0f);
-					buffer.addVertex(pose, bl.toVector3f()).setUv(u0, 0.0f);
-					buffer.addVertex(pose, tl.toVector3f()).setUv(u0, 1.0f);
-				}
+				buffer.addVertex(pose, tr.toVector3f()).setUv(u1, vt);
+				buffer.addVertex(pose, br.toVector3f()).setUv(u1, vb);
+				buffer.addVertex(pose, bl.toVector3f()).setUv(u0, vb);
+				buffer.addVertex(pose, tl.toVector3f()).setUv(u0, vt);
 			}
 		}
 
