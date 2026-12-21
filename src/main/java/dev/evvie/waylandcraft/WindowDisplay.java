@@ -55,10 +55,18 @@ public class WindowDisplay {
 	private int width;
 	private int height;
 	
+	// v1.6.7：逻辑显示目标尺寸（0=无覆盖，按 physical geometry；虚拟捕获窗恒 0）
+	private int logicalWidth;
+	private int logicalHeight;
+
 	// 上次触发垂直钳制时的窗口尺寸（用于检测 resize 后重新钳制）
 	private int lastClampWidth = -1;
 	private int lastClampHeight = -1;
-	
+	private int lastClampLogicalWidth = -1;
+	private int lastClampLogicalHeight = -1;
+	private int lastClampGeometryWidth = -1;
+	private int lastClampGeometryHeight = -1;
+
 	// 窗口底部距地面的最小净空（方块）
 	public static final double GROUND_CLEARANCE = 0.4;
 	
@@ -148,13 +156,79 @@ public class WindowDisplay {
 	
 	public void updateGeometry() {
 		if(virtual != null) {
+			// v1.6.7：虚拟捕获窗永不接受逻辑覆盖
+			logicalWidth = 0;
+			logicalHeight = 0;
 			width = virtual.width();
 			height = virtual.height();
 		}
-		else {
-			width = window.geometry.width();
-			height = window.geometry.height();
+		else if(logicalOverrideActive()) {
+			width = logicalWidth;
+			height = logicalHeight;
 		}
+		else {
+			width = geomW();
+			height = geomH();
+		}
+	}
+
+	/** v1.6.7：当前显示宽/高（逻辑覆盖生效时为逻辑目标，否则 physical geometry）。 */
+	public int width() {
+		return width;
+	}
+
+	public int height() {
+		return height;
+	}
+
+	/** v1.6.7：逻辑目标宽/高（0=无覆盖）。 */
+	public int logicalWidth() {
+		return logicalWidth;
+	}
+
+	public int logicalHeight() {
+		return logicalHeight;
+	}
+
+	/**
+	 * v1.6.7：设置逻辑显示目标尺寸（w/h 均 >0 生效，逐维 clamp 1..10000；
+	 * 否则 0/0 清除覆盖）。虚拟捕获窗永不覆盖；设置后立即刷新 width/height，
+	 * 下一帧 updateGeometry 仍保持该目标。
+	 */
+	public void setLogicalSize(int w, int h) {
+		int geometryWidth = geomW();
+		int geometryHeight = geomH();
+		if(virtual == null && w > 0 && h > 0 && geometryWidth > 0 && geometryHeight > 0) {
+			int clampedWidth = WindowSizePolicy.clampDimension(w);
+			int clampedHeight = WindowSizePolicy.clampDimension(h);
+			if(clampedWidth == geometryWidth && clampedHeight == geometryHeight) {
+				// 与物理 geometry 同尺寸 = 身份缩放 → 视为无覆盖
+				logicalWidth = 0;
+				logicalHeight = 0;
+			}
+			else {
+				logicalWidth = clampedWidth;
+				logicalHeight = clampedHeight;
+			}
+		}
+		else {
+			logicalWidth = 0;
+			logicalHeight = 0;
+		}
+		updateGeometry();
+	}
+
+	/**
+	 * v1.6.7：逻辑覆盖是否实际生效（非虚拟、目标有效且与 physical geometry
+	 * 不同——目标等于 geometry 视为无覆盖，避免身份缩放；虚拟窗恒 false）。
+	 */
+	boolean logicalOverrideActive() {
+		if(virtual != null) return false;
+		if(logicalWidth <= 0 || logicalHeight <= 0) return false;
+		int geometryWidth = geomW();
+		int geometryHeight = geomH();
+		if(geometryWidth <= 0 || geometryHeight <= 0) return false;
+		return logicalWidth != geometryWidth || logicalHeight != geometryHeight;
 	}
 
 	// ═══ v1.6.6 裁切/虚拟显示：buffer 访问器与纯数学辅助 ═══
@@ -219,6 +293,35 @@ public class WindowDisplay {
 			(float) ((py + geometryH) / (double) bufferHeight)
 		};
 	}
+
+	/**
+	 * v1.6.7 纯函数：逻辑显示像素坐标 → 实际 geometry 像素坐标（按轴缩放
+	 * sx = geomW / displayW、sy = geomH / displayH）。无覆盖时 displaySize ==
+	 * geometrySize → 恒等；尺寸 ≤0 防御性原样返回（不放大/不除零）。
+	 */
+	static double logicalToGeometry(double logical, int displaySize, int geometrySize) {
+		if(displaySize <= 0 || geometrySize <= 0) return logical;
+		return logical * geometrySize / (double) displaySize;
+	}
+
+	/** v1.6.7 纯函数：geometry 像素坐标 → 逻辑显示像素坐标（logicalToGeometry 逆）。 */
+	static double geometryToLogical(double geometry, int displaySize, int geometrySize) {
+		if(displaySize <= 0 || geometrySize <= 0) return geometry;
+		return geometry * displaySize / (double) geometrySize;
+	}
+
+	/**
+	 * v1.6.7 纯函数：逻辑覆盖生效时的 geometry 尺寸弧帧。center 位于逻辑显示
+	 * 中心（相对 geometry 原点 = localX*width/2 + localY*height/2），弧宽/高 =
+	 * localX/localY 按逻辑像素尺寸缩放后的世界长度；经 ArcFrame.anchored 做
+	 * 既有矢高等距后移。渲染与命中共用同一帧（u/v ∈[0,1] 即逻辑显示 px）。
+	 */
+	static WindowSurfaceGeometry.ArcFrame logicalArcFrame(Vec3 localX, Vec3 localY, Vec3 normal, Vec3 down,
+			int displayWidth, int displayHeight, double curveAngle) {
+		Vec3 center = localX.scale(displayWidth / 2.0).add(localY.scale(displayHeight / 2.0));
+		return WindowSurfaceGeometry.ArcFrame.anchored(center, normal, down,
+				localX.scale(displayWidth).length(), localY.scale(displayHeight).length(), curveAngle);
+	}
 	
 	public void render(LevelRenderContext ctx) {
 		// 上游 d2047ca：单轴吸附（snapActive）时绘制红色十字轴线指引
@@ -247,6 +350,7 @@ public class WindowDisplay {
 		}
 		if(window.framebuffer == null) return;
 		updateGeometry();
+		boolean logicalOverride = logicalOverrideActive();
 		
 		int xoff = window.framebuffer.getXOff();
 		int yoff = window.framebuffer.getYOff();
@@ -286,7 +390,14 @@ public class WindowDisplay {
 		// 平面位、不再前怼放大），render 只消费 frame——渲染/命中自动同弧。
 		WindowSurfaceGeometry.ArcFrame arc = arcFrameOriginRelative();
 		if(arc != null) {
-			if(cropUv != null) {
+			if(cropUv != null && logicalOverride) {
+				// v1.6.7 逻辑分辨率缩放 + 裁切：弧帧已是逻辑显示尺寸（整弧 0..1），
+				// 纹理 UV 映射到 geometry 子矩形（geometry 内容铺满整条逻辑弧）。
+				RenderUtils.renderFramebufferCurvedFullArc(window.framebuffer, poseStack, ctx.submitNodeCollector(), true,
+						arc.center(), arc.normal(), arc.down(), arc.width(), arc.height(), arc.angleDeg(),
+						cropUv[0], cropUv[1], cropUv[2], cropUv[3]);
+			}
+			else if(cropUv != null) {
 				// v1.6.6 曲面裁切：整窗弧同一圆柱上只渲染 geometry 参数子弧窗口，
 				// 纹理 UV 重映射到 geometry 子矩形（命中/IME 整窗口径不变）。
 				RenderUtils.renderFramebufferCurved(window.framebuffer, poseStack, ctx.submitNodeCollector(), true,
@@ -299,13 +410,23 @@ public class WindowDisplay {
 			}
 		}
 		else if(cropUv != null) {
-			// v1.6.6 直屏裁切：只画 geometry 矩形（origin 即 geometry 左上角），UV 取子矩形
+			// v1.6.6 直屏裁切 / v1.6.7 逻辑覆盖：geometry 内容铺满显示矩形
+			// （origin 即 geometry 左上角，width/height 覆盖时为逻辑目标，否则=geom）
 			Vec3 gtl = Vec3.ZERO;
-			Vec3 gbl = localY.scale(geomH);
-			Vec3 gbr = gbl.add(localX.scale(geomW));
-			Vec3 gtr = gtl.add(localX.scale(geomW));
+			Vec3 gbl = localY.scale(height);
+			Vec3 gbr = gbl.add(localX.scale(width));
+			Vec3 gtr = gtl.add(localX.scale(width));
 			RenderUtils.renderFramebuffer(window.framebuffer, poseStack, ctx.submitNodeCollector(), true,
 					gtl, gbl, gbr, gtr, cropUv[0], cropUv[1], cropUv[2], cropUv[3]);
+		}
+		else if(logicalOverride) {
+			// v1.6.7 逻辑覆盖且无有效裁切：整 buffer 缩放到逻辑显示矩形（全 UV）
+			Vec3 gtl = Vec3.ZERO;
+			Vec3 gbl = localY.scale(height);
+			Vec3 gbr = gbl.add(localX.scale(width));
+			Vec3 gtr = gtl.add(localX.scale(width));
+			RenderUtils.renderFramebuffer(window.framebuffer, poseStack, ctx.submitNodeCollector(), true,
+					gtl, gbl, gbr, gtr);
 		}
 		else {
 			RenderUtils.renderFramebuffer(window.framebuffer, poseStack, ctx.submitNodeCollector(), true, tl, bl, br, tr);
@@ -365,6 +486,9 @@ public class WindowDisplay {
 	 * 锚与尺寸按 **buffer 面**（渲染 quad 铺 buffer 而非 geometry：xoff/yoff 偏移、
 	 * 尺寸可不同），u 分数以 buffer 宽为分母——intersectCurved 的还原式与
 	 * ImeCandidateLayout 的 rect→弧参数换算都以此为唯一口径。
+	 * v1.6.7：逻辑覆盖生效时改为 **geometry 逻辑显示帧**（center=显示中心、
+	 * 宽/高=localX/localY 按逻辑尺寸缩放），渲染整弧 0..1 + 纹理 UV geometry
+	 * 裁切、命中 u/v ∈[0,1] → 逻辑显示 px；未覆盖/虚拟窗仍走上段 buffer 帧。
 	 *
 	 * <p>v1.6.3（报障「曲面显示怪异」根治）：这里走 {@code ArcFrame.anchored}
 	 * 而非规范构造器——center 被沿 −normal（远离观看者）后移一个矢高
@@ -391,6 +515,9 @@ public class WindowDisplay {
 		}
 		WindowFramebuffer fb = window.framebuffer;
 		if(fb == null || !fb.isValid()) return null;
+		if(logicalOverrideActive()) {
+			return logicalArcFrame(localX(), localY(), normal(), down(), width, height, curveAngle);
+		}
 		int bufWidth = fb.getWidth();
 		int bufHeight = fb.getHeight();
 		if(bufWidth <= 0 || bufHeight <= 0) return null;
@@ -460,17 +587,20 @@ public class WindowDisplay {
 	 * u·buf 反解，intersect 正变换共用），弧外/角度 0/无缓冲回落平面相交。
 	 * flat（curveAngle=0，`/wl screen 0` 红线）时逐值等价
 	 * `getPlane().intersect(pos, dir).local()`（旧 ImeCandidateWorld 实现）。
-	 * 返回 (x, y, z)：x/y 为平面局部 px，z 为沿法线的有符号距离（平面版与
-	 * WorldPlane.local 同口径）。无交点 → null。
+	 * 返回 (x, y, z)：x/y 为 **实际 geometry 像素口径**（几何原点局部 px，与
+	 * DisplayHitResult.geometryLocal 一致；v1.6.7 逻辑覆盖时先按逻辑显示空间
+	 * 求交/反解，再按 geom/display 缩放回 geometry px），z 为沿法线的有符号
+	 * 距离（平面版与 WorldPlane.local 同口径）。无交点 → null。
 	 */
 	public @Nullable Vec3 intersectUnwrappedLocal(Vec3 pos, Vec3 dir) {
 		WindowSurfaceGeometry.ArcHit arc = arcHit(pos, dir);
 		if(arc != null) {
-			Vec3 local = arcGeometryLocal(arc);
+			Vec3 displayLocal = arcDisplayLocal(arc);
+			Vec3 local = logicalDisplayToGeometry(displayLocal);
 			return new Vec3(local.x(), local.y(), arc.world().subtract(origin()).dot(normal()));
 		}
 		WorldPlane.Intersection intersection = getPlane().intersect(pos, dir);
-		return intersection == null ? null : intersection.local();
+		return intersection == null ? null : logicalDisplayToGeometry(intersection.local());
 	}
 
 	/**
@@ -485,13 +615,19 @@ public class WindowDisplay {
 	}
 
 	/**
-	 * 弧命中 → 展开系平面局部 (x, y)（z 占位 0，调用方补深度）。
-	 * 平面等价还原：图像像素 q = u·bufWidth（u 线性于弧长）；帧 A/B 关系
-	 * q = g + geomOff + fbOff（WindowAimMap）→ g = q − geomOff − fbOff——
-	 * 换算收口 WindowSurfaceGeometry.imageFractionToPlaneLocal（与候选 rect→弧
-	 * 参数映射互逆，杜绝渲染/命中两套算术漂移）。
+	 * v1.6.7：弧命中 → **逻辑显示局部 px**（z 占位 0，调用方补深度）。
+	 * 逻辑覆盖生效时弧帧是 geometry 逻辑尺寸帧，u/v ∈[0,1] 直接映射到
+	 * (u·width, v·height)（width/height 为逻辑目标，随后 hitResult 统一换算回
+	 * geometry px）；未覆盖时保持旧还原式：图像像素 q = u·bufWidth（u 线性于
+	 * 弧长）；帧 A/B 关系 q = g + geomOff + fbOff（WindowAimMap）→
+	 * g = q − geomOff − fbOff——换算收口
+	 * WindowSurfaceGeometry.imageFractionToPlaneLocal（与候选 rect→弧参数映射
+	 * 互逆，杜绝渲染/命中两套算术漂移）。
 	 */
-	private Vec3 arcGeometryLocal(WindowSurfaceGeometry.ArcHit arc) {
+	private Vec3 arcDisplayLocal(WindowSurfaceGeometry.ArcHit arc) {
+		if(logicalOverrideActive()) {
+			return new Vec3(arc.u() * width, arc.v() * height, 0);
+		}
 		int xoff = bufXOff();
 		int yoff = bufYOff();
 		int bufWidth = bufWidth();
@@ -502,31 +638,46 @@ public class WindowDisplay {
 				0);
 	}
 
+	/** v1.6.7：逻辑显示局部坐标 → 实际 geometry 像素坐标（虚拟窗/无覆盖恒等）。 */
+	private Vec3 logicalDisplayToGeometry(Vec3 displayLocal) {
+		if(virtual != null) return displayLocal;
+		return new Vec3(
+				logicalToGeometry(displayLocal.x(), width, geomW()),
+				logicalToGeometry(displayLocal.y(), height, geomH()),
+				displayLocal.z());
+	}
+
 	/**
 	 * 曲面命中：射线∩竖直圆柱弧（与 render 的 quad 带同锚同尺寸），把命中
-	 * 还原成平面等价 geometryLocal 后走同一条 surface 链。窗口无有效
-	 * framebuffer（未渲染弧面）时返回 null 交给平面路径。
+	 * 还原成逻辑显示局部坐标后交 hitResult 统一校验/换算 geometryLocal，再走
+	 * 同一条 surface 链。窗口无有效 framebuffer（未渲染弧面）时返回 null 交给
+	 * 平面路径。
 	 */
 	private @Nullable DisplayHitResult intersectCurved(Vec3 pos, Vec3 dir) {
 		WindowSurfaceGeometry.ArcHit arc = arcHit(pos, dir);
 		if(arc == null) return null;
-		Vec3 flatLocal = arcGeometryLocal(arc);
-		Vec3 geometryLocal = new Vec3(flatLocal.x(), flatLocal.y(), arc.world().subtract(origin()).dot(normal()));
-		return hitResult(arc.world(), geometryLocal, arc.dist());
+		Vec3 displayLocal = arcDisplayLocal(arc);
+		Vec3 local = new Vec3(displayLocal.x(), displayLocal.y(), arc.world().subtract(origin()).dot(normal()));
+		return hitResult(arc.world(), local, arc.dist());
 	}
 
-	/** 平面等价局部坐标 → surface 行走/注入换算（本地 flat 与 curved 共用）。 */
-	private DisplayHitResult hitResult(Vec3 hitPos, Vec3 geometryLocal, double dist) {
+	/**
+	 * 逻辑显示局部坐标（[0,width]×[0,height]）→ surface 行走/注入换算
+	 * （本地 flat 与 curved 共用）。
+	 * v1.6.7：先按逻辑显示尺寸校验，再按 sx=geomW/width、sy=geomH/height 换算
+	 * 回实际 geometry 像素口径（DisplayHitResult.geometryLocal / localCoords
+	 * 及下游 WindowAimMap、IME、cursor/aimmap 日志口径不变）。
+	 */
+	private DisplayHitResult hitResult(Vec3 hitPos, Vec3 displayLocal, double dist) {
+		if(width <= 0 || height <= 0) return null;
+		if(!WindowAimMap.within(displayLocal.x(), width) || !WindowAimMap.within(displayLocal.y(), height)) return null;
 		// v1.6.6：虚拟捕获窗没有 surface 树——直接按 geometry 矩形 [0,width]×[0,height]
 		// 判命中；surface=null / surfaceLocalRelative=null（只读交互，不注入），
 		// DisplayHitResult.isMiss() 对虚拟窗按 target.isVirtualCapture() 返回 false。
 		if(virtual != null) {
-			int w = width;
-			int h = height;
-			if(w <= 0 || h <= 0) return null;
-			if(!WindowAimMap.within(geometryLocal.x(), w) || !WindowAimMap.within(geometryLocal.y(), h)) return null;
-			return new DisplayHitResult(this, null, hitPos, geometryLocal, geometryLocal, null, dist);
+			return new DisplayHitResult(this, null, hitPos, displayLocal, displayLocal, null, dist);
 		}
+		Vec3 geometryLocal = logicalDisplayToGeometry(displayLocal);
 		// Change from relative to geometry origin (our plane local) to surface-local coords
 		Vec3 localCoords = geometryLocal.add(geomX(), geomY(), 0);
 
@@ -650,9 +801,17 @@ public class WindowDisplay {
 	 * 避免每帧重复钳制、也避免干扰贴天花板等非垂直摆放。
 	 */
 	public void clampIfResized() {
-		if(width != lastClampWidth || height != lastClampHeight) {
+		int geometryWidth = geomW();
+		int geometryHeight = geomH();
+		if(width != lastClampWidth || height != lastClampHeight
+				|| logicalWidth != lastClampLogicalWidth || logicalHeight != lastClampLogicalHeight
+				|| geometryWidth != lastClampGeometryWidth || geometryHeight != lastClampGeometryHeight) {
 			lastClampWidth = width;
 			lastClampHeight = height;
+			lastClampLogicalWidth = logicalWidth;
+			lastClampLogicalHeight = logicalHeight;
+			lastClampGeometryWidth = geometryWidth;
+			lastClampGeometryHeight = geometryHeight;
 			clampVertical();
 		}
 	}

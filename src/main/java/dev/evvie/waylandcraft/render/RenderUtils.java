@@ -541,8 +541,77 @@ public class RenderUtils {
 		double[] segs = CURVE_STRIP_BUFFER.get();
 		int n = WindowSurfaceGeometry.stripWindow(frame, u0, u1, v0, v1, 0.0, segs);
 		if(n <= 0) return;
-		float du = u1 - u0;
+		// stripWindow 输出本片局部 U 0..1 → 还原为整纹理归一化 [u0,u1]
+		submitCurvedStrip(textureLocation, poseStack, collector, cutout, flipV, segs, n, u0, u1, v0, v1);
+	}
 
+	/** v1.6.6（裁切）：带 UV 矩形的曲面本地帧缓冲入口（flipV=false）。 */
+	public static void renderFramebufferCurved(WindowFramebuffer framebuffer, PoseStack poseStack, SubmitNodeCollector collector, boolean cutout,
+			Vec3 center, Vec3 normal, Vec3 down, double width, double height, double angleDeg,
+			float u0, float v0, float u1, float v1) {
+		if(!framebuffer.isValid()) return;
+		renderWindowTextureCurved(framebuffer.getTextureLocation(), poseStack, collector, cutout, false,
+				center, normal, down, width, height, angleDeg, u0, v0, u1, v1);
+	}
+
+	/**
+	 * v1.6.7 纯函数：整弧几何帧的段局部 u∈[0,1] → 纹理 UV 子矩形 [u0,u1] 的
+	 * 采样坐标（tu = u0 + segU·(u1−u0)）。与曲面整弧 UV 裁切渲染同式，供单测
+	 * 钉死 geometry 裁切纹理铺满逻辑弧的映射。
+	 */
+	public static float remapCurvedCropU(float segmentLocalU, float u0, float u1) {
+		return u0 + segmentLocalU * (u1 - u0);
+	}
+
+	/**
+	 * v1.6.7（逻辑分辨率缩放）：整弧几何帧 + 纹理 UV 子矩形渲染。
+	 * 与 {@link #renderWindowTextureCurved(Identifier, PoseStack, SubmitNodeCollector, boolean, boolean,
+	 * Vec3, Vec3, Vec3, double, double, double, float, float, float, float)} 的区别：
+	 * 后者把 [u0,u1]×[v0,v1] 当作整 buffer 弧上的子弧参数窗口（用于未覆盖的
+	 * buffer 弧裁切）；本方法几何恒为**整弧** 0..1×0..1（width/height 即逻辑
+	 * 显示弧的宽/高，center 为显示中心帧），只把纹理 UV 裁切到整 buffer 的
+	 * geometry 子矩形 [u0,v0]..[u1,v1]——用于客户端 snap 时把 geometry 内容
+	 * 铺满逻辑显示弧（命中用同一 geometry 弧帧，u/v ∈[0,1] 即逻辑显示 px）。
+	 * 全 UV 区间逐值委托既有整弧路径（无行为差）。
+	 */
+	public static void renderWindowTextureCurvedFullArc(Identifier textureLocation, PoseStack poseStack, SubmitNodeCollector collector, boolean cutout, boolean flipV,
+			Vec3 center, Vec3 normal, Vec3 down, double width, double height, double angleDeg,
+			float u0, float v0, float u1, float v1) {
+		if(textureLocation == null) return;
+		if(!(u1 > u0) || !(v1 > v0)) return;
+		if(u0 <= 0.0f && v0 <= 0.0f && u1 >= 1.0f && v1 >= 1.0f) {
+			renderWindowTextureCurved(textureLocation, poseStack, collector, cutout, flipV, center, normal, down, width, height, angleDeg);
+			return;
+		}
+		Vec3 nrm = normal.normalize();
+		Vec3 dwn = down.normalize();
+		if(angleDeg <= 0) {
+			// flat 退化：整显示平面单 quad + UV 子矩形（与整弧 flat 极限一致）
+			Vec3 right = nrm.cross(dwn);
+			Vec3 tl = center.add(right.scale(-width / 2.0)).add(dwn.scale(-height / 2.0));
+			Vec3 bl = tl.add(dwn.scale(height));
+			Vec3 br = bl.add(right.scale(width));
+			Vec3 tr = tl.add(right.scale(width));
+			renderWindowTexture(textureLocation, poseStack, collector, cutout, flipV, tl, bl, br, tr, u0, v0, u1, v1);
+			return;
+		}
+
+		// 整显示弧几何帧（center 已由调用方经 ArcFrame.anchored 矢高后移，不得再施加）
+		WindowSurfaceGeometry.ArcFrame frame = new WindowSurfaceGeometry.ArcFrame(center, nrm, dwn, width, height, angleDeg);
+		double[] segs = CURVE_STRIP_BUFFER.get();
+		int n = WindowSurfaceGeometry.stripWindow(frame, 0.0, 1.0, 0.0, 1.0, 0.0, segs);
+		if(n <= 0) return;
+		submitCurvedStrip(textureLocation, poseStack, collector, cutout, flipV, segs, n, u0, u1, v0, v1);
+	}
+
+	/**
+	 * 曲面裁切/整弧条带共用提交（拼 v1.6.6 子弧窗口与 v1.6.7 整弧 UV 裁切共用
+	 * 一个渲染路径/管线选择点；segs 的局部 U 0..1 经 remapCurvedCropU 映射到
+	 * 纹理 [texU0,texU1]，V 直接用 [texV0,texV1]）。
+	 */
+	private static void submitCurvedStrip(Identifier textureLocation, PoseStack poseStack, SubmitNodeCollector collector,
+			boolean cutout, boolean flipV, double[] segs, int n,
+			float texU0, float texU1, float texV0, float texV1) {
 		if(IrisCompat.shaderPackActive()) {
 			Function<Identifier, RenderType> rt = cutout ? LINEAR_ENTITY_CUTOUT : LINEAR_ENTITY_TRANSLUCENT;
 			for(int i = 0; i < n; i++) {
@@ -551,15 +620,14 @@ public class RenderUtils {
 				Vec3 bl = segCorner(segs, b, WindowSurfaceGeometry.SEG_OFF_BL);
 				Vec3 br = segCorner(segs, b, WindowSurfaceGeometry.SEG_OFF_BR);
 				Vec3 tr = segCorner(segs, b, WindowSurfaceGeometry.SEG_OFF_TR);
-				// stripWindow 输出本片局部 0..1 → 还原为整纹理归一化 [u0,u1]
-				float tu0 = u0 + (float) segs[b + WindowSurfaceGeometry.SEG_OFF_U0] * du;
-				float tu1 = u0 + (float) segs[b + WindowSurfaceGeometry.SEG_OFF_U1] * du;
+				float tu0 = remapCurvedCropU((float) segs[b + WindowSurfaceGeometry.SEG_OFF_U0], texU0, texU1);
+				float tu1 = remapCurvedCropU((float) segs[b + WindowSurfaceGeometry.SEG_OFF_U1], texU0, texU1);
 				collector.submitCustomGeometry(poseStack, rt.apply(textureLocation),
-						new VanillaWindowRenderInstance(tl, bl, br, tr, flipV, false, 255, 255, 255, 255, tu0, v0, tu1, v1));
+						new VanillaWindowRenderInstance(tl, bl, br, tr, flipV, false, 255, 255, 255, 255, tu0, texV0, tu1, texV1));
 				Vec3 nseg = bl.subtract(tl).cross(br.subtract(tl)).normalize();
 				Vec3 off = nseg.scale(-0.01);
 				collector.submitCustomGeometry(poseStack, rt.apply(textureLocation),
-						new VanillaWindowRenderInstance(tl.add(off), bl.add(off), br.add(off), tr.add(off), flipV, true, 0, 0, 0, 255, tu0, v0, tu1, v1));
+						new VanillaWindowRenderInstance(tl.add(off), bl.add(off), br.add(off), tr.add(off), flipV, true, 0, 0, 0, 255, tu0, texV0, tu1, texV1));
 			}
 			return;
 		}
@@ -574,24 +642,23 @@ public class RenderUtils {
 			Vec3 bl = segCorner(segs, b, WindowSurfaceGeometry.SEG_OFF_BL);
 			Vec3 br = segCorner(segs, b, WindowSurfaceGeometry.SEG_OFF_BR);
 			Vec3 tr = segCorner(segs, b, WindowSurfaceGeometry.SEG_OFF_TR);
-			float tu0 = u0 + (float) segs[b + WindowSurfaceGeometry.SEG_OFF_U0] * du;
-			float tu1 = u0 + (float) segs[b + WindowSurfaceGeometry.SEG_OFF_U1] * du;
-
+			float tu0 = remapCurvedCropU((float) segs[b + WindowSurfaceGeometry.SEG_OFF_U0], texU0, texU1);
+			float tu1 = remapCurvedCropU((float) segs[b + WindowSurfaceGeometry.SEG_OFF_U1], texU0, texU1);
 			collector.submitCustomGeometry(poseStack, frontType.apply(textureLocation),
-					new WindowRenderInstance(tl, bl, br, tr, false, flipV, tu0, v0, tu1, v1));
+					new WindowRenderInstance(tl, bl, br, tr, false, flipV, tu0, texV0, tu1, texV1));
 			Vec3 nseg = bl.subtract(tl).cross(br.subtract(tl)).normalize();
 			Vec3 off = nseg.scale(-0.01);
 			collector.submitCustomGeometry(poseStack, backType.apply(textureLocation),
-					new WindowRenderInstance(tl.add(off), bl.add(off), br.add(off), tr.add(off), true, flipV, tu0, v0, tu1, v1));
+					new WindowRenderInstance(tl.add(off), bl.add(off), br.add(off), tr.add(off), true, flipV, tu0, texV0, tu1, texV1));
 		}
 	}
 
-	/** v1.6.6（裁切）：带 UV 矩形的曲面本地帧缓冲入口（flipV=false）。 */
-	public static void renderFramebufferCurved(WindowFramebuffer framebuffer, PoseStack poseStack, SubmitNodeCollector collector, boolean cutout,
+	/** v1.6.7（逻辑分辨率缩放）：带 UV 矩形的整弧几何本地帧缓冲入口（flipV=false）。 */
+	public static void renderFramebufferCurvedFullArc(WindowFramebuffer framebuffer, PoseStack poseStack, SubmitNodeCollector collector, boolean cutout,
 			Vec3 center, Vec3 normal, Vec3 down, double width, double height, double angleDeg,
 			float u0, float v0, float u1, float v1) {
 		if(!framebuffer.isValid()) return;
-		renderWindowTextureCurved(framebuffer.getTextureLocation(), poseStack, collector, cutout, false,
+		renderWindowTextureCurvedFullArc(framebuffer.getTextureLocation(), poseStack, collector, cutout, false,
 				center, normal, down, width, height, angleDeg, u0, v0, u1, v1);
 	}
 

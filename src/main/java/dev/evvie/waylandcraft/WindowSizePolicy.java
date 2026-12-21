@@ -139,6 +139,40 @@ public final class WindowSizePolicy {
 	}
 
 	/**
+	 * v1.6.7 纯函数：逻辑显示目标尺寸（100% 遵守用户分辨率）。合成器无法靠
+	 * xdg configure 强制终端等客户端不按字符网格 snap（如目标 1024x648 →
+	 * geometry 1024x647），因此在显示层把 geometry 内容缩放到逻辑目标尺寸。
+	 *
+	 * <p>优先级：
+	 * <ol>
+	 *   <li>每窗显式首选尺寸（{@code /wl resize} 写入 preferredWidth/Height，两维
+	 *       均 &gt;0）→ 首选；</li>
+	 *   <li>窗口无显式 per-window 尺寸（{@link #usesGlobalDefaultSize}）且有显式
+	 *       全局分辨率档 → 全局 {@code WxH}；global=auto/非法 → null；</li>
+	 *   <li>其余 → null（无覆盖，按 physical geometry）。</li>
+	 * </ol>
+	 * 目标逐维 clamp 到 [1,10000]；geometry 宽/高 ≤0（无效）或目标与 physical
+	 * geometry 完全相同 → null（避免身份缩放；虚拟捕获窗由调用方排除）。
+	 */
+	public static @Nullable Resolution resolveLogicalDisplaySize(int preferredWidth, int preferredHeight,
+			String globalResolutionSetting, int geometryWidth, int geometryHeight) {
+		if(geometryWidth <= 0 || geometryHeight <= 0) return null;
+		Resolution target;
+		if(preferredWidth > 0 && preferredHeight > 0) {
+			target = new Resolution(clampDimension(preferredWidth), clampDimension(preferredHeight));
+		}
+		else if(usesGlobalDefaultSize(preferredWidth, preferredHeight)) {
+			target = parse(globalResolutionSetting);
+		}
+		else {
+			return null;
+		}
+		if(target == null) return null;
+		if(target.width() == geometryWidth && target.height() == geometryHeight) return null;
+		return target;
+	}
+
+	/**
 	 * 纯函数：全屏尺寸选择优先级——首选有效用首选（用户设定），否则用输出
 	 * 尺寸（旧行为/未显式 resize 窗口 + 全局分辨率档）。
 	 */
