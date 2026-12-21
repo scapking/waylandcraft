@@ -73,6 +73,11 @@ public class XDGDesktopManager {
 		return done;
 	}
 	
+	/** v1.6.7：后台桌面条目加载线程是否已结束（成功或失败均已终结；调用方可据此判定可解析）。 */
+	public boolean isLoadComplete() {
+		return completeFetch();
+	}
+
 	public List<DesktopEntry> entries() {
 		if(!completeFetch() || systemEntries == null) {
 			// systemEntries == null：后台加载线程已失败终止（见 loadSystemEntries 的兜底 catch），

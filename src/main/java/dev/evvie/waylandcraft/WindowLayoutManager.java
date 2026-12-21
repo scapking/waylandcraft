@@ -118,6 +118,8 @@ public class WindowLayoutManager {
 			// 自动槽位——否则会被布局搬到远处槽位、脱离父窗（即使 layoutAutoJoin 或手动 add）。
 			// v1.6.6：虚拟捕获窗（Portal/PipeWire）与普通本地窗一样参与布局（不是 auto-child）。
 			if(!(d.window instanceof VirtualCaptureWindow) && wlc.isAutoChild(handle)) continue;
+			// v1.6.7 任务1：绑定接管窗口停在绑定窗口位置，接管期间不进入布局自动槽位
+			if(wlc.isTakeoverHandle(handle)) continue;
 			if(autoJoin || manualHandles.contains(handle)) {
 				result.add(d);
 			}

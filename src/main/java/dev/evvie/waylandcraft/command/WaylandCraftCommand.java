@@ -6,6 +6,8 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 
+import org.jetbrains.annotations.Nullable;
+
 import com.mojang.brigadier.CommandDispatcher;
 import com.mojang.brigadier.arguments.DoubleArgumentType;
 import com.mojang.brigadier.arguments.FloatArgumentType;
@@ -93,6 +95,27 @@ public class WaylandCraftCommand {
 				.then(ClientCommands.literal("launch")
 					.then(ClientCommands.argument("app_name", StringArgumentType.greedyString())
 						.executes(WaylandCraftCommand::launchWindow)
+					)
+				)
+				// v1.6.7 任务2：把指定窗口设为键盘绑定/核心窗口（支持 hovered/core/bound 关键词与虚拟捕获句柄）
+				.then(ClientCommands.literal("target")
+					.then(ClientCommands.argument("window", StringArgumentType.word())
+						.then(ClientCommands.literal("bind")
+							.executes(WaylandCraftCommand::targetBind)
+						)
+						.then(ClientCommands.literal("core")
+							.executes(WaylandCraftCommand::targetCore)
+						)
+					)
+				)
+				.then(ClientCommands.literal("bind")
+					.then(ClientCommands.argument("window", StringArgumentType.word())
+						.executes(WaylandCraftCommand::targetBind)
+					)
+				)
+				.then(ClientCommands.literal("core")
+					.then(ClientCommands.argument("window", StringArgumentType.word())
+						.executes(WaylandCraftCommand::targetCore)
 					)
 				)
 				.then(ClientCommands.literal("give")
@@ -302,6 +325,13 @@ public class WaylandCraftCommand {
 							return builder.buildFuture();
 						})
 						.executes(WaylandCraftCommand::setEscExitPresses)
+					)
+				)
+				// v1.6.7 任务3：游戏启动自动拉起应用（-Dwaylandcraft.autolaunch=...）；无参看配置/解析
+				.then(ClientCommands.literal("autolaunch")
+					.executes(WaylandCraftCommand::showAutoLaunch)
+					.then(ClientCommands.literal("run")
+						.executes(WaylandCraftCommand::runAutoLaunch)
 					)
 				)
 				.then(ClientCommands.literal("share")
@@ -675,6 +705,7 @@ public class WaylandCraftCommand {
 			"§e画面§7  resize <窗> <宽> <高> · resolution [auto|<宽> <高>]（默认 1024x648）· screen [flat|curve [角度]]",
 			"§e画面§7  brightness [0.2-3.0] · childlayout [above|left|right|auto] · deband on|off",
 			"§e输入§7  launch <应用> · capture [stop] · ime info",
+			"§e目标§7  target <窗> bind|core · bind <窗> · core <窗> · autolaunch [run]",
 			"§e共享§7  share start|stop <窗|all> · share info <窗> · share grant <窗> <玩家> [权限] [时长]",
 			"§e布局§7  layout on|off|status|cube|sphere|init · template save|apply|list",
 			"§e其他§7  status · settings list|set · escpress [2-20] · help all",
@@ -692,6 +723,8 @@ public class WaylandCraftCommand {
 			" §e/wl list apps§7     — 列出可启动应用§r",
 			" §e/wl list desktop§7  — 列出可捕获的桌面窗口§r",
 			" §e/wl launch <app>§7  — 启动应用§r",
+			" §e/wl autolaunch [run]§7 — 进入世界后按 §e-Dwaylandcraft.autolaunch=chrome,zcode,visual_studio_code,terminal§7 自动依次启动应用（无参看配置/解析；run 立即重跑；每进程自动一次）§r",
+			" §e/wl target <窗> bind|core§7 — 把窗口设为键盘/鼠标绑定（bind，G/CAPTURE 不锁鼠标；HARD_CAPTURE 重定向指针）或核心窗口（core）；<窗> 支持句柄/别名/hovered/core/bound；别名 §e/wl bind <窗>§7 / §e/wl core <窗>§r",
 			" §e/wl give <handle>§7 — 把窗口变为物品放入背包§r",
 			" §e/wl take <handle>§7 — 从背包收回窗口物品§r",
 			" §e/wl capture§7      — 系统弹窗选窗口并捕获（GNOME 等桌面；物品模式捕获后获得物品，右键长按放置）§r",
@@ -703,7 +736,7 @@ public class WaylandCraftCommand {
 			" §e/wl hide <handle|all>§7 — 从世界中隐藏窗口显示（all 一键全部）§r",
 			" §e/wl pin <handle>§7  — 钉住窗口（世界中保持显示，不受隐藏/最小化影响）§r",
 			" §e/wl unpin <handle>§7— 解除钉住§r",
-			" §e/wl close [handle] [force]§7— 请求关闭窗口/停止捕获（无参=悬停或键盘绑定窗；force=强制终止进程树）§r",
+			" §e/wl close [handle] [force]§7— 请求关闭窗口/停止捕获（无参=悬停或键盘绑定窗；force=强制终止进程树；也可直接点击窗口右上角 X）§r",
 			" §e/wl resize <handle> <w> <h>§7 — 调整窗口分辨率（并作为该窗口全屏首选尺寸；不受全局分辨率限制）§r",
 			" §e/wl resolution [auto|<宽> <高>]§7 — 全局分辨率（默认 1024x648；auto=跟随 MC 窗口；显式 1–10000 持久化：作为新窗口默认尺寸，并立即应用到未单独 /wl resize 的既有窗口；/wl resize 设过尺寸的窗口全屏用自身首选尺寸、不受此限制）§r",
 			" §e/wl settings list|list all|set <key> <value>§7 — 查看（list 精简/list all 详细）/修改设置§r",
@@ -3281,6 +3314,186 @@ public class WaylandCraftCommand {
 
 		wlc.layoutManager.setCoreHandle(toplevel.getHandle());
 		source.sendFeedback(Component.literal("§a✔ 核心窗口已设为 §f" + getWindowDisplayName(toplevel) + "§r"));
+		return 1;
+	}
+
+	// ═══ v1.6.7 任务2：/wl target <window> bind|core（及 /wl bind /wl core 别名）═══
+
+	/** 目标解析结果（真实 toplevel 或虚拟捕获窗显示）。 */
+	private record TargetDisplay(@Nullable WindowDisplay display, @Nullable WLCToplevel toplevel,
+			@Nullable VirtualCaptureWindow capture, long handle, String name) {}
+
+	/** 纯函数（可单测）：目标关键词规范化（hovered/core/bound，大小写不敏感）；其它返回 null。 */
+	static @Nullable String targetKeyword(String token) {
+		if(token == null) return null;
+		String norm = token.trim().toLowerCase(java.util.Locale.ROOT);
+		if(norm.equals("hovered") || norm.equals("core") || norm.equals("bound")) return norm;
+		return null;
+	}
+
+	/** 解析 /wl target 的窗口目标：hovered/core/bound 关键词 + 句柄/实例别名/应用别名/虚拟捕获句柄。 */
+	private static @Nullable TargetDisplay resolveTargetDisplay(FabricClientCommandSource source, String token, boolean forBind) {
+		WaylandCraft wlc = WaylandCraft.instance;
+		if(wlc == null) {
+			source.sendError(Component.literal("§c✘ WaylandCraft not initialized§r"));
+			return null;
+		}
+		String keyword = targetKeyword(token);
+		if("hovered".equals(keyword)) {
+			if(wlc.hoveredDisplay != null && wlc.hoveredDisplay.dist >= 0 && wlc.hoveredDisplay.target != null) {
+				return fromDisplay(wlc.hoveredDisplay.target);
+			}
+			source.sendError(Component.literal("§c✘ 当前没有悬停窗口（把准星对准一个窗口再试）§r"));
+			return null;
+		}
+		if("core".equals(keyword)) {
+			WindowDisplay core = wlc.findCoreDisplay();
+			if(core != null) return fromDisplay(core);
+			if(wlc.layoutManager != null && wlc.layoutManager.getCoreHandle() != 0) {
+				WindowDisplay d = wlc.findDisplayByHandle(wlc.layoutManager.getCoreHandle());
+				if(d != null) return fromDisplay(d);
+			}
+			source.sendError(Component.literal("§c✘ 当前没有核心窗口（可用 /wl target <窗口> core 设置）§r"));
+			return null;
+		}
+		if("bound".equals(keyword)) {
+			WindowDisplay bound = wlc.boundDisplayTarget();
+			if(bound != null) return fromDisplay(bound);
+			source.sendError(Component.literal("§c✘ 当前没有键盘/鼠标绑定窗口（先 G/J 绑定或 /wl target <窗口> bind）§r"));
+			return null;
+		}
+		long parsed = parseWindowHandle(token);
+		if(parsed >= 0) {
+			WindowDisplay display = wlc.findDisplayByHandle(parsed);
+			if(display != null) return fromDisplay(display);
+			VirtualCaptureWindow capture = wlc.virtualCaptureForHandle(parsed);
+			if(capture != null) {
+				if(forBind) {
+					source.sendError(Component.literal("§c✘ 虚拟捕获窗无真实可注入 surface，不能绑定键盘/鼠标（只读窗口；可用 /wl close 关闭）§r"));
+					return null;
+				}
+				source.sendError(Component.literal("§c✘ 虚拟捕获窗尚未放入世界：请先右键长按捕获物品放置，再设为核窗口§r"));
+				return null;
+			}
+			if(wlc.bridge != null) {
+				WLCToplevel toplevel = wlc.bridge.getToplevel(parsed);
+				if(toplevel != null) {
+					WindowDisplay d = wlc.getDisplay(toplevel);
+					if(forBind && d == null) {
+						source.sendError(Component.literal("§c✘ 该窗口当前未在世界中显示，先 §e/wl show " + token + "§c 再绑定§r"));
+						return null;
+					}
+					return new TargetDisplay(d, toplevel, null, toplevel.getHandle(), getWindowDisplayName(toplevel));
+				}
+			}
+		}
+		WLCToplevel toplevel = findToplevelByHandle(source, token);
+		if(toplevel == null) return null;
+		WindowDisplay display = wlc.getDisplay(toplevel);
+		if(forBind && display == null) {
+			source.sendError(Component.literal("§c✘ 该窗口当前未在世界中显示，先 §e/wl show " + token + "§c 再绑定§r"));
+			return null;
+		}
+		return new TargetDisplay(display, toplevel, null, toplevel.getHandle(), getWindowDisplayName(toplevel));
+	}
+
+	private static TargetDisplay fromDisplay(WindowDisplay d) {
+		if(d.window instanceof WLCToplevel t) {
+			return new TargetDisplay(d, t, null, t.getHandle(), getWindowDisplayName(t));
+		}
+		if(d.window instanceof VirtualCaptureWindow v) {
+			return new TargetDisplay(d, null, v, v.getHandle(), v.getTitle());
+		}
+		return new TargetDisplay(d, null, null, d.window != null ? d.window.getHandle() : 0,
+				d.window != null ? d.window.getClass().getSimpleName() : "?");
+	}
+
+	private static int targetBind(CommandContext<FabricClientCommandSource> context) {
+		FabricClientCommandSource source = context.getSource();
+		WaylandCraft wlc = WaylandCraft.instance;
+		if(wlc == null || wlc.bridge == null) {
+			source.sendError(Component.literal("§c✘ WaylandCraft not initialized§r"));
+			return 0;
+		}
+		String token = StringArgumentType.getString(context, "window");
+		TargetDisplay target = resolveTargetDisplay(source, token, true);
+		if(target == null) return 0;
+		if(target.capture() != null || target.toplevel() == null || target.display() == null) {
+			source.sendError(Component.literal("§c✘ 虚拟捕获窗/无真实 surface 的窗口不能绑定键盘/鼠标（只读窗口；可用 /wl close 关闭）§r"));
+			return 0;
+		}
+		boolean wasCapturing = wlc.keyboardCaptureMode != WaylandCraft.KeyboardCaptureMode.NONE;
+		if(!wlc.bindKeyboardToDisplay(target.display())) {
+			source.sendError(Component.literal("§c✘ Failed to bind window: " + target.name() + "§r"));
+			return 0;
+		}
+		String mode = wlc.keyboardCaptureMode == WaylandCraft.KeyboardCaptureMode.HARD_CAPTURE
+				? "键盘+鼠标（J/HARD_CAPTURE）" : "纯键盘（G/CAPTURE，鼠标自由）";
+		source.sendFeedback(Component.literal("§a✔ 已绑定到 §f" + target.name() + "§r §7[" + shortHex(target.handle()) + " · "
+				+ mode + (wasCapturing ? " · 已重定向焦点/指针" : " · 已激活键盘捕获") + "]§r"));
+		return 1;
+	}
+
+	private static int targetCore(CommandContext<FabricClientCommandSource> context) {
+		FabricClientCommandSource source = context.getSource();
+		WaylandCraft wlc = WaylandCraft.instance;
+		if(wlc == null || wlc.layoutManager == null) {
+			source.sendError(Component.literal("§c✘ WaylandCraft not initialized§r"));
+			return 0;
+		}
+		String token = StringArgumentType.getString(context, "window");
+		TargetDisplay target = resolveTargetDisplay(source, token, false);
+		if(target == null) return 0;
+		if(target.display() != null) {
+			if(!wlc.setCoreWindowDisplay(target.display())) {
+				source.sendError(Component.literal("§c✘ 无法设为核心窗口: " + target.name() + "§r"));
+				return 0;
+			}
+		} else {
+			wlc.layoutManager.setCoreHandle(target.handle());
+		}
+		boolean layoutActive = wlc.layoutManager.isEnabled() && wlc.layoutManager.isInitialized();
+		source.sendFeedback(Component.literal("§a✔ 核心窗口已设为 §f" + target.name() + "§r §7[" + shortHex(target.handle()) + "]§r"
+				+ (layoutActive ? "" : " §7（布局未开启/未初始化：核心标记已记录，布局开启后生效）§r")));
+		return 1;
+	}
+
+	// ═══ v1.6.7 任务3：/wl autolaunch [run] ═══
+
+	private static int showAutoLaunch(CommandContext<FabricClientCommandSource> context) {
+		FabricClientCommandSource source = context.getSource();
+		WaylandCraft wlc = WaylandCraft.instance;
+		if(wlc == null) {
+			source.sendError(Component.literal("§c✘ WaylandCraft not initialized§r"));
+			return 0;
+		}
+		for(String line : wlc.autoLaunchManager.statusLines(wlc)) {
+			source.sendFeedback(Component.literal(line));
+		}
+		return 1;
+	}
+
+	private static int runAutoLaunch(CommandContext<FabricClientCommandSource> context) {
+		FabricClientCommandSource source = context.getSource();
+		WaylandCraft wlc = WaylandCraft.instance;
+		if(wlc == null || wlc.bridge == null) {
+			source.sendError(Component.literal("§c✘ WaylandCraft not initialized§r"));
+			return 0;
+		}
+		if(wlc.xdgManager == null) {
+			source.sendError(Component.literal("§c✘ Desktop entries not loaded§r"));
+			return 0;
+		}
+		int count = wlc.autoLaunchManager.triggerNow(wlc);
+		if(count < 0) {
+			source.sendError(Component.literal("§c✘ 桌面条目尚未加载完成，请稍后再试§r"));
+			return 0;
+		}
+		if(count == 0) {
+			source.sendFeedback(Component.literal("§e[auto-launch] 没有可启动的配置应用（用 /wl autolaunch 查看配置与解析）§r"));
+			return 0;
+		}
+		source.sendFeedback(Component.literal("§e[auto-launch] 已开始依次启动 §f" + count + " §e个应用（约 1.2s 间隔）§r"));
 		return 1;
 	}
 
