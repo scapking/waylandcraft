@@ -7,11 +7,17 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.function.Consumer;
 
+import org.jetbrains.annotations.Nullable;
+import org.lwjgl.system.MemoryUtil;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import dev.evvie.waylandcraft.WaylandCraft;
 import dev.evvie.waylandcraft.WindowDisplay;
+import dev.evvie.waylandcraft.bridge.WaylandCraftBridge;
+import dev.evvie.waylandcraft.localmode.LocalModePolicy;
+import dev.evvie.waylandcraft.localmode.LocalModePolicy.WindowDisplayMode;
+import dev.evvie.waylandcraft.render.WindowBrightness;
 import dev.evvie.waylandcraft.shared.RemoteWindowRenderer;
 import net.minecraft.client.Minecraft;
 
@@ -356,12 +362,58 @@ public class PipeWireCaptureManager {
 		}
 		return session != null && session.isRunning();
 	}
+
+	/** v1.6.7：是否有异步 start（portal 弹窗）在等待。 */
+	public boolean hasPendingStart() {
+		synchronized(lifecycleLock) {
+			return pendingGeneration != 0;
+		}
+	}
+
+	/** v1.6.7：活动会话的虚拟捕获窗（未注册/已停止返回 null）。 */
+	public @Nullable VirtualCaptureWindow activeVirtualWindow() {
+		CaptureSession session;
+		synchronized(lifecycleLock) {
+			session = activeSession;
+		}
+		if(session == null || !session.isRunning()) return null;
+		VirtualCaptureWindow v = session.getVirtualWindow();
+		return v != null && v.isAlive() ? v : null;
+	}
+
+	/** v1.6.7：按合成句柄解析活动虚拟捕获窗（无匹配返回 null）。 */
+	public @Nullable VirtualCaptureWindow virtualWindowForHandle(long handle) {
+		VirtualCaptureWindow v = activeVirtualWindow();
+		return v != null && v.getHandle() == handle ? v : null;
+	}
+
+	/** v1.6.7：活动虚拟捕获窗句柄快照（供 alive_windows 同步；无则空数组）。 */
+	public long[] aliveVirtualHandles() {
+		VirtualCaptureWindow v = activeVirtualWindow();
+		return v != null ? new long[] { v.getHandle() } : new long[0];
+	}
 	
 	/**
 	 * 一次 Portal ScreenCast 捕获会话。
-	 * 会话建立后注册一个虚拟显示，把捕获帧渲染到游戏世界。
+	 *
+	 * v1.6.7：捕获不再是"启动即自动显示"。会话建立后注册虚拟捕获窗并
+	 * 在 ITEM 模式发放绑定合成句柄的窗口物品（不立即加入 displays），
+	 * 玩家右键长按物品才创建 WindowDisplay 并像普通窗口一样摆放/进布局；
+	 * LOCAL_DIRECT 模式仍自动显示（无物品体系兜底）。帧用复用直接缓冲经
+	 * JNI portalCaptureFrameInto 零堆分配拉取，只在显示存在时上传纹理。
 	 */
 	public static class CaptureSession {
+		
+		/** 直接帧缓冲初始容量：8 字节头 + 1080p RGBA（4K 首帧按 native 负返回值自动扩容）。 */
+		private static final int INITIAL_FRAME_BUFFER_BYTES = 8 + 1920 * 1080 * 4;
+		/** 直接帧缓冲上限：8 + 16384×16384×4（与尺寸守卫同口径）。 */
+		private static final long MAX_FRAME_BUFFER_BYTES = 8L + 16384L * 16384L * 4L;
+		/** fetch 返回：无新帧 */
+		private static final int FETCH_NONE = 0;
+		/** fetch 返回：新帧已写入直接缓冲 */
+		private static final int FETCH_NEW = 1;
+		/** fetch 返回：native 不支持 into 接口，走旧 byte[] 路径 */
+		private static final int FETCH_LEGACY = -2;
 		
 		/** PipeWire 节点 ID（由 native 侧分配） */
 		private final long nodeId;
@@ -371,12 +423,25 @@ public class PipeWireCaptureManager {
 		/** 虚拟显示句柄（用 nodeId 合成，避开真实窗口句柄） */
 		private final long displayHandle;
 		
-		private VirtualCaptureWindow virtualWindow = null;
-		private WindowDisplay display = null;
+		private volatile VirtualCaptureWindow virtualWindow = null;
 		private RemoteWindowRenderer renderer = null;
 		/** 上次已同步的帧尺寸（仅尺寸变化才更新虚拟窗 geometry） */
 		private int lastWidth = -1;
 		private int lastHeight = -1;
+		
+		/** 直接帧缓冲：[8 字节小端头][RGBA...]，native 直写、Java 零拷贝上传。 */
+		private ByteBuffer frameBuffer = null;
+		/** 直接缓冲中当前保留的最近一帧尺寸 */
+		private int frameWidth = -1;
+		private int frameHeight = -1;
+		/** 缓冲内是否存有可上传的帧（物品未放置时也保留最新帧） */
+		private boolean hasFrame = false;
+		/** 当前保留帧是否尚未成功上传（新帧/显示重建/亮度变化时置位） */
+		private boolean frameDirty = false;
+		/** 上次成功上传时使用的亮度（NaN=尚未上传） */
+		private double lastUploadedBrightness = Double.NaN;
+		private boolean legacyWarned = false;
+		private long lastFrameWarnMs = 0;
 		
 		CaptureSession(long nodeId) {
 			this.nodeId = nodeId;
@@ -385,46 +450,199 @@ public class PipeWireCaptureManager {
 		}
 		
 		/**
-		 * 注册虚拟捕获窗口，把它作为正式本地世界窗口显示到游戏世界
-		 * （布局开启且自动加入时进入布局槽位；否则锚定到镜头前 2 格）。
-		 * 
+		 * v1.6.7：注册虚拟捕获窗口并授予捕获物品（ITEM 模式）/自动显示（LOCAL_DIRECT 模式）。
+		 * ITEM 模式不创建 WindowDisplay——必须由玩家手持物品右键长按放置
+		 * （WaylandCraft.updateWorld 物品使用路径）。
+		 *
 		 * @param title 窗口标题
 		 */
-		public void registerToplevel(String title) {
+		public synchronized void registerToplevel(String title) {
 			WaylandCraft wlc = WaylandCraft.instance;
 			if(wlc == null) return;
-			if(!running) return; // 会话已停止：不再注册孤儿显示
-			if(display != null) return; // 幂等：同一会话不重复注册
+			if(!running) return; // 会话已停止：不再注册孤儿显示/物品
+			if(virtualWindow != null) return; // 幂等：同一会话不重复注册
 			
 			renderer = wlc.remoteWindowRenderer;
-			virtualWindow = new VirtualCaptureWindow(nodeId, title, renderer);
-			display = wlc.registerCaptureDisplay(virtualWindow, title);
-			LOGGER.info("Registered portal capture display: '{}'", title);
+			if(renderer == null) return;
+			VirtualCaptureWindow v = new VirtualCaptureWindow(nodeId, title, renderer);
+			virtualWindow = v;
+			// 活动纹理保护：静止画面无新帧时 cleanupOldTextures 也不得逐出
+			renderer.protectTexture(displayHandle);
+			
+			WindowDisplayMode mode = wlc.effectiveDisplayMode();
+			if(mode == WindowDisplayMode.ITEM) {
+				if(wlc.serverHasMod) {
+					// 标准档：服务端权威发放物品；syncToplevels 会带上合成句柄保持有效
+					if(wlc.itemManager != null) {
+						wlc.itemManager.giveHandlesIfMissing(new long[] { displayHandle });
+					}
+				}
+				else if(LocalModePolicy.LOCAL_ITEMS_ITEMS.equals(LocalModePolicy.normalizeLocalItems(wlc.effectiveLocalItems()))) {
+					// 显式 items 档（无 mod、无反作弊）：客户端本地创建物品
+					if(wlc.itemManager != null) {
+						wlc.itemManager.giveHandlesLocallyIfMissing(new long[] { displayHandle });
+					}
+				}
+				else {
+					// 兜底（理论上 effectiveDisplayMode 已排除）：退回自动显示
+					wlc.registerCaptureDisplay(v, v.getTitle());
+				}
+				LOGGER.info("[capture] Registered virtual capture window (item mode): '{}' handle=0x{}",
+					v.getTitle(), Long.toHexString(displayHandle));
+			}
+			else {
+				// 无物品体系（LOCAL_DIRECT default）：保持既有自动显示行为
+				wlc.registerCaptureDisplay(v, v.getTitle());
+				LOGGER.info("[capture] Registered virtual capture display (local-direct mode): '{}' handle=0x{}",
+					v.getTitle(), Long.toHexString(displayHandle));
+			}
 		}
 		
 		/**
-		 * 拉取最新一帧并更新纹理（需在渲染线程调用）。
-		 * v1.6.6：native 为 consume-on-read —— 无新帧时返回空数组（length<8），
-		 * 直接返回、不重复上传同一帧；新帧整体传给 offset=8 的重载，避免
-		 * System.arraycopy 与逐像素转换。
+		 * v1.6.7：每帧调用（客户端 tick / 渲染线程）。
+		 * - touch 活动纹理，杜绝静止画面 30s 被清理；
+		 * - 零堆分配拉帧（portalCaptureFrameInto 写入复用直接缓冲，缓冲不足时按
+		 *   native 负返回值扩容重试，帧未消费不丢失）；
+		 * - 物品未放置时仅保留最新帧（不 GPU 上传）；显示存在且有新帧/纹理缺失/
+		 *   亮度变化才 updateTextureRGBADirect 上传真实时画面。
 		 */
-		public void tick() {
+		public synchronized void tick() {
 			if(!running) return;
 			WaylandCraft wlc = WaylandCraft.instance;
-			if(wlc == null || wlc.bridge == null || renderer == null || display == null || virtualWindow == null) return;
+			if(wlc == null || wlc.bridge == null || renderer == null || virtualWindow == null) return;
 			
+			// 静止画面/无新帧也刷新 lastUpdate（双保险：另有 protectTexture 豁免）
+			renderer.touch(displayHandle);
+			
+			WindowDisplay display = wlc.getDisplay(virtualWindow);
+			// 运行期因 give 自愈翻到 LOCAL_DIRECT（服务端物品不可用）时自动显示捕获窗
+			if(display == null && wlc.effectiveDisplayMode() == WindowDisplayMode.LOCAL_DIRECT) {
+				display = wlc.registerCaptureDisplay(virtualWindow, virtualWindow.getTitle());
+			}
+			
+			int fetch = fetchIntoFrameBuffer(wlc);
+			if(fetch == FETCH_LEGACY) {
+				pollLegacyFrame(wlc, display);
+				return;
+			}
+			if(!hasFrame) return;
+			// 捕获物品还在背包/未摆放：只保留缓冲里的最新帧，不上传 GPU
+			if(display == null) return;
+			
+			double brightness = WindowBrightness.current();
+			boolean brightnessChanged = Double.isNaN(lastUploadedBrightness)
+					|| Double.compare(lastUploadedBrightness, brightness) != 0;
+			boolean texturePresent = renderer.hasTexture(displayHandle);
+			if(!RemoteWindowRenderer.captureUploadNeeded(true, true, texturePresent, frameDirty, brightnessChanged)) {
+				return;
+			}
+			renderer.updateTextureRGBADirect(displayHandle, frameWidth, frameHeight, frameBuffer, 8);
+			if(renderer.hasTexture(displayHandle)) {
+				frameDirty = false;
+				lastUploadedBrightness = brightness;
+			}
+			// 尺寸变化时刷新显示几何（虚拟窗 geometry 已在 acceptFrame 更新）
+			display.updateGeometry();
+		}
+		
+		/** 确保直接帧缓冲存在且容量 >= needed；不足则分配新缓冲并释放旧缓冲。 */
+		private boolean ensureFrameBuffer(int needed) {
+			int target = Math.max(needed, INITIAL_FRAME_BUFFER_BYTES);
+			if(frameBuffer != null && frameBuffer.capacity() >= target) return true;
+			if(target <= 0 || (long) target > MAX_FRAME_BUFFER_BYTES) return false;
+			ByteBuffer grown;
+			try {
+				grown = MemoryUtil.memAlloc(target);
+			} catch(Throwable t) {
+				LOGGER.warn("[capture] Failed to allocate capture frame buffer ({} bytes): {}", target, t.toString());
+				return false;
+			}
+			grown.order(ByteOrder.LITTLE_ENDIAN);
+			if(frameBuffer != null) {
+				MemoryUtil.memFree(frameBuffer);
+			}
+			frameBuffer = grown;
+			return true;
+		}
+		
+		/**
+		 * v1.6.7：拉取新帧到复用直接缓冲。
+		 * @return FETCH_NEW / FETCH_NONE / FETCH_LEGACY
+		 */
+		private int fetchIntoFrameBuffer(WaylandCraft wlc) {
+			if(frameBuffer == null && !ensureFrameBuffer(INITIAL_FRAME_BUFFER_BYTES)) return FETCH_NONE;
+			while(true) {
+				int capacity = frameBuffer.capacity();
+				int result = wlc.bridge.portalCaptureFrameInto(MemoryUtil.memAddress(frameBuffer), capacity);
+				if(result == WaylandCraftBridge.CAPTURE_FRAME_INTO_UNAVAILABLE) {
+					return FETCH_LEGACY;
+				}
+				if(result == 0) return FETCH_NONE; // 无新帧
+				if(result < 0) {
+					long needed = -(long) result;
+					if(needed > MAX_FRAME_BUFFER_BYTES) {
+						warnFrameThrottled("capture frame too large ({} bytes > {})", needed, MAX_FRAME_BUFFER_BYTES);
+						return FETCH_NONE;
+					}
+					if(needed <= capacity) {
+						// 防御：负返回值应大于当前容量；否则避免死循环
+						warnFrameThrottled("capture frame into returned -{} with capacity {}", result, capacity);
+						return FETCH_NONE;
+					}
+					if(!ensureFrameBuffer((int) needed)) return FETCH_NONE;
+					continue; // 帧未消费：扩容后立即重试
+				}
+				if(result < 8) return FETCH_NONE;
+				int width = frameBuffer.getInt(0);
+				int height = frameBuffer.getInt(4);
+				if(!acceptFrame(width, height, result - 8)) return FETCH_NONE;
+				return FETCH_NEW;
+			}
+		}
+		
+		/** 校验并接受一帧（更新虚拟窗 geometry 与待上传状态；不触碰 GL）。 */
+		private boolean acceptFrame(int width, int height, int payloadBytes) {
+			if(width <= 0 || height <= 0 || width > 16384 || height > 16384) return false;
+			long pixelBytes = (long) width * (long) height * 4L;
+			if(pixelBytes <= 0L || pixelBytes > Integer.MAX_VALUE) return false;
+			if((long) payloadBytes < pixelBytes) return false;
+			if(frameBuffer == null || (long) frameBuffer.capacity() < 8L + pixelBytes) return false;
+			frameWidth = width;
+			frameHeight = height;
+			hasFrame = true;
+			frameDirty = true;
+			if(width != lastWidth || height != lastHeight) {
+				lastWidth = width;
+				lastHeight = height;
+				VirtualCaptureWindow v = virtualWindow;
+				if(v != null) v.setSize(width, height);
+			}
+			return true;
+		}
+		
+		/**
+		 * 旧 .so 兼容路径：native 无 portalCaptureFrameInto 时退回 byte[] 帧。
+		 * 旧路径为消费式且需要堆拷贝，故仅在显示存在时拉帧上传。
+		 */
+		private void pollLegacyFrame(WaylandCraft wlc, @Nullable WindowDisplay display) {
+			if(display == null) return; // 物品未放置：把帧留给 native 槽，等显示出现再取
+			if(!legacyWarned) {
+				legacyWarned = true;
+				LOGGER.warn("[capture] portalCaptureFrameInto unavailable; using legacy byte[] frame path");
+			}
 			byte[] frame = wlc.bridge.portalCaptureFrame();
-			if(frame == null || frame.length < 8) return; // 无新帧（consume-on-read）
-			
+			if(frame == null || frame.length < 8) return;
 			ByteBuffer buf = ByteBuffer.wrap(frame).order(ByteOrder.LITTLE_ENDIAN);
 			int width = buf.getInt();
 			int height = buf.getInt();
 			if(width <= 0 || height <= 0 || width > 16384 || height > 16384) return;
 			long pixelBytes = (long) width * (long) height * 4L;
 			if(pixelBytes <= 0L || frame.length - 8 < pixelBytes) return;
-			
 			renderer.updateTextureRGBA(displayHandle, width, height, frame, 8);
-			// 仅尺寸变化时更新虚拟窗 geometry / 显示几何（避免每帧无谓更新）
+			if(renderer.hasTexture(displayHandle)) {
+				frameDirty = false;
+				lastUploadedBrightness = WindowBrightness.current();
+			}
 			if(width != lastWidth || height != lastHeight) {
 				lastWidth = width;
 				lastHeight = height;
@@ -433,33 +651,79 @@ public class PipeWireCaptureManager {
 			}
 		}
 		
+		private void warnFrameThrottled(String pattern, Object... args) {
+			long now = System.currentTimeMillis();
+			if(now - lastFrameWarnMs < 2000) return;
+			lastFrameWarnMs = now;
+			LOGGER.warn("[capture] " + pattern, args);
+		}
+		
 		/**
-		 * 停止捕获并清理显示
+		 * 停止捕获并清理显示/物品有效性/纹理/直接缓冲。
+		 * 句柄从 aliveVirtualHandles 消失 → 服务端下一 tick 清理对应窗口物品。
 		 */
-		public void stop() {
+		public synchronized void stop() {
 			if(!running) return;
 			running = false;
 			
 			WaylandCraft wlc = WaylandCraft.instance;
+			VirtualCaptureWindow v = virtualWindow;
+			if(wlc != null && v != null) {
+				WindowDisplay d = wlc.getDisplay(v);
+				if(d != null) wlc.unregisterCaptureDisplay(d);
+			}
+			if(frameBuffer != null) {
+				try {
+					MemoryUtil.memFree(frameBuffer);
+				} catch(Throwable t) {
+					LOGGER.warn("[capture] Failed to free frame buffer: {}", t.toString());
+				}
+				frameBuffer = null;
+			}
 			if(renderer != null) {
-				renderer.destroyTexture(displayHandle);
+				renderer.unprotectTexture(displayHandle);
+				// 断线事件可能不在渲染线程：纹理/TextureManager 释放必须回到客户端线程
+				boolean onClientThread = false;
+				Minecraft mc = null;
+				try {
+					mc = Minecraft.getInstance();
+					onClientThread = mc != null && mc.isSameThread();
+				} catch(Throwable ignored) {
+					// 测试/无客户端环境：按当前线程直接释放
+				}
+				if(onClientThread) {
+					renderer.destroyTexture(displayHandle);
+				}
+				else if(mc != null) {
+					try {
+						mc.execute(() -> renderer.destroyTexture(displayHandle));
+					} catch(Throwable t) {
+						LOGGER.warn("[capture] Failed to schedule texture destroy on client thread: {}", t.toString());
+					}
+				}
 			}
-			if(virtualWindow != null) {
-				virtualWindow.markDead();
+			if(v != null) {
+				v.markDead();
 			}
-			if(wlc != null) {
-				if(wlc.bridge != null) {
+			if(wlc != null && wlc.bridge != null) {
+				try {
 					wlc.bridge.portalCaptureStop();
-				}
-				if(display != null) {
-					wlc.unregisterCaptureDisplay(display);
+				} catch(Throwable t) {
+					LOGGER.warn("[capture] portalCaptureStop failed: {}", t.toString());
 				}
 			}
+			hasFrame = false;
+			frameDirty = false;
 			LOGGER.info("Portal capture stopped");
 		}
 		
 		public boolean isRunning() {
 			return running;
+		}
+		
+		/** v1.6.7：当前虚拟捕获窗（会话未注册/已停止返回 null）。 */
+		public @Nullable VirtualCaptureWindow getVirtualWindow() {
+			return running ? virtualWindow : null;
 		}
 		
 		public long getNodeId() {

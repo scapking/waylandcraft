@@ -107,6 +107,9 @@ public class WaylandCraftCommand {
 				)
 				.then(ClientCommands.literal("capture")
 					.executes(WaylandCraftCommand::captureWindow)
+					.then(ClientCommands.literal("stop")
+						.executes(WaylandCraftCommand::captureStop)
+					)
 					.then(ClientCommands.literal("list")
 						.executes(WaylandCraftCommand::captureList)
 					)
@@ -161,9 +164,10 @@ public class WaylandCraftCommand {
 					)
 				)
 					.then(ClientCommands.literal("close")
+						.executes(WaylandCraftCommand::closeHoveredWindow)
 						.then(ClientCommands.argument("handle", StringArgumentType.word())
 							.executes(WaylandCraftCommand::closeWindow)
-							// 未收养窗口（宿主/capture 来路）需显式 force 才回退旧 pkill 模式杀
+							// force=强制终止进程树（非 force 默认优雅请求 xdg_toplevel.close）
 							.then(ClientCommands.literal("force")
 								.executes(WaylandCraftCommand::closeWindowForce)
 							)
@@ -670,7 +674,7 @@ public class WaylandCraftCommand {
 			"§e窗口§7  list [windows|apps|desktop] · hide/show <窗> · close <窗> · place <窗> · pos/move/rotate <窗>",
 			"§e画面§7  resize <窗> <宽> <高> · resolution [auto|<宽> <高>]（默认 1024x648）· screen [flat|curve [角度]]",
 			"§e画面§7  brightness [0.2-3.0] · childlayout [above|left|right|auto] · deband on|off",
-			"§e输入§7  launch <应用> · capture · ime info",
+			"§e输入§7  launch <应用> · capture [stop] · ime info",
 			"§e共享§7  share start|stop <窗|all> · share info <窗> · share grant <窗> <玩家> [权限] [时长]",
 			"§e布局§7  layout on|off|status|cube|sphere|init · template save|apply|list",
 			"§e其他§7  status · settings list|set · escpress [2-20] · help all",
@@ -690,15 +694,16 @@ public class WaylandCraftCommand {
 			" §e/wl launch <app>§7  — 启动应用§r",
 			" §e/wl give <handle>§7 — 把窗口变为物品放入背包§r",
 			" §e/wl take <handle>§7 — 从背包收回窗口物品§r",
-			" §e/wl capture§7      — 系统弹窗选窗口并捕获（GNOME 等桌面）§r",
+			" §e/wl capture§7      — 系统弹窗选窗口并捕获（GNOME 等桌面；物品模式捕获后获得物品，右键长按放置）§r",
 			" §e/wl capture list|monitor <名称>|area <x> <y> <w> <h>§7 — 列出显示器 / 直抓显示器或区域（仅 GNOME）§r",
+			" §e/wl capture stop§7 — 停止当前桌面捕获并清理虚拟窗口/捕获物品§r",
 			" §e/wl grab <handle>§7 — 抓取窗口，移动鼠标在世界中拖动§r",
 			" §e/wl place <handle> [距离1-6]§7 — 无物品摆位到玩家面前（默认 2 格；任何模式可用、绝不触碰背包；布局开启时布局优先，place 为临时偏移）§r",
 			" §e/wl show <handle|all>§7 — 在世界中显示窗口（all 一键全部）§r",
 			" §e/wl hide <handle|all>§7 — 从世界中隐藏窗口显示（all 一键全部）§r",
 			" §e/wl pin <handle>§7  — 钉住窗口（世界中保持显示，不受隐藏/最小化影响）§r",
 			" §e/wl unpin <handle>§7— 解除钉住§r",
-			" §e/wl close <handle> [force]§7— 终止应用进程树（force=旧 pkill 兜底）§r",
+			" §e/wl close [handle] [force]§7— 请求关闭窗口/停止捕获（无参=悬停或键盘绑定窗；force=强制终止进程树）§r",
 			" §e/wl resize <handle> <w> <h>§7 — 调整窗口分辨率（并作为该窗口全屏首选尺寸；不受全局分辨率限制）§r",
 			" §e/wl resolution [auto|<宽> <高>]§7 — 全局分辨率（默认 1024x648；auto=跟随 MC 窗口；显式 1–10000 持久化：作为新窗口默认尺寸，并立即应用到未单独 /wl resize 的既有窗口；/wl resize 设过尺寸的窗口全屏用自身首选尺寸、不受此限制）§r",
 			" §e/wl settings list|list all|set <key> <value>§7 — 查看（list 精简/list all 详细）/修改设置§r",
@@ -798,6 +803,12 @@ public class WaylandCraftCommand {
 		if(handle >= 0) {
 			WLCToplevel t = wlc.bridge.getToplevel(handle);
 			if(t != null) return t;
+			// v1.6.7：合成捕获句柄不是真实 toplevel——给出明确指引而非泛化 not found
+			if(wlc.isActiveVirtualCaptureHandle(handle)) {
+				source.sendError(Component.literal("§c✘ 这是桌面捕获虚拟窗句柄（无真实 toplevel）："
+						+ "请用捕获物品§e右键长按§c放置/§e/wl capture stop§c 停止；§e/wl close§c 与 §e/wl give§c 支持该句柄§r"));
+				return null;
+			}
 		}
 
 		// 1.2 实例别名（4 位随机如 k7xq，兼容旧格式 w1/w2 …，由 /wl list windows 获得，会话内唯一）
@@ -1139,14 +1150,21 @@ public class WaylandCraftCommand {
 		FabricClientCommandSource source = context.getSource();
 		String handleStr = StringArgumentType.getString(context, "handle");
 
-		WLCToplevel toplevel = findToplevelByHandle(source, handleStr);
-		if(toplevel == null) return 0;
-
 		WaylandCraft wlc = WaylandCraft.instance;
 		if(wlc == null || wlc.itemManager == null) {
 			source.sendError(Component.literal("§c✘ WaylandCraft not initialized§r"));
 			return 0;
 		}
+
+		// v1.6.7：活动虚拟捕获句柄（合成句柄）也可显式给物品
+		long parsed = parseWindowHandle(handleStr);
+		VirtualCaptureWindow capture = parsed >= 0 ? wlc.virtualCaptureForHandle(parsed) : null;
+		if(capture != null) {
+			return giveCaptureItem(source, wlc, capture);
+		}
+
+		WLCToplevel toplevel = findToplevelByHandle(source, handleStr);
+		if(toplevel == null) return 0;
 
 		// ⑩ 显示模式分流（判定收口在 LocalModePolicy，反作弊红线：客户端不写背包）。
 		// 旧文案在无 mod 服无条件宣称"窗口已直接显示在世界中"——那是假成功：
@@ -1181,6 +1199,38 @@ public class WaylandCraftCommand {
 		// （代理/反作弊服协商噪声、payload 被静默丢弃）时 5 秒无回包自动切本地直显。
 		wlc.armGiveVerification(toplevel.getHandle());
 		source.sendFeedback(Component.literal("§a✔ Gave window item: §f" + getWindowDisplayName(toplevel) + "§r"));
+		return 1;
+	}
+
+	/**
+	 * v1.6.7：/wl give <capture-handle> —— 捕获虚拟窗显式给物品/显示说明。
+	 * 与真实 toplevel 同款显示模式分流（LOCAL_DIRECT 说明显示/直达；items 档本地给；
+	 * 有 mod 走服务端 payload 并同步 alive 句柄）。
+	 */
+	private static int giveCaptureItem(FabricClientCommandSource source, WaylandCraft wlc, VirtualCaptureWindow capture) {
+		long handle = capture.getHandle();
+		String displayName = dev.evvie.waylandcraft.item.WindowItemManager.formatCaptureItemName(capture.getTitle());
+		WindowDisplayMode mode = wlc.effectiveDisplayMode();
+		if(mode == WindowDisplayMode.LOCAL_DIRECT) {
+			boolean shown = wlc.hasDisplayFor(capture);
+			if(!shown) shown = wlc.registerCaptureDisplay(capture, capture.getTitle()) != null;
+			source.sendFeedback(Component.literal((shown ? "§e○ 本地直显模式：捕获窗已在世界中显示: §f" : "§e○ 本地直显模式：捕获窗已存在: §f")
+					+ displayName + "§7（不在眼前可用 §e/wl place " + shortHex(handle) + "§7 摆位）§r"));
+			return 1;
+		}
+		if(!wlc.serverHasMod) {
+			boolean ok = wlc.itemManager.giveHandleLocally(handle);
+			source.sendFeedback(Component.literal((ok ? "§a✔ [items 档] 客户端捕获物品已放入背包: §f" : "§c✘ [items 档] 背包已满，无法放入: §f")
+					+ displayName + "§r"));
+			if(ok) {
+				source.sendFeedback(Component.literal(" §7手持右键长按放置；服务端背包回同步后会自动补回§r"));
+			}
+			return ok ? 1 : 0;
+		}
+		wlc.itemManager.syncToplevels();
+		wlc.itemManager.giveHandle(handle);
+		wlc.armGiveVerification(handle);
+		source.sendFeedback(Component.literal("§a✔ Gave capture item: §f" + displayName + "§r"));
 		return 1;
 	}
 
@@ -2270,10 +2320,41 @@ public class WaylandCraftCommand {
 		wlc.captureManager.startCaptureSpec("portal",
 			session -> {
 				session.registerToplevel("Portal Capture");
-				source.sendFeedback(Component.literal("§a✔ 捕获已启动（Portal 窗口）§r"));
+				sendCaptureStartedFeedback(source, wlc, "Portal Capture");
 			},
 			error -> source.sendError(Component.literal("§c✘ 捕获失败: " + error + "§r")));
 		return 1;
+	}
+
+	/**
+	 * v1.6.7：/wl capture stop —— 停止活动捕获（含等待 portal 弹窗的 pending start），
+	 * 清理虚拟捕获窗显示/纹理/合成句柄（服务端下一 tick 清理对应物品）。
+	 */
+	private static int captureStop(CommandContext<FabricClientCommandSource> context) {
+		FabricClientCommandSource source = context.getSource();
+		WaylandCraft wlc = WaylandCraft.instance;
+		if (wlc == null || wlc.bridge == null || wlc.captureManager == null) {
+			source.sendError(Component.literal("§c✘ WaylandCraft not initialized§r"));
+			return 0;
+		}
+		boolean active = wlc.captureManager.isCapturing() || wlc.captureManager.hasPendingStart();
+		wlc.captureManager.stopCapture();
+		if (active) {
+			source.sendFeedback(Component.literal("§a✔ 已停止桌面捕获并清理捕获窗口/物品§r"));
+			return 1;
+		}
+		source.sendFeedback(Component.literal("§7当前没有进行中的桌面捕获§r"));
+		return 0;
+	}
+
+	/** v1.6.7：捕获启动回执——物品模式提示右键长按放置捕获物品。 */
+	private static void sendCaptureStartedFeedback(FabricClientCommandSource source, WaylandCraft wlc, String title) {
+		if (wlc.effectiveDisplayMode() == WindowDisplayMode.ITEM) {
+			source.sendFeedback(Component.literal("§a✔ 捕获已启动（" + title
+					+ "）——已发放捕获物品，§e右键长按§a放置到世界 §7(§e/wl capture stop§7 停止)§r"));
+		} else {
+			source.sendFeedback(Component.literal("§a✔ 捕获已启动（" + title + "）§r"));
+		}
 	}
 
 	/**
@@ -2302,7 +2383,7 @@ public class WaylandCraftCommand {
 				source.sendFeedback(Component.literal("§e[" + (i + 1) + "] §f" + parts[0] + "§7" + size + "§r"));
 			}
 		}
-		source.sendFeedback(Component.literal(" §7/wl capture§7 弹窗选窗口 | §e/wl capture monitor <名称>§7 | §e/wl capture area <x> <y> <w> <h>§r"));
+		source.sendFeedback(Component.literal(" §7/wl capture§7 弹窗选窗口 | §e/wl capture monitor <名称>§7 | §e/wl capture area <x> <y> <w> <h>§7 | §e/wl capture stop§r"));
 		return Math.max(monitors.size(), 1);
 	}
 
@@ -2365,7 +2446,7 @@ public class WaylandCraftCommand {
 		wlc.captureManager.startCaptureSpec(spec,
 			session -> {
 				session.registerToplevel(displayTitle);
-				source.sendFeedback(Component.literal("§a✔ 捕获已启动（" + displayTitle + "）§r"));
+				sendCaptureStartedFeedback(source, wlc, displayTitle);
 			},
 			error -> source.sendError(Component.literal("§c✘ 捕获失败: " + error + "§r")));
 	}
@@ -2421,6 +2502,21 @@ public class WaylandCraftCommand {
 		return found ? 1 : 0;
 	}
 
+	private static int closeHoveredWindow(CommandContext<FabricClientCommandSource> context) {
+		FabricClientCommandSource source = context.getSource();
+		WaylandCraft wlc = WaylandCraft.instance;
+		if(wlc == null || wlc.bridge == null) {
+			source.sendError(Component.literal("§c✘ WaylandCraft not initialized§r"));
+			return 0;
+		}
+		if(wlc.closeHoveredOrBoundWindow()) {
+			source.sendFeedback(Component.literal("§a✔ 已请求关闭当前窗口/捕获§r"));
+			return 1;
+		}
+		source.sendError(Component.literal("§c✘ 当前没有悬停或键盘绑定的窗口可关闭§r"));
+		return 0;
+	}
+
 	private static int closeWindow(CommandContext<FabricClientCommandSource> context) {
 		return closeWindowImpl(context, false);
 	}
@@ -2430,21 +2526,15 @@ public class WaylandCraftCommand {
 	}
 
 	/**
-	 * 终止窗口背后的应用进程。
-	 *
-	 * <p>旧实现是 {@code pkill -f <appID>} 模式杀：既会误伤宿主桌面的同名应用，
-	 * 又杀不干净（helper 进程存活导致下次 launch 交接给半死实例）——CLI 重构已知债。
-	 * 现在优先走收养登记：toplevel 凭据 PID（native 从客户端 socket 取得）映射到
-	 * 本会话 spawn 的进程树（精确 PID，或同 PGID 组归属），SIGTERM→限时→SIGKILL。
-	 * 未收养的窗口（宿主/capture 来路）默认拒绝模式杀，只有显式 force 才回退旧
-	 * pkill 兜底——误杀宿主应用的口子就此收紧。
+	 * v1.6.7 统一关闭语义：
+	 *  - 非 force（默认）：优雅关闭——虚拟捕获句柄停止捕获并清理；真实 toplevel
+	 *    经 native 发送 xdg_toplevel.close（应用可保存/拒绝）。
+	 *  - force：沿用强制语义——收养进程树 SIGKILL / 未收养窗口 pkill -f 兜底。
+	 *  - 无参 /wl close：关闭当前悬停或键盘绑定的窗口（WaylandCraft.closeHoveredOrBoundWindow）。
 	 */
 	private static int closeWindowImpl(CommandContext<FabricClientCommandSource> context, boolean force) {
 		FabricClientCommandSource source = context.getSource();
 		String handleStr = StringArgumentType.getString(context, "handle");
-
-		WLCToplevel toplevel = findToplevelByHandle(source, handleStr);
-		if(toplevel == null) return 0;
 
 		WaylandCraft wlc = WaylandCraft.instance;
 		if(wlc == null) {
@@ -2452,21 +2542,34 @@ public class WaylandCraftCommand {
 			return 0;
 		}
 
-		String displayName = getWindowDisplayName(toplevel);
-
-		// ① 收养树精确终止（本会话 launch 的应用走这条；X11 via satellite 的窗口
-		//    凭据 PID 不是收养进程，AppLifecycle.adoptedForToplevel 内按 appId 兜底）
-		dev.evvie.waylandcraft.appsession.AppLifecycleLogic.Adopted adopted =
-				wlc.appLifecycle.adoptedForToplevel(toplevel.pid, toplevel.appID);
-		if(adopted != null && wlc.bridge != null && wlc.bridge.killAdopted(adopted.pid(), force)) {
-			source.sendFeedback(Component.literal("§a✔ Closed: §f" + displayName
-					+ " §7(收养进程树 pid=" + adopted.pid() + " pgid=" + adopted.pgid()
-					+ (force ? " · SIGKILL" : " · SIGTERM→限时→SIGKILL") + ")§r"));
+		// v1.6.7：活动虚拟捕获合成句柄 → 停止捕获（无应用进程可杀，force 同语义）
+		long parsed = parseWindowHandle(handleStr);
+		VirtualCaptureWindow capture = parsed >= 0 ? wlc.virtualCaptureForHandle(parsed) : null;
+		if(capture != null) {
+			if(wlc.captureManager != null) wlc.captureManager.stopCapture();
+			source.sendFeedback(Component.literal("§a✔ 已停止桌面捕获: §f" + capture.getTitle()
+					+ "§r §7(虚拟捕获窗口已清理，对应物品由服务端下一 tick 回收)§r"));
 			return 1;
 		}
 
-		// ② 未收养 / PID 未知：force 显式兜底（旧 pkill -f 语义，保留但不默认）
+		WLCToplevel toplevel = findToplevelByHandle(source, handleStr);
+		if(toplevel == null) return 0;
+
+		String displayName = getWindowDisplayName(toplevel);
+
 		if(force) {
+			// ① 收养树精确终止（本会话 launch 的应用走这条；X11 via satellite 的窗口
+			//    凭据 PID 不是收养进程，AppLifecycle.adoptedForToplevel 内按 appId 兜底）
+			dev.evvie.waylandcraft.appsession.AppLifecycleLogic.Adopted adopted =
+					wlc.appLifecycle.adoptedForToplevel(toplevel.pid, toplevel.appID);
+			if(adopted != null && wlc.bridge != null && wlc.bridge.killAdopted(adopted.pid(), true)) {
+				source.sendFeedback(Component.literal("§a✔ Closed: §f" + displayName
+						+ " §7(收养进程树 pid=" + adopted.pid() + " pgid=" + adopted.pgid()
+						+ " · SIGKILL)§r"));
+				return 1;
+			}
+
+			// ② 未收养 / PID 未知：force 显式兜底（旧 pkill -f 语义，保留但不默认）
 			if(toplevel.appID == null || toplevel.appID.isEmpty()) {
 				source.sendError(Component.literal("§c✘ No app ID available for force close§r"));
 				return 0;
@@ -2483,9 +2586,15 @@ public class WaylandCraftCommand {
 			}
 		}
 
-		source.sendError(Component.literal("§c✘ 该窗口未由本会话 spawn（宿主/capture 来路或 PID 不可得），"
-				+ "不做模式误杀；确认可接受误伤风险后用 §e/wl close " + handleStr + " force§r"));
-		return 0;
+		// 非 force：优雅关闭请求（xdg_toplevel.close）
+		if(wlc.bridge == null) {
+			source.sendError(Component.literal("§c✘ WaylandCraft not initialized§r"));
+			return 0;
+		}
+		wlc.bridge.closeToplevel(toplevel);
+		source.sendFeedback(Component.literal("§a✔ 已请求关闭: §f" + displayName
+				+ "§r §7(xdg_toplevel.close；强制终止进程树用 §e/wl close " + handleStr + " force§7)§r"));
+		return 1;
 	}
 
 	private static int resizeWindow(CommandContext<FabricClientCommandSource> context) {

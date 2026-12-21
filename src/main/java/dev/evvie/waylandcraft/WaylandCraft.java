@@ -557,14 +557,22 @@ public class WaylandCraft implements ClientModInitializer {
 			WLCToplevel[] giveTargets = ChildWindowPolicy.filterItemGiveTargets(
 					java.util.Arrays.asList(mappedToplevelsThisTick()),
 					WLCToplevel::getHandle, autoChildHandles).toArray(WLCToplevel[]::new);
-			if(serverHasMod) {
-				// 标准档：payload 仅在服务端真有 mod 时发送（反作弊红线：客户端零背包写入）
-				itemManager.giveItemsIfMissing(giveTargets);
-			}
-			else {
-				// 显式 items 档（无 mod、无反作弊的可信服）：客户端自维护物品，
-				// 服务端每次背包回同步后由本循环补回——风险与语义见 LocalModePolicy。
-				itemManager.giveItemsLocallyIfMissing(giveTargets);
+			// v1.6.7：活动虚拟捕获窗句柄并入同一 give payload（服务端 10 tick 冷却下
+			// 拆成两个包会导致后发者饿死；合并后捕获物品与普通窗口物品一起幂等补发）
+			long[] virtualHandles = captureManager != null ? captureManager.aliveVirtualHandles() : new long[0];
+			long[] giveHandles = new long[giveTargets.length + virtualHandles.length];
+			for(int i = 0; i < giveTargets.length; i++) giveHandles[i] = giveTargets[i].getHandle();
+			System.arraycopy(virtualHandles, 0, giveHandles, giveTargets.length, virtualHandles.length);
+			if(giveHandles.length > 0) {
+				if(serverHasMod) {
+					// 标准档：payload 仅在服务端真有 mod 时发送（反作弊红线：客户端零背包写入）
+					itemManager.giveHandlesIfMissing(giveHandles);
+				}
+				else {
+					// 显式 items 档（无 mod、无反作弊的可信服）：客户端自维护物品，
+					// 服务端每次背包回同步后由本循环补回——风险与语义见 LocalModePolicy。
+					itemManager.giveHandlesLocallyIfMissing(giveHandles);
+				}
 			}
 		}
 		else {
@@ -608,16 +616,28 @@ public class WaylandCraft implements ClientModInitializer {
 		ItemStack useItem;
 		if((useItem = getPlayerUseWindowItem()) != null) {
 			WLCToplevel toplevel = getToplevel(useItem);
-			
+			WindowDisplay display = null;
 			if(toplevel != null) {
-				WindowDisplay display = getOrCreateDisplay(toplevel);
+				display = getOrCreateDisplay(toplevel);
+			}
+			else {
+				// v1.6.7：捕获物品绑定合成虚拟句柄——右键长按才创建显示并摆位
+				VirtualCaptureWindow capture = getVirtualCapture(useItem);
+				if(capture != null) {
+					display = getOrCreateCaptureDisplay(capture);
+				}
+			}
+			
+			if(display != null) {
 				if(!playerWasUsingWindowItem) {
 					display.anchorDistance = 2.0;
 				}
 				
 				display.doGrabMove(camera.position(), new Vec3(camera.forwardVector()), new Vec3(camera.upVector()), camera.yRot());
 				
-				WaylandCraft.instance.bridge.focusSurface(toplevel);
+				if(toplevel != null) {
+					WaylandCraft.instance.bridge.focusSurface(toplevel);
+				}
 			}
 		}
 		playerWasUsingWindowItem = useItem != null;
@@ -1456,6 +1476,15 @@ public class WaylandCraft implements ClientModInitializer {
 		dev.evvie.waylandcraft.utils.ShutdownTrace.stage(10, "onClientDisconnect 进入 listener="
 				+ (listener == null ? "null" : listener.getClass().getSimpleName())
 				+ " displays=" + displays.size());
+		// v1.6.7：断线先干净停止活动桌面捕获（新建捕获会话/显示/纹理/虚拟句柄
+		// 一并回收），否则会话/helper 在断线后继续挂起，重连留下坏捕获与幽灵窗口。
+		if(captureManager != null) {
+			try {
+				captureManager.stopCapture();
+			} catch(Throwable t) {
+				WaylandCraftCommon.LOGGER.warn("[capture] stopCapture on disconnect failed: {}", t.toString());
+			}
+		}
 		// ⑩ 摆位记忆落盘必须在 displays.clear() 之前（位置数据就存在 display 上）
 		saveAllLocalPlacements();
 		displays.clear();
@@ -1506,6 +1535,32 @@ public class WaylandCraft implements ClientModInitializer {
 		
 		return WaylandCraft.instance.bridge.getToplevel(data.handle());
 	}
+
+	/**
+	 * v1.6.7：物品绑定的活动虚拟捕获窗（Portal/PipeWire 捕获；真实窗口物品/会话停止返回 null）。
+	 * 与 {@link #getToplevel(ItemStack)} 句柄空间互斥。
+	 */
+	@Nullable
+	public static VirtualCaptureWindow getVirtualCapture(ItemStack item) {
+		if(item == null) return null;
+		WaylandCraft wlc = WaylandCraft.instance;
+		if(wlc == null) return null;
+		WindowHandle data = item.get(WindowItem.WINDOW_HANDLE);
+		if(data == null) return null;
+		LocalPlayer player = Minecraft.getInstance().player;
+		if(player == null || !data.matchesPlayer(player)) return null;
+		return wlc.virtualCaptureForHandle(data.handle());
+	}
+
+	/** v1.6.7：按合成句柄解析活动虚拟捕获窗（非捕获句柄/会话已停返回 null）。 */
+	public @Nullable VirtualCaptureWindow virtualCaptureForHandle(long handle) {
+		return captureManager != null ? captureManager.virtualWindowForHandle(handle) : null;
+	}
+
+	/** v1.6.7：该句柄是否为活动虚拟捕获窗（服务端物品/关闭命令按此识别捕获句柄）。 */
+	public boolean isActiveVirtualCaptureHandle(long handle) {
+		return virtualCaptureForHandle(handle) != null;
+	}
 	
 	private void addWindowItemTooltip(ItemStack itemStack, TooltipContext ctx, TooltipFlag flag, List<Component> list) {
 		WindowHandle handle = itemStack.get(WindowItem.WINDOW_HANDLE);
@@ -1528,7 +1583,24 @@ public class WaylandCraft implements ClientModInitializer {
 	private int lastDefaultWindowHeight = -1;
 
 	/**
-	 * v1.6.6：portal/PipeWire 捕获虚拟窗口注册为正式本地世界窗口。
+	 * v1.6.7：仅创建虚拟捕获 WindowDisplay（不自动摆位、不立即入布局）。
+	 * 捕获物品被玩家右键长按时由 updateWorld 物品使用路径调用，随后
+	 * doGrabMove 摆到面前、layoutManager.tick 按普通物品窗同样规则入槽。
+	 */
+	public @Nullable WindowDisplay getOrCreateCaptureDisplay(@Nullable VirtualCaptureWindow v) {
+		if(v == null || !v.isAlive()) return null;
+		WindowDisplay existing = getDisplay(v);
+		if(existing != null) return existing;
+		WindowDisplay d = new WindowDisplay(v);
+		displays.add(d);
+		WaylandCraftCommon.LOGGER.info("[capture] Created virtual capture display '{}' handle=0x{}",
+			v.getTitle(), Long.toHexString(v.getHandle()));
+		return d;
+	}
+
+	/**
+	 * v1.6.6/1.6.7：portal/PipeWire 捕获虚拟窗口注册为正式本地世界窗口
+	 * （LOCAL_DIRECT 无物品体系兜底 / 首次自动显示路径）。
 	 * 布局开启/初始化/自动加入时摆到布局中心（下一帧 layoutManager.tick 精排入槽，
 	 * 与其它窗口/物品窗同一路径，不再飘在镜头前）；否则镜头前 2.0 格锚定。
 	 */
@@ -1536,8 +1608,8 @@ public class WaylandCraft implements ClientModInitializer {
 		if(v == null) return null;
 		WindowDisplay existing = getDisplay(v);
 		if(existing != null) return existing;
-		WindowDisplay d = new WindowDisplay(v);
-		displays.add(d);
+		WindowDisplay d = getOrCreateCaptureDisplay(v);
+		if(d == null) return null;
 		boolean layoutActive = layoutManager != null && layoutManager.isEnabled() && layoutManager.isInitialized()
 				&& (settings == null || settings.getLayoutAutoJoin());
 		if(layoutActive) {
@@ -1555,6 +1627,46 @@ public class WaylandCraft implements ClientModInitializer {
 		WaylandCraftCommon.LOGGER.info("[capture] Registered virtual world display '{}' handle=0x{} layout={}",
 			title != null ? title : v.getTitle(), Long.toHexString(v.getHandle()), layoutActive);
 		return d;
+	}
+
+	/**
+	 * v1.6.7：统一关闭入口（命令/UI/按键共用）。
+	 * 虚拟捕获窗 → 停止捕获并清理显示/虚拟句柄/纹理（服务端下 tick 清物品）；
+	 * 真实 toplevel → 请求合成器发送 xdg_toplevel.close（优雅关闭）。
+	 */
+	public boolean closeWindowDisplay(@Nullable WindowDisplay d) {
+		if(d == null) return false;
+		if(d.isVirtualCapture()) {
+			if(captureManager != null) {
+				captureManager.stopCapture();
+				return true;
+			}
+			return false;
+		}
+		if(d.window instanceof WLCToplevel toplevel && bridge != null) {
+			bridge.closeToplevel(toplevel);
+			return true;
+		}
+		return false;
+	}
+
+	/** v1.6.7：关闭当前悬停的窗口，否则关闭键盘绑定（最近聚焦）的窗口。 */
+	public boolean closeHoveredOrBoundWindow() {
+		WindowDisplay target = null;
+		if(hoveredDisplay != null && hoveredDisplay.dist >= 0) {
+			target = hoveredDisplay.target;
+		}
+		if(target == null && keyboardCaptureMode != KeyboardCaptureMode.NONE) {
+			if(lastFocusedToplevel != null) {
+				target = getDisplay(lastFocusedToplevel);
+			}
+			if(target == null && bridge != null) {
+				WLCToplevel recent = bridge.getMostRecentFocus();
+				if(recent != null) target = getDisplay(recent);
+			}
+		}
+		if(target == null) return false;
+		return closeWindowDisplay(target);
 	}
 
 	/** v1.6.6：注销虚拟捕获显示（会话停止/资源回收）：移出 displays + 布局/悬停引用清理。 */
@@ -2381,12 +2493,14 @@ public class WaylandCraft implements ClientModInitializer {
 		ItemStack useItem = getPlayerUseWindowItem();
 		if(useItem != null) {
 			WLCToplevel toplevel = getToplevel(useItem);
-			if(toplevel != null) {
-				WindowDisplay display = getDisplay(toplevel);
-				if(display != null) {
-					display.adjustAnchorDistance(scrollY);
-					return true;
-				}
+			WindowDisplay display = toplevel != null ? getDisplay(toplevel) : null;
+			if(display == null) {
+				VirtualCaptureWindow capture = getVirtualCapture(useItem);
+				if(capture != null) display = getDisplay(capture);
+			}
+			if(display != null) {
+				display.adjustAnchorDistance(scrollY);
+				return true;
 			}
 		}
 

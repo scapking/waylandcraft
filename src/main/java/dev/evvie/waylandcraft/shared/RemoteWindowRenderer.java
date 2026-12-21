@@ -2,9 +2,11 @@ package dev.evvie.waylandcraft.shared;
 
 import java.awt.image.BufferedImage;
 import java.io.ByteArrayInputStream;
+import java.nio.ByteBuffer;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -66,6 +68,15 @@ public class RemoteWindowRenderer {
 	private static final Logger LOGGER = LoggerFactory.getLogger("waylandcraft-remote-renderer");
 	
 	private final Map<Long, TextureEntry> textureCache = new ConcurrentHashMap<>();
+	
+	/**
+	 * v1.6.7：受保护的活动纹理句柄（Portal/PipeWire 捕获会话存活期间）。
+	 * cleanupOldTextures 绝不逐出这些句柄——捕获画面静止（无新帧）时 lastUpdate
+	 * 不变，旧逻辑 30s 后误删纹理 → 虚拟窗变 invisible，直到下一个事件产生新帧
+	 * 才重建（用户"窗口不见，动一下才出现"根因）。另由 CaptureSession 每 tick
+	 * 调 {@link #touch(long)} 刷新 lastUpdate，双保险。
+	 */
+	private final Set<Long> protectedTextures = ConcurrentHashMap.newKeySet();
 	
 	private static final int MAX_CACHED_TEXTURES = 50;
 	private static final int CLEANUP_INTERVAL = 600;
@@ -654,6 +665,138 @@ public class RemoteWindowRenderer {
 		}
 	}
 
+	/**
+	 * v1.6.7（Portal 捕获零拷贝快路径）：从直接 ByteBuffer 上传 RGBA 帧到纹理。
+	 * 源缓冲由 CaptureSession 持有并复用（native portalCaptureFrameInto 直接写入，
+	 * 帧头 8 字节在 offset 处跳过），不产生 4.2MB/帧的 Java 堆 byte[] 垃圾。
+	 * 亮度 = 1.0 时单次 memCopy（源布局 [R,G,B,A] 与 NativeImage 一致）；
+	 * 亮度 ≠1 走 LUT 路径。只保留原生纹理，不保留源缓冲引用（调用方会话负责生命周期）。
+	 */
+	public void updateTextureRGBADirect(long windowHandle, int width, int height, ByteBuffer direct) {
+		updateTextureRGBADirect(windowHandle, width, height, direct, 0);
+	}
+
+	public void updateTextureRGBADirect(long windowHandle, int width, int height, ByteBuffer direct, int offset) {
+		if(direct == null || !direct.isDirect()) return;
+		if(!directRgbaFits(width, height, offset, direct.capacity())) {
+			LOGGER.warn("Direct RGBA buffer too small: cap {} offset {} for {}x{}",
+				direct == null ? 0 : direct.capacity(), offset, width, height);
+			return;
+		}
+		long pixelBytesLong = (long) width * (long) height * 4L;
+		int pixelBytes = (int) pixelBytesLong;
+		
+		TextureEntry entry = textureCache.get(windowHandle);
+		if(entry == null || entry.width != width || entry.height != height) {
+			destroyTexture(windowHandle);
+			entry = createTexture(windowHandle, width, height);
+			if(entry == null) return;
+		}
+		double brightness = WindowBrightness.current();
+		
+		try {
+			NativeImage nativeImage = entry.texture.getPixels();
+			if(nativeImage == null || nativeImage.isClosed()) {
+				destroyTexture(windowHandle);
+				entry = createTexture(windowHandle, width, height);
+				if(entry == null) return;
+				nativeImage = entry.texture.getPixels();
+				if(nativeImage == null) return;
+			}
+			
+			long ptr = nativeImage.getPointer();
+			if(ptr == 0L) {
+				LOGGER.warn("NativeImage pointer is null for window 0x{}", Long.toHexString(windowHandle));
+				return;
+			}
+			
+			if(brightness == WindowBrightness.DEFAULT) {
+				// 恒等亮度：直接源缓冲基址 + offset（帧头之后）一次原生 memcpy
+				MemoryUtil.memCopy(MemoryUtil.memAddress(direct, offset), ptr, (long) pixelBytes);
+			}
+			else {
+				writeRgbaDirectToNative(ptr, direct, offset, width * height, WindowBrightness.brightnessLut(brightness));
+			}
+			
+			entry.texture.upload();
+			entry.lastUpdate = System.currentTimeMillis();
+			entry.appliedBrightness = brightness;
+			// 源缓冲是会话复用的直接内存：不 retain；清掉可能残留的旧堆源帧。
+			releaseSource(entry);
+		} catch(Exception e) {
+			LOGGER.error("Failed to update direct RGBA texture for window 0x{}", Long.toHexString(windowHandle), e);
+		}
+	}
+
+	/** 纯函数（可单测）：直接 RGBA 缓冲范围合法性（非溢出）。 */
+	static boolean directRgbaFits(int width, int height, int offset, int capacity) {
+		if(width <= 0 || height <= 0 || offset < 0 || capacity < 0) return false;
+		long pixels = (long) width * (long) height;
+		if(pixels <= 0L || pixels > Integer.MAX_VALUE / 4) return false;
+		long pixelBytes = pixels * 4L;
+		if(offset > capacity) return false;
+		return pixelBytes <= (long) capacity - (long) offset;
+	}
+
+	/**
+	 * v1.6.7 纯函数（可单测）：捕获帧是否需要上传纹理。
+	 * 只在「已有帧 + 已放置显示 +（帧脏 / 纹理缺失 / 亮度变化）」时上传；
+	 * 物品未放置或画面静止无新帧时跳过 GPU 上传（避免无效带宽）。
+	 */
+	public static boolean captureUploadNeeded(boolean hasFrame, boolean displayPresent, boolean texturePresent,
+			boolean frameDirty, boolean brightnessChanged) {
+		if(!hasFrame || !displayPresent) return false;
+		return frameDirty || !texturePresent || brightnessChanged;
+	}
+
+	/** 直接缓冲 RGBA（[R,G,B,A]）按亮度 LUT 写入 NativeImage 原生内存（单次 memCopy）。 */
+	private static void writeRgbaDirectToNative(long ptr, ByteBuffer direct, int sourceOffset, int pixelCount, int[] lut) {
+		int pixelBytes = pixelCount * 4;
+		try {
+			if(rgbaBulkScratch == null || rgbaBulkScratch.capacity() < pixelBytes) {
+				if(rgbaBulkScratch != null) {
+					MemoryUtil.memFree(rgbaBulkScratch);
+					rgbaBulkScratch = null;
+				}
+				rgbaBulkScratch = MemoryUtil.memAlloc(pixelBytes);
+			}
+			ByteBuffer out = rgbaBulkScratch;
+			long srcBase = MemoryUtil.memAddress(direct, sourceOffset);
+			long outBase = MemoryUtil.memAddress(out, 0);
+			int base = 0;
+			for(int i = 0; i < pixelCount; i++) {
+				int r = lut[Byte.toUnsignedInt(MemoryUtil.memGetByte(srcBase + base))];
+				int g = lut[Byte.toUnsignedInt(MemoryUtil.memGetByte(srcBase + base + 1))];
+				int b = lut[Byte.toUnsignedInt(MemoryUtil.memGetByte(srcBase + base + 2))];
+				int a = Byte.toUnsignedInt(MemoryUtil.memGetByte(srcBase + base + 3));
+				long o = outBase + i * 4L;
+				MemoryUtil.memPutByte(o, (byte) r);
+				MemoryUtil.memPutByte(o + 1, (byte) g);
+				MemoryUtil.memPutByte(o + 2, (byte) b);
+				MemoryUtil.memPutByte(o + 3, (byte) a);
+				base += 4;
+			}
+			MemoryUtil.memCopy(outBase, ptr, (long) pixelBytes);
+		} catch(OutOfMemoryError e) {
+			// scratch 分配失败：直接逐像素写目标（慢但可用）
+			long srcBase = MemoryUtil.memAddress(direct, sourceOffset);
+			long dst = ptr;
+			int base = 0;
+			for(int i = 0; i < pixelCount; i++) {
+				int r = lut[Byte.toUnsignedInt(MemoryUtil.memGetByte(srcBase + base))];
+				int g = lut[Byte.toUnsignedInt(MemoryUtil.memGetByte(srcBase + base + 1))];
+				int b = lut[Byte.toUnsignedInt(MemoryUtil.memGetByte(srcBase + base + 2))];
+				int a = Byte.toUnsignedInt(MemoryUtil.memGetByte(srcBase + base + 3));
+				MemoryUtil.memPutByte(dst, (byte) r);
+				MemoryUtil.memPutByte(dst + 1, (byte) g);
+				MemoryUtil.memPutByte(dst + 2, (byte) b);
+				MemoryUtil.memPutByte(dst + 3, (byte) a);
+				dst += 4;
+				base += 4;
+			}
+		}
+	}
+
 	/** v1.6.6 批量 RGBA 拷贝 scratch（仅渲染线程触碰，无同步）。 */
 	private static java.nio.ByteBuffer rgbaBulkScratch;
 
@@ -983,6 +1126,25 @@ public class RemoteWindowRenderer {
 	public boolean hasTexture(long windowHandle) {
 		return textureCache.containsKey(windowHandle);
 	}
+
+	/**
+	 * v1.6.7：标记活动捕获纹理受保护（cleanupOldTextures 永不逐出）。
+	 * 会话结束时必须调用 {@link #unprotectTexture(long)}。
+	 */
+	public void protectTexture(long windowHandle) {
+		protectedTextures.add(windowHandle);
+	}
+
+	/** 解除活动捕获纹理保护（会话停止后再显式 destroyTexture）。 */
+	public void unprotectTexture(long windowHandle) {
+		protectedTextures.remove(windowHandle);
+	}
+
+	/** 刷新纹理最后活动时间（活动捕获会话每 tick 调用；无纹理时 no-op）。 */
+	public void touch(long windowHandle) {
+		TextureEntry entry = textureCache.get(windowHandle);
+		if(entry != null) entry.lastUpdate = System.currentTimeMillis();
+	}
 	
 	public int[] getTextureDimensions(long windowHandle) {
 		TextureEntry entry = textureCache.get(windowHandle);
@@ -1025,6 +1187,8 @@ public class RemoteWindowRenderer {
 		}
 		
 		textureCache.entrySet().removeIf(entry -> {
+			// v1.6.7：活动捕获会话的纹理豁免（静止画面无新帧不等于窗口消亡）
+			if(protectedTextures.contains(entry.getKey())) return false;
 			if(now - entry.getValue().lastUpdate > threshold) {
 				releaseSource(entry.getValue());
 				TextureManager textureManager = Minecraft.getInstance().getTextureManager();
@@ -1128,6 +1292,7 @@ public class RemoteWindowRenderer {
 			textureManager.release(entry.location);
 		});
 		textureCache.clear();
+		protectedTextures.clear();
 		retainedSourceBytes = 0L;
 		ShutdownTrace.stage(41, "RemoteWindowRenderer 纹理释放 x" + n + "（渲染线程）");
 		LOGGER.info("RemoteWindowRenderer textures released ({})", n);
@@ -1205,7 +1370,7 @@ public class RemoteWindowRenderer {
 		final Identifier location;
 		final int width;
 		final int height;
-		long lastUpdate;
+		volatile long lastUpdate;
 		/** v1.6.4 任务2：上帧上传时实际使用的窗口亮度（用于 /wl brightness 变更检测）。 */
 		double appliedBrightness = WindowBrightness.DEFAULT;
 		/** 最近一帧源像素（ARGB int[] 或 RGBA byte[]，二者其一），用于亮度变更即时重传。 */
