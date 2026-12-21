@@ -37,9 +37,10 @@ class WaylandCraftCommandChildLayoutTest {
 	}
 
 	@Test
-	@DisplayName("合法形态可执行：无参查看 / above / left / right / auto")
+	@DisplayName("合法形态可执行：无参查看 / overlay / above / left / right / auto")
 	void validForms() {
 		assertTrue(executable("wl childlayout"));
+		assertTrue(executable("wl childlayout overlay"));
 		assertTrue(executable("wl childlayout above"));
 		assertTrue(executable("wl childlayout left"));
 		assertTrue(executable("wl childlayout right"));

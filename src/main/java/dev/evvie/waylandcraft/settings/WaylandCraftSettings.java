@@ -143,14 +143,21 @@ public class WaylandCraftSettings {
 	String globalResolution = "1024x648";
 	/* ---- v1.6.4 追加：子窗口新开摆位（childWindowPlacement）---- */
 	/**
-	 * xdg_toplevel auto-child 首次摆放模式：{@code above|left|right|auto}，默认
-	 * {@code above}（父窗正上方）。{@code left/right}=父窗左/右侧同高（含父窗
-	 * 曲面矢高安全余量）；{@code auto}=子窗宽 ≥ 父窗宽×0.6 取右、否则上（父窗
-	 * 为当前曲面核心时优先上；启发式，可用 /wl childlayout 或拖拽覆写）。
-	 * 非法/空白/null 读入回退 above，见 {@link dev.evvie.waylandcraft.ChildWindowPolicy}。
+	 * xdg_toplevel auto-child 首次摆放模式：{@code overlay|above|left|right|auto}，
+	 * v1.6.7 起默认 {@code overlay}（子窗居中叠在父窗正面、沿法线略前移——用户
+	 * "A 躺在 B 的上面"）。{@code left/right}=父窗左/右侧同高（含父窗曲面矢高
+	 * 安全余量）；{@code above}=父窗正上方；{@code auto}=子窗宽 ≥ 父窗宽×0.6 取右、
+	 * 否则上（父窗为当前曲面核心时优先上；启发式，可用 /wl childlayout 或拖拽覆写）。
+	 * 非法/空白/null 读入回退 overlay，见 {@link dev.evvie.waylandcraft.ChildWindowPolicy}。
 	 * 只影响之后新开的 auto-child，已存在子窗不瞬移；拖拽可覆写相对位置。
 	 */
-	String childWindowPlacement = "above";
+	String childWindowPlacement = "overlay";
+	/**
+	 * v1.6.7 一次性迁移标记：旧版默认 childWindowPlacement="above"，升级用户读到
+	 * 旧默认值时自动迁为 "overlay"（用户显式选过的 left/right/auto 保留）；迁移后
+	 * 置 true 并落盘，之后用户在命令里显式选 above 不再被迁移覆盖。
+	 */
+	boolean childWindowPlacementOverlayMigrated = false;
 	/* ---- v1.6.4 追加：窗口离屏合成去色带（windowDeband）---- */
 	/**
 	 * 窗口离屏合成去色带开关（boolean，默认 true）：window.fsh 在 deband=1 时对

@@ -1764,6 +1764,7 @@ public class WaylandCraft implements ClientModInitializer {
 					child.parentHandle, parentDisplay.pivot, parentDisplay.yawDegrees()));
 			if(dev.evvie.waylandcraft.utils.WcLogging.verbose()) {
 				String placedLabel = switch(resolved) {
+					case OVERLAY -> "正面叠放";
 					case LEFT -> "左侧";
 					case RIGHT -> "右侧";
 					default -> "上方";

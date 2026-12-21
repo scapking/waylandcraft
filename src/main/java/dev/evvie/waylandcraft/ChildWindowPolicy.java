@@ -48,16 +48,23 @@ public final class ChildWindowPolicy {
 	// ===== 初始摆放（子窗口位置策略，单位：格）=====
 
 	/** 摆位模式默认值（持久化字符串，非法值回退此档）。 */
+	public static final String PLACEMENT_OVERLAY = "overlay";
 	public static final String PLACEMENT_ABOVE = "above";
 	public static final String PLACEMENT_LEFT = "left";
 	public static final String PLACEMENT_RIGHT = "right";
 	public static final String PLACEMENT_AUTO = "auto";
-	public static final String DEFAULT_PLACEMENT = PLACEMENT_ABOVE;
+	/** v1.6.7：默认改为 overlay——子窗居中叠在父窗正面（用户："A 躺在 B 的上面"）。 */
+	public static final String DEFAULT_PLACEMENT = PLACEMENT_OVERLAY;
 
 	/** 子窗与父窗/相邻子窗之间的世界空间净间距（格）。取 0.20 格（0.15–0.25 区间）：
 	 * 子窗与父窗在三维空间实际分离（above 在 Y 方向、left/right 在水平 right 方向），
 	 * 不存在共面 z-fighting，因此无需再沿 normal 前移。 */
 	public static final double PLACE_GAP = 0.20;
+
+	/** v1.6.7：overlay 模式下子窗沿父窗法线（朝向观众）前移的层厚（格）。
+	 * 0.05 格 = 5cm：相对窗宽（数格）可忽略，但足以让深度测试稳定把子窗画在父窗
+	 * 前面，避免共面 z-fighting；多子窗按 siblingIndex 逐层再前移。 */
+	public static final double OVERLAY_DEPTH = 0.05;
 
 	/**
 	 * auto 模式启发式阈值：子窗宽度 ≥ 父窗宽度 × 0.6（接近父窗的配套大窗，如
@@ -66,9 +73,9 @@ public final class ChildWindowPolicy {
 	 */
 	public static final double AUTO_SIDE_WIDTH_RATIO = 0.6;
 
-	/** 摆位模式（above|left|right|auto；auto 在首次摆放时解析为具体方向）。 */
+	/** 摆位模式（overlay|above|left|right|auto；auto 在首次摆放时解析为具体方向）。 */
 	public enum Placement {
-		ABOVE(PLACEMENT_ABOVE), LEFT(PLACEMENT_LEFT), RIGHT(PLACEMENT_RIGHT), AUTO(PLACEMENT_AUTO);
+		OVERLAY(PLACEMENT_OVERLAY), ABOVE(PLACEMENT_ABOVE), LEFT(PLACEMENT_LEFT), RIGHT(PLACEMENT_RIGHT), AUTO(PLACEMENT_AUTO);
 
 		private final String id;
 
@@ -91,15 +98,15 @@ public final class ChildWindowPolicy {
 		}
 	}
 
-	/** 规范化持久化字符串：above|left|right|auto；空白/大小写容错，非法/null 回退 above。 */
+	/** 规范化持久化字符串：overlay|above|left|right|auto；空白/大小写容错，非法/null 回退 overlay。 */
 	public static String normalizePlacement(@Nullable String raw) {
 		Placement p = Placement.fromId(raw);
-		return (p != null ? p : Placement.ABOVE).id();
+		return (p != null ? p : Placement.OVERLAY).id();
 	}
 
 	/**
 	 * 纯函数：把请求模式解析为具体摆位方向（never null，never AUTO）。
-	 * null（含设置非法回退后丢失）→ ABOVE；AUTO → 见带曲面角重载（本重载按平面/非核心处理）。
+	 * null（含设置非法回退后丢失）→ OVERLAY；AUTO → 见带曲面角重载（本重载按平面/非核心处理）。
 	 */
 	public static Placement resolvePlacement(@Nullable Placement requested, double parentWBlocks, double childWBlocks) {
 		return resolvePlacement(requested, parentWBlocks, childWBlocks, 0.0);
@@ -108,16 +115,16 @@ public final class ChildWindowPolicy {
 	/**
 	 * 纯函数（曲面兼容）：把请求模式解析为具体摆位方向（never null，never AUTO）。
 	 * <ul>
-	 *   <li>null → ABOVE；</li>
+	 *   <li>null → OVERLAY（v1.6.7 默认：叠在父窗正面中央）；</li>
 	 *   <li>AUTO：父窗当前处于曲面核心（parentCurveAngleDeg &gt; 0）→ 优先 ABOVE，
 	 *       避免弧形父窗左右贴靠的视觉压叠；否则子窗宽 ≥ 父窗宽 × 0.6 → RIGHT，否则 ABOVE。
 	 *       启发式，可用 /wl childlayout 或拖拽覆写。</li>
-	 *   <li>ABOVE/LEFT/RIGHT 原样返回。</li>
+	 *   <li>OVERLAY/ABOVE/LEFT/RIGHT 原样返回。</li>
 	 * </ul>
 	 */
 	public static Placement resolvePlacement(@Nullable Placement requested, double parentWBlocks, double childWBlocks,
 			double parentCurveAngleDeg) {
-		if(requested == null) return Placement.ABOVE;
+		if(requested == null) return Placement.OVERLAY;
 		if(requested == Placement.AUTO) {
 			if(parentCurveAngleDeg > 0.0) return Placement.ABOVE;
 			return childWBlocks >= parentWBlocks * AUTO_SIDE_WIDTH_RATIO ? Placement.RIGHT : Placement.ABOVE;
@@ -154,6 +161,10 @@ public final class ChildWindowPolicy {
 	 * 纯函数：子窗初始中心（世界方块坐标；朝向由调用方复制父窗 yaw）。
 	 *
 	 * <ul>
+	 *   <li>OVERLAY（v1.6.7 默认）：子窗中心与父窗中心重合（居中叠在父窗正面，
+	 *       即"A 躺在 B 的上面"），沿父窗法线朝观众前移 {@link #OVERLAY_DEPTH}
+	 *       × (siblingIndex + 1) 格确保深度上盖住父窗/先前子窗，无共面 z-fighting；
+	 *       不改变父窗位置，子窗关闭后父窗原样显现。</li>
 	 *   <li>ABOVE：父窗中心正上方，同 x/z；Y = 父窗半高 + {@link #PLACE_GAP} + 子窗半高
 	 *       + siblingIndex × (子窗高 + 间距)。固定沿世界 +Y 抬升，不受曲面/透视/父窗
 	 *       法线影响；与父窗物理分离，无共面问题，无需前向偏移。</li>
@@ -166,14 +177,15 @@ public final class ChildWindowPolicy {
 	 * </ul>
 	 *
 	 * <p>曲面兼容论证：摆位只读取父窗 anchor 语义量（pivot/normal/right/down 与
-	 * 世界方块尺寸），不读取曲面渲染后的弧顶点/矢高后移后的中心——above 的 Y
-	 * 抬升与曲面角无关（弧面竖直方向不弯），left/right 额外加父窗矢高安全余量。
-	 * 子窗之后无论自身成为曲面核心（既有 ArcFrame 共享渲染/命中/IME 候选管线）
-	 * 还是父窗为平面，摆位/跟随都成立；本类不改曲面归属门、不关闭曲面。
+	 * 世界方块尺寸），不读取曲面渲染后的弧顶点/矢高后移后的中心——overlay 沿
+	 * 父窗法线（曲面中心法线）前移、above 的 Y 抬升与曲面角无关（弧面竖直方向
+	 * 不弯），left/right 额外加父窗矢高安全余量。子窗之后无论自身成为曲面核心
+	 * （既有 ArcFrame 共享渲染/命中/IME 候选管线）还是父窗为平面，摆位/跟随都
+	 * 成立；本类不改曲面归属门、不关闭曲面。
 	 *
-	 * @param mode                请求模式（null 按 ABOVE；AUTO 按启发式解析）
+	 * @param mode                请求模式（null 按 OVERLAY；AUTO 按启发式解析）
 	 * @param parentPivot         父窗 pivot 中心（世界格；与 WindowDisplay.pivot 同口径，不是弧面锚后移后的点）
-	 * @param parentNormal        父窗法线（保留参数以统一调用口径；above 不使用）
+	 * @param parentNormal        父窗法线（overlay 沿此前移；above/left/right 不使用）
 	 * @param parentRight         父窗右向单位向量（left/right 水平偏移方向）
 	 * @param parentDown          父窗下向单位向量（保留参数；above 固定世界 +Y 不使用）
 	 * @param parentWBlocks       父窗世界宽度（格，= px × pixelScale × viewScale）
@@ -190,6 +202,12 @@ public final class ChildWindowPolicy {
 			int siblingIndex, double parentCurveAngleDeg) {
 		Placement resolved = resolvePlacement(mode, parentWBlocks, childWBlocks, parentCurveAngleDeg);
 		int idx = Math.max(0, siblingIndex);
+		if(resolved == Placement.OVERLAY) {
+			// OVERLAY：与父窗同中心（居中叠放），沿父窗法线朝观众前移一层厚度 ×(idx+1)。
+			// 法线零/非法时退化为不偏移（仍居中，调用方保证父窗 normal 为单位向量）。
+			Vec3 n = parentNormal != null && parentNormal.lengthSqr() > 1e-9 ? parentNormal.normalize() : Vec3.ZERO;
+			return parentPivot.add(n.scale(OVERLAY_DEPTH * (idx + 1)));
+		}
 		if(resolved == Placement.LEFT || resolved == Placement.RIGHT) {
 			double offset = parentWBlocks / 2.0 + PLACE_GAP + curvedSideMargin(parentWBlocks, parentCurveAngleDeg)
 					+ childWBlocks / 2.0 + idx * (childWBlocks + PLACE_GAP);

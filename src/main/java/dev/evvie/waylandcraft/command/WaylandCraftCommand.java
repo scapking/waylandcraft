@@ -270,9 +270,12 @@ public class WaylandCraftCommand {
 						.executes(WaylandCraftCommand::disableWindowDeband)
 					)
 				)
-				// v1.6.4 追加：子窗口新开摆位（above|left|right|auto；持久化 childWindowPlacement）
+				// v1.6.4 追加 / v1.6.7 overlay 默认：子窗口新开摆位（overlay|above|left|right|auto；持久化 childWindowPlacement）
 				.then(ClientCommands.literal("childlayout")
 					.executes(WaylandCraftCommand::showChildLayout)
+					.then(ClientCommands.literal("overlay")
+						.executes(ctx -> applyChildLayout(ctx, ChildWindowPolicy.Placement.OVERLAY))
+					)
 					.then(ClientCommands.literal("above")
 						.executes(ctx -> applyChildLayout(ctx, ChildWindowPolicy.Placement.ABOVE))
 					)
@@ -1633,7 +1636,7 @@ public class WaylandCraftCommand {
 		source.sendFeedback(Component.literal(" §ewindowBrightness§7 = §e" + WindowBrightness.format(wlc.settings.getWindowBrightness()) + "§r  §8(double 0.2–3.0, 全部窗口默认亮度：<1 变暗 / 1 原样 / >1 提亮(过曝为预期)；本地+观众侧共享窗口即时生效；不受 MC 昼夜/亮度/光影影响；/wl brightness [值|reset])§r"));
 		source.sendFeedback(Component.literal(" §ewindowDeband§7 = §e" + wlc.settingsManager.getBooleanSetting(WaylandCraftSettings.WINDOW_DEBAND) + "§r  §8(bool, 默认 true；离屏合成去色带：低对比台阶邻域平滑+±0.5 LSB 静态抖动消 8-bit 深色渐变同心环；文字/图标高对比区零改动；false=逐 bit 旧行为；/wl deband [on|off])§r"));
 		source.sendFeedback(Component.literal(" §eglobalResolution§7 = §e" + wlc.settings.getGlobalResolution() + "§r  §8(string auto|WxH 1–10000, 默认 1024x648；全局分辨率：auto=跟随 MC 窗口；显式档作为新窗口默认尺寸，并立即应用到未单独 resize 的既有窗口；/wl resolution [auto|<宽> <高>]；/wl resize 单窗尺寸不受它限制)§r"));
-		source.sendFeedback(Component.literal(" §echildWindowPlacement§7 = §e" + wlc.settings.getChildWindowPlacement() + "§r  §8(string above|left|right|auto, 子窗口新开摆位：above=父窗正上方(默认)；left/right=左/右侧同高(含曲面矢高余量)；auto=子宽≥父宽×0.6 取右否则上(父窗曲面核心优先上，启发式)；仅新子窗生效，/wl childlayout [above|left|right|auto])§r"));
+		source.sendFeedback(Component.literal(" §echildWindowPlacement§7 = §e" + wlc.settings.getChildWindowPlacement() + "§r  §8(string overlay|above|left|right|auto, 子窗口新开摆位：overlay=居中叠在父窗正面(默认，A 躺在 B 上面)；above=父窗正上方；left/right=左/右侧同高(含曲面矢高余量)；auto=子宽≥父宽×0.6 取右否则上(父窗曲面核心优先上，启发式)；仅新子窗生效，/wl childlayout [overlay|above|left|right|auto])§r"));
 		source.sendFeedback(Component.literal(" §eescExitPresses§7 = §e" + wlc.settings.getEscExitPresses() + "§r  §8(int 2–20, 默认 4；连续按 ESC 退出键盘捕获的次数；/wl escpress [2-20] 立即生效并持久化；捕获中修改会重置进度；/wl settings set escExitPresses <n> 同键)§r"));
 		// v0.14 嵌套输入法守护进程
 		source.sendFeedback(Component.literal(" §eimeNested§7 = §e" + wlc.settingsManager.getStringSetting(WaylandCraftSettings.IME_NESTED) + "§r  §8(auto|on|off, 嵌套 WAYLAND_DISPLAY 上拉起独立 fcitx5/ibus；/wl ime nested status 看裁决)§r"));
@@ -1853,7 +1856,7 @@ public class WaylandCraftCommand {
 				case "childWindowPlacement" -> {
 					ChildWindowPolicy.Placement p = ChildWindowPolicy.Placement.fromId(value);
 					if(p == null) {
-						source.sendError(Component.literal("§c✘ childWindowPlacement 只能是 above|left|right|auto（当前: " + value + "）§r"));
+						source.sendError(Component.literal("§c✘ childWindowPlacement 只能是 overlay|above|left|right|auto（当前: " + value + "）§r"));
 						return 0;
 					}
 					wlc.settingsManager.setStringSetting(WaylandCraftSettings.CHILD_WINDOW_PLACEMENT, p.id());
@@ -2180,14 +2183,14 @@ public class WaylandCraftCommand {
 		}
 		String current = wlc.settings.getChildWindowPlacement();
 		source.sendFeedback(Component.literal(" §e子窗口摆位§7 = §e" + current + "§7（" + describeChildLayout(current) + "）§r"));
-		source.sendFeedback(Component.literal(" §7用法：§e/wl childlayout above|left|right|auto§7 设置并持久化；"
-				+ "§8above=父窗正上方(默认，同 x/z，Y=父半高+间距+子半高，世界方块计)；left/right=父窗左/右侧同高(含曲面矢高安全余量)；"
+		source.sendFeedback(Component.literal(" §7用法：§e/wl childlayout overlay|above|left|right|auto§7 设置并持久化；"
+				+ "§8overlay=子窗居中叠在父窗正面、沿法线略前移(默认，A 躺在 B 上面)；above=父窗正上方(同 x/z，Y=父半高+间距+子半高，世界方块计)；left/right=父窗左/右侧同高(含曲面矢高安全余量)；"
 				+ "auto=子窗宽≥父窗宽×0.6 取右否则上(父窗曲面核心时优先上；启发式，可用 /wl childlayout 或拖拽覆写)；"
 				+ "仅影响之后新开的 auto-child，已存在子窗不瞬移；拖拽子窗可覆写相对偏移§r"));
 		return 1;
 	}
 
-	/** /wl childlayout above|left|right|auto — 写 settings.childWindowPlacement 并回显。 */
+	/** /wl childlayout overlay|above|left|right|auto — 写 settings.childWindowPlacement 并回显。 */
 	private static int applyChildLayout(CommandContext<FabricClientCommandSource> context, ChildWindowPolicy.Placement mode) {
 		FabricClientCommandSource source = context.getSource();
 		WaylandCraft wlc = WaylandCraft.instance;
@@ -2205,10 +2208,11 @@ public class WaylandCraftCommand {
 	/** 摆位模式中文说明（与 /wl childlayout 回显共用）。 */
 	private static String describeChildLayout(String id) {
 		return switch(id) {
+			case ChildWindowPolicy.PLACEMENT_OVERLAY -> "叠放：子窗与父窗中心重合、沿父窗法线朝观众略前移（A 躺在 B 上面，无共面闪烁；默认）";
 			case ChildWindowPolicy.PLACEMENT_LEFT -> "左侧：父窗中心左方（同高度；含父窗曲面矢高安全余量；子窗 Y 仍做地面钳制）";
 			case ChildWindowPolicy.PLACEMENT_RIGHT -> "右侧：父窗中心右方（同高度；含父窗曲面矢高安全余量；子窗 Y 仍做地面钳制）";
 			case ChildWindowPolicy.PLACEMENT_AUTO -> "自动：子窗宽 ≥ 父窗宽×0.6 → 右侧（配套大窗如 DevTools/并排编辑器），否则上方；父窗当前为曲面核心时优先上方（启发式，可用 /wl childlayout 或拖拽覆写）";
-			default -> "上方：父窗正上方（同 x/z，Y = 父半高 + 间距 + 子半高，世界方块计；弧面顶点不影响抬升；默认）";
+			default -> "上方：父窗正上方（同 x/z，Y = 父半高 + 间距 + 子半高，世界方块计；弧面顶点不影响抬升）";
 		};
 	}
 

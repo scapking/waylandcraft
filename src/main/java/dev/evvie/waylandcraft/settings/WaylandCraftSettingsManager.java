@@ -136,8 +136,22 @@ public class WaylandCraftSettingsManager {
 				// v1.6.5：字段初始化默认改为 "1024x648"；旧档缺键 Gson 用默认 1024x648，
 				// 显式 "auto" 仍保留为跟随 MC 窗口的回退档。
 				loaded.globalResolution = dev.evvie.waylandcraft.WindowSizePolicy.normalize(loaded.globalResolution);
-				// v1.6.4 追加：子窗口摆位规范化（above|left|right|auto；非法/空白回退 above）。
-				loaded.childWindowPlacement = dev.evvie.waylandcraft.ChildWindowPolicy.normalizePlacement(loaded.childWindowPlacement);
+				// v1.6.4 追加：子窗口摆位规范化（overlay|above|left|right|auto；非法/空白回退 overlay）。
+				// v1.6.7 一次性迁移：旧版默认 "above"（或缺失/非法）→ 新默认 "overlay"
+				// （子窗居中叠在父窗正面）；用户显式 left/right/auto 保留。迁移标记
+				// 落盘后，用户在命令里显式选 above 不再被覆盖。
+				if(!loaded.childWindowPlacementOverlayMigrated) {
+					String raw = loaded.childWindowPlacement;
+					boolean oldDefault = raw == null || raw.trim().isEmpty()
+							|| raw.trim().equalsIgnoreCase(dev.evvie.waylandcraft.ChildWindowPolicy.PLACEMENT_ABOVE);
+					loaded.childWindowPlacement = oldDefault
+							? dev.evvie.waylandcraft.ChildWindowPolicy.PLACEMENT_OVERLAY
+							: dev.evvie.waylandcraft.ChildWindowPolicy.normalizePlacement(raw);
+					loaded.childWindowPlacementOverlayMigrated = true;
+				}
+				else {
+					loaded.childWindowPlacement = dev.evvie.waylandcraft.ChildWindowPolicy.normalizePlacement(loaded.childWindowPlacement);
+				}
 				// v1.6.4 追加：windowDeband 为新增 boolean 键，旧 settings.json 缺键时
 				// Gson 保留字段初始化默认 true（无需迁移；writeSettings 会补写该键）。
 				// v1.6.5：escExitPresses 旧档缺键默认 4；读入越界 clamp 到 2..20。
