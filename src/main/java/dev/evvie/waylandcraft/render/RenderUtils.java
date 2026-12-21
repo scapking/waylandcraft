@@ -465,7 +465,7 @@ public class RenderUtils {
 		float du = u1 - u0;
 
 		if(IrisCompat.isIrisLoaded()) {
-			Function<Identifier, RenderType> rt = cutout ? VANILLA_ENTITY_CUTOUT : VANILLA_ENTITY_TRANSLUCENT;
+			Function<Identifier, RenderType> rt = cutout ? LINEAR_ENTITY_CUTOUT : LINEAR_ENTITY_TRANSLUCENT;
 			for(int i = 0; i < n; i++) {
 				int b = i * WindowSurfaceGeometry.SEG_STRIDE;
 				Vec3 tl = segCorner(segs, b, WindowSurfaceGeometry.SEG_OFF_TL);
