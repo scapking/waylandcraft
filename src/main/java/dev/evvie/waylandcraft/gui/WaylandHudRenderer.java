@@ -63,12 +63,35 @@ public class WaylandHudRenderer {
 
 		// ⑨ v1.4.9：捕获提示移到左下角、常规小字号（用户裁定：不要超大横条，能看清即可）
 		// B2（v1.5.3, issue7）：用户仍嫌大——整条（底色+文字）再缩到 ~62%，文本精简。
-		if(WaylandCraft.instance.keyboardCaptureMode == KeyboardCaptureMode.CAPTURE) {
-			drawWarningTag(context, font, "[键鼠捕获] ESC");
+		// v1.6.4 任务1：ESC 连续退出计数进行中（1..7）显示 [键鼠捕获] ESC n/8；
+		// 未在计数时恢复原文字。渲染线程读取（onKeyPress 同线程），无跨线程状态。
+		WaylandCraft w = WaylandCraft.instance;
+		if(w == null) return;
+		int escProgress = w.escExit != null ? w.escExit.progress() : 0;
+		String tag = captureTagText(w.keyboardCaptureMode, escProgress);
+		if(tag != null) {
+			drawWarningTag(context, font, tag);
 		}
-		else if(WaylandCraft.instance.keyboardCaptureMode == KeyboardCaptureMode.HARD_CAPTURE) {
-			drawWarningTag(context, font, "[键鼠捕获] ALT+Q");
+	}
+
+	/**
+	 * v1.6.4 任务1 纯函数（可单测）：左下角捕获提示文本判定。
+	 * - 非捕获态（NONE/null）不显示 → null；
+	 * - 计数进行中（1..REQUIRED-1）：无论 CAPTURE/HARD_CAPTURE 均显示
+	 *   {@code [键鼠捕获] ESC n/8}（ESC 在两种捕获模式统一计数退出）；
+	 * - 未在计数：恢复既有模式文案（CAPTURE=ESC / HARD_CAPTURE=ALT+Q）。
+	 */
+	static String captureTagText(KeyboardCaptureMode mode, int escProgress) {
+		if(mode == null || mode == KeyboardCaptureMode.NONE) return null;
+		if(showsEscProgress(escProgress)) {
+			return "[键鼠捕获] ESC " + escProgress + "/" + dev.evvie.waylandcraft.EscExitSequence.REQUIRED_PRESSES;
 		}
+		return mode == KeyboardCaptureMode.CAPTURE ? "[键鼠捕获] ESC" : "[键鼠捕获] ALT+Q";
+	}
+
+	/** v1.6.4 任务1 纯函数：是否处于有效进度区间（1..7；8 已触发退出，不显示 8/8）。 */
+	static boolean showsEscProgress(int escProgress) {
+		return escProgress >= 1 && escProgress < dev.evvie.waylandcraft.EscExitSequence.REQUIRED_PRESSES;
 	}
 
 	/**

@@ -123,6 +123,33 @@ public class WaylandCraftSettings {
 	 * 范围校验与持久化入口见 /wl screen。
 	 */
 	double screenCurveAngle = 0.0;
+	/* ---- v1.6.4 窗口全局默认亮度（windowBrightness）---- */
+	/**
+	 * 全部窗口默认亮度倍数（0.2–3.0，默认 1.0=原样/逐值恒等）：本地窗口经离屏合成
+	 * window.fsh 的 compat.x 乘入（不破坏 ShaderCompatPolicy 预补偿），观众侧共享窗口
+	 * 在远程纹理上传时按同一值缩放 RGB；与 MC 昼夜/亮度/光影无关（见 RenderUtils
+	 * FULL_BRIGHT 与 /wl brightness）。
+	 */
+	double windowBrightness = 1.0;
+	/* ---- v1.6.4 任务1：全局输出/全屏分辨率（globalResolution）---- */
+	/**
+	 * 全局分辨率字符串：{@code "auto"}（默认=跟随 Minecraft 窗口 framebuffer，
+	 * 逐值保持旧行为）或 {@code "WxH"}（显式档，1..10000 逐维 clamp；非法/越界
+	 * 读入回退/钳制，见 {@link dev.evvie.waylandcraft.WindowSizePolicy}）。
+	 * 显式档下 output.size/bounds 与本窗口全屏都统一到该尺寸（/wl resolution）；
+	 * 单窗口显式 {@code /wl resize} 的首选尺寸不受它限制。
+	 */
+	String globalResolution = "auto";
+	/* ---- v1.6.4 追加：子窗口新开摆位（childWindowPlacement）---- */
+	/**
+	 * xdg_toplevel auto-child 首次摆放模式：{@code above|left|right|auto}，默认
+	 * {@code above}（父窗正上方）。{@code left/right}=父窗左/右侧同高（含父窗
+	 * 曲面矢高安全余量）；{@code auto}=子窗宽 ≥ 父窗宽×0.6 取右、否则上（父窗
+	 * 为当前曲面核心时优先上；启发式，可用 /wl childlayout 或拖拽覆写）。
+	 * 非法/空白/null 读入回退 above，见 {@link dev.evvie.waylandcraft.ChildWindowPolicy}。
+	 * 只影响之后新开的 auto-child，已存在子窗不瞬移；拖拽可覆写相对位置。
+	 */
+	String childWindowPlacement = "above";
 	/**
 	 * 按服务器记忆显示档：serverKey → auto|items|display。
 	 * 用户在可信服选一次 items 后该服默认（/wl localitems 在世界内设置时写入）。
@@ -174,6 +201,9 @@ public class WaylandCraftSettings {
 	public static final String LOCAL_ITEMS = "localItems";
 	public static final String SHADER_COMPAT = "shaderCompat";
 	public static final String SCREEN_CURVE_ANGLE = "screenCurveAngle";
+	public static final String WINDOW_BRIGHTNESS = "windowBrightness";
+	public static final String GLOBAL_RESOLUTION = "globalResolution";
+	public static final String CHILD_WINDOW_PLACEMENT = "childWindowPlacement";
 	
 	/* This is where the getters go */
 	
@@ -293,6 +323,20 @@ public class WaylandCraftSettings {
 		return screenCurveAngle;
 	}
 
+	public double getWindowBrightness() {
+		return dev.evvie.waylandcraft.render.WindowBrightness.clamp(windowBrightness);
+	}
+
+	/** 全局分辨率（规范化：auto 或已 clamp 的 WxH；脏值回退 auto）。 */
+	public String getGlobalResolution() {
+		return dev.evvie.waylandcraft.WindowSizePolicy.normalize(globalResolution);
+	}
+
+	/** 子窗口新开摆位（规范化：above|left|right|auto；非法/空白/null 回退 above）。 */
+	public String getChildWindowPlacement() {
+		return dev.evvie.waylandcraft.ChildWindowPolicy.normalizePlacement(childWindowPlacement);
+	}
+
 	// 以下三个容器字段由 WindowPlacementMemory 纯函数读写（编码/键派生规则见该类），
 	// 返回的是活动视图——上层修改后必须调 settingsManager.writeSettings() 落盘。
 	public java.util.Map<String, String> localItemsByServer() {
@@ -330,6 +374,10 @@ public class WaylandCraftSettings {
 	}
 	
 	protected void setDoubleSetting(String name, double value) {
+		// v1.6.4 任务2：windowBrightness 读入/写入越界统一 clamp 到 0.2–3.0（NaN→1.0）。
+		if(WINDOW_BRIGHTNESS.equals(name)) {
+			value = dev.evvie.waylandcraft.render.WindowBrightness.clamp(value);
+		}
 		try {
 			Field field = WaylandCraftSettings.class.getDeclaredField(name);
 			field.setDouble(this, value);
@@ -352,6 +400,14 @@ public class WaylandCraftSettings {
 	}
 
 	protected void setStringSetting(String name, String value) {
+		// v1.6.4 任务1：globalResolution 规范化（auto / 逐维 clamp / 非法回退 auto）。
+		if(GLOBAL_RESOLUTION.equals(name)) {
+			value = dev.evvie.waylandcraft.WindowSizePolicy.normalize(value);
+		}
+		// v1.6.4 追加：子窗口摆位规范化（above|left|right|auto；非法/空白回退 above）。
+		if(CHILD_WINDOW_PLACEMENT.equals(name)) {
+			value = dev.evvie.waylandcraft.ChildWindowPolicy.normalizePlacement(value);
+		}
 		try {
 			Field field = WaylandCraftSettings.class.getDeclaredField(name);
 			field.set(this, value);

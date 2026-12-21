@@ -35,7 +35,10 @@ public class KeyboardHandlerMixin {
 	//
 	// 修复（v1.4.6 syncCapsLock 同款"GLFW 真值校准"模式）：
 	//  1) 跟踪所有被 WaylandCraft 转发进窗口的 press（scancode → 记录）。
-	//     ESC 明确排除——其 release 的既定语义是退出绑定，绝不能合成；
+	//     v1.6.4 起 ESC 也照常转发（连续按 8 次才退出），故一并纳入跟踪；
+	//     退出触发后的配对 ESC release 由 EscExitSequence pending 消费，
+	//     forwardLostRelease 路由到 onKeyPress 时返回 consumed=true 并被 cancel，
+	//     既不泄漏到游戏菜单/hover 共享窗口，也不与退出逻辑打架；
 	//  2) 被跟踪键的 RELEASE 在早退门之前走修复路径：照常走 onKeyPress
 	//     完整路由（模式未变时路由目标正确）；press 走的是本地路径而模式
 	//     已回 NONE 时 onKeyPress 不会路由本地 → 直接 bridge.releaseKey 兜底；
@@ -64,9 +67,9 @@ public class KeyboardHandlerMixin {
 	 * 共享键：一律走 onKeyPress——hover 在则 paired release，hover 丢则其
 	 * releaseAllForwardedKeys 兜底，均无需本地动作。
 	 */
-	private static void forwardLostRelease(long windowHandle, int scancode, ForwardedPress held, int modifiers) {
+	private static boolean forwardLostRelease(long windowHandle, int scancode, ForwardedPress held, int modifiers) {
 		WaylandCraft wlc = WaylandCraft.instance;
-		if(wlc == null) return;
+		if(wlc == null) return false;
 		boolean routed = false;
 		if(held.localWindow) {
 			if(wlc.keyboardCaptureMode != KeyboardCaptureMode.NONE) {
@@ -76,11 +79,14 @@ public class KeyboardHandlerMixin {
 				wlc.bridge.releaseKey(scancode);
 			}
 		} else {
-			wlc.onKeyPress(windowHandle, held.keyCode, scancode, GLFW.GLFW_RELEASE, modifiers);
+			routed = wlc.onKeyPress(windowHandle, held.keyCode, scancode, GLFW.GLFW_RELEASE, modifiers);
 		}
-		// 修复转发是低频事件（只在丢 release 后发生一次），INFO 保留可观测性。
-		WaylandCraftCommon.LOGGER.info("[kb-debug] 丢 release 修复转发 key={} scancode={} local={}",
-			held.keyCode, scancode, held.localWindow);
+		// v1.6.4：按键热路径（每次被跟踪键的 release 都会经过）→ 仅 verbose 档打印，避免刷 INFO。
+		if(dev.evvie.waylandcraft.utils.WcLogging.verbose()) {
+			WaylandCraftCommon.LOGGER.info("[kb-debug] 丢 release 修复转发 key={} scancode={} local={} routed={}",
+				held.keyCode, scancode, held.localWindow, routed);
+		}
+		return routed;
 	}
 
 	/**
@@ -166,7 +172,11 @@ public class KeyboardHandlerMixin {
 		if(action == GLFW.GLFW_RELEASE) {
 			ForwardedPress held = FORWARDED_WINDOW_KEYS.remove(scancode);
 			if(held != null) {
-				forwardLostRelease(windowHandle, scancode, held, event.modifiers());
+				boolean consumed = forwardLostRelease(windowHandle, scancode, held, event.modifiers());
+				// v1.6.4：ESC 的 press 已被 WaylandCraft 消费（或共享 hover 转发），其 release 被
+				// onKeyPress 消费时必须同时 cancel，确保退出后的 release 不漏给游戏菜单；其余
+				// 键保持旧行为（原版仅见 release 的 KeyMapping 释放路径不动）。
+				if(held.keyCode == GLFW.GLFW_KEY_ESCAPE && consumed) info.cancel();
 				return;
 			}
 		} else if(action == GLFW.GLFW_PRESS) {
@@ -186,9 +196,12 @@ public class KeyboardHandlerMixin {
 		}
 
 		// 第三步：跟踪窗口按键 press（release 兜底的依据）。只记录"被拦截
-		// 且 mode!=NONE（本地 bridge）或 NONE+hover（共享窗口）"的 press；
-		// ESC 排除——其 release 的既定语义是退出绑定，绝不能合成修复转发。
-		if(action == GLFW.GLFW_PRESS && intercepted && event.key() != GLFW.GLFW_KEY_ESCAPE) {
+		// 且 mode!=NONE（本地 bridge / 共享键盘捕获）或 NONE+hover（共享窗口）"的 press。
+		// v1.6.4：ESC 现在也会被转发，纳入跟踪以覆盖失焦/切屏丢 release；其释放修复
+		// 经 forwardLostRelease 回到 onKeyPress（退出后 pending 消费 / 捕获中配对转发），
+		// 不会与"连续 8 次退出"逻辑冲突。非捕获无 hover 的 ESC 未被拦截（intercepted=false）
+		// 不会进入跟踪表，原版菜单语义不变。
+		if(action == GLFW.GLFW_PRESS && intercepted) {
 			FORWARDED_WINDOW_KEYS.put(scancode, new ForwardedPress(event.key(),
 					WaylandCraft.instance.keyboardCaptureMode != KeyboardCaptureMode.NONE));
 		}

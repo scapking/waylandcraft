@@ -112,6 +112,9 @@ public class WindowLayoutManager {
 		for(WindowDisplay d : wlc.displays) {
 			if(!(d.window instanceof WLCToplevel)) continue;
 			long handle = ((WLCToplevel) d.window).getHandle();
+			// v1.6.4 任务2：auto-child 常态化贴随父窗（ChildWindowPolicy），不进入布局
+			// 自动槽位——否则会被布局搬到远处槽位、脱离父窗（即使 layoutAutoJoin 或手动 add）。
+			if(wlc.isAutoChild(handle)) continue;
 			if(autoJoin || manualHandles.contains(handle)) {
 				result.add(d);
 			}

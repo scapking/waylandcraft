@@ -13,8 +13,10 @@ import com.mojang.brigadier.arguments.IntegerArgumentType;
 import com.mojang.brigadier.arguments.StringArgumentType;
 import com.mojang.brigadier.context.CommandContext;
 
+import dev.evvie.waylandcraft.ChildWindowPolicy;
 import dev.evvie.waylandcraft.WaylandCraft;
 import dev.evvie.waylandcraft.WindowDisplay;
+import dev.evvie.waylandcraft.WindowSizePolicy;
 import dev.evvie.waylandcraft.WindowTemplateManager;
 import dev.evvie.waylandcraft.bridge.WaylandCraftBridge;
 import dev.evvie.waylandcraft.bridge.WLCToplevel;
@@ -26,6 +28,7 @@ import dev.evvie.waylandcraft.localmode.LocalDirectDisplay;
 import dev.evvie.waylandcraft.localmode.LocalModePolicy;
 import dev.evvie.waylandcraft.localmode.LocalModePolicy.WindowDisplayMode;
 import dev.evvie.waylandcraft.render.SharedWindowDisplay;
+import dev.evvie.waylandcraft.render.WindowBrightness;
 import dev.evvie.waylandcraft.render.WindowSurfaceGeometry;
 import dev.evvie.waylandcraft.placement.WindowPlacementMemory;
 import dev.evvie.waylandcraft.network.PermissionCommandPayload;
@@ -150,6 +153,18 @@ public class WaylandCraftCommand {
 						)
 					)
 				)
+				// v1.6.4 任务1：全局输出/全屏分辨率（auto|WxH；/wl resize 单窗尺寸不受它限制）
+				.then(ClientCommands.literal("resolution")
+					.executes(WaylandCraftCommand::showGlobalResolution)
+					.then(ClientCommands.literal("auto")
+						.executes(WaylandCraftCommand::resetGlobalResolution)
+					)
+					.then(ClientCommands.argument("width", IntegerArgumentType.integer(1, 10000))
+						.then(ClientCommands.argument("height", IntegerArgumentType.integer(1, 10000))
+							.executes(WaylandCraftCommand::setGlobalResolution)
+						)
+					)
+				)
 				.then(ClientCommands.literal("localitems")
 					.then(ClientCommands.argument("mode", StringArgumentType.word())
 						.suggests((ctx, builder) -> {
@@ -200,6 +215,37 @@ public class WaylandCraftCommand {
 					)
 					.then(ClientCommands.literal("status")
 						.executes(WaylandCraftCommand::screenStatus)
+					)
+				)
+				// v1.6.4 任务2：全部窗口默认亮度（持久化 windowBrightness；0.2–3.0）
+				.then(ClientCommands.literal("brightness")
+					.executes(WaylandCraftCommand::showWindowBrightness)
+					.then(ClientCommands.literal("reset")
+						.executes(WaylandCraftCommand::resetWindowBrightness)
+					)
+					.then(ClientCommands.argument("value", DoubleArgumentType.doubleArg(WindowBrightness.MIN, WindowBrightness.MAX))
+						.suggests((ctx, builder) -> {
+							builder.suggest("0.5"); builder.suggest("0.8"); builder.suggest("1");
+							builder.suggest("1.2"); builder.suggest("1.5"); builder.suggest("2");
+							return builder.buildFuture();
+						})
+						.executes(WaylandCraftCommand::setWindowBrightness)
+					)
+				)
+				// v1.6.4 追加：子窗口新开摆位（above|left|right|auto；持久化 childWindowPlacement）
+				.then(ClientCommands.literal("childlayout")
+					.executes(WaylandCraftCommand::showChildLayout)
+					.then(ClientCommands.literal("above")
+						.executes(ctx -> applyChildLayout(ctx, ChildWindowPolicy.Placement.ABOVE))
+					)
+					.then(ClientCommands.literal("left")
+						.executes(ctx -> applyChildLayout(ctx, ChildWindowPolicy.Placement.LEFT))
+					)
+					.then(ClientCommands.literal("right")
+						.executes(ctx -> applyChildLayout(ctx, ChildWindowPolicy.Placement.RIGHT))
+					)
+					.then(ClientCommands.literal("auto")
+						.executes(ctx -> applyChildLayout(ctx, ChildWindowPolicy.Placement.AUTO))
 					)
 				)
 				.then(ClientCommands.literal("share")
@@ -447,22 +493,6 @@ public class WaylandCraftCommand {
 						)
 					)
 				)
-				// ⑩ v1.5.0 沉浸模式（VR 特效空间：宇宙穹顶，专注用窗口不被打扰；
-				// still=他人看到原地不动的你（服务端冻结），ghost=他人完全看不到（服务端 vanish））
-				.then(ClientCommands.literal("immerse")
-					.then(ClientCommands.literal("on")
-						.executes(c -> immerse(c, true, "still"))
-						.then(ClientCommands.argument("mode", StringArgumentType.word())
-							.executes(c -> immerse(c, true, StringArgumentType.getString(c, "mode")))
-						)
-					)
-					.then(ClientCommands.literal("off")
-						.executes(c -> immerse(c, false, null))
-					)
-					.then(ClientCommands.literal("status")
-						.executes(WaylandCraftCommand::immerseStatus)
-					)
-				)
 				// ⑥ 全局状态摘要进聊天（此前 status 报告只写文件；排错要开游戏翻目录）
 				.then(ClientCommands.literal("status")
 					.executes(WaylandCraftCommand::statusSummary)
@@ -597,7 +627,6 @@ public class WaylandCraftCommand {
 		source.sendFeedback(Component.literal(" §e/wl give <handle>§7 — 把窗口变为物品放入背包§r"));
 		source.sendFeedback(Component.literal(" §e/wl take <handle>§7 — 从背包收回窗口物品§r"));
 		source.sendFeedback(Component.literal(" §e/wl capture§7      — 弹出Portal选择，捕获桌面窗口§r"));
-		source.sendFeedback(Component.literal(" §e/wl immerse on [still|ghost]§7 — 沉浸模式：星空穹顶专注空间（off 退出，status 看状态）§r"));
 		source.sendFeedback(Component.literal(" §e/wl grab <handle>§7 — 抓取窗口，移动鼠标在世界中拖动§r"));
 		source.sendFeedback(Component.literal(" §e/wl place <handle> [距离1-6]§7 — 无物品摆位到玩家面前（默认 2 格；任何模式可用、绝不触碰背包；布局开启时布局优先，place 为临时偏移）§r"));
 		source.sendFeedback(Component.literal(" §e/wl show <handle|all>§7 — 在世界中显示窗口（all 一键全部）§r"));
@@ -605,12 +634,15 @@ public class WaylandCraftCommand {
 		source.sendFeedback(Component.literal(" §e/wl pin <handle>§7  — 钉住窗口（世界中保持显示，不受隐藏/最小化影响）§r"));
 		source.sendFeedback(Component.literal(" §e/wl unpin <handle>§7— 解除钉住§r"));
 		source.sendFeedback(Component.literal(" §e/wl close <handle> [force]§7— 终止应用进程树（force=旧 pkill 兜底）§r"));
-		source.sendFeedback(Component.literal(" §e/wl resize <handle> <w> <h>§7 — 调整窗口分辨率§r"));
+		source.sendFeedback(Component.literal(" §e/wl resize <handle> <w> <h>§7 — 调整窗口分辨率（并作为该窗口全屏首选尺寸；不受全局分辨率限制）§r"));
+		source.sendFeedback(Component.literal(" §e/wl resolution [auto|<宽> <高>]§7 — 全局输出/全屏分辨率（auto=跟随 MC 窗口；显式 1–10000 持久化；未 resize 的窗口全屏跟随它，/wl resize 设过尺寸的窗口全屏用自身首选尺寸）§r"));
 		source.sendFeedback(Component.literal(" §e/wl settings list|set <key> <value>§7 — 查看/修改设置§r"));
 		source.sendFeedback(Component.literal(" §e/wl screen flat§7      — 直屏（默认，曲面角 0°）§r"));
 		source.sendFeedback(Component.literal(" §e/wl screen curve [角度]§7 — 曲面：屏幕边缘向你包绕（影院 IMAX 式内凹弧，大屏不用转头看两侧）；无参=默认 45°，10–120° 任意角度可用；弧面已做等距补偿（自动后移矢高），边缘不再放大§r"));
 		source.sendFeedback(Component.literal(" §e/wl screen angle <度数>§7 — 显式设曲面角（0–120，0=直屏），持久保存为默认角度；120° 为硬上限（≥180° 圆柱自叠，几何无意义）§r"));
 		source.sendFeedback(Component.literal(" §e/wl screen status§7     — 查看当前直屏/曲面模式与角度（仅本机视图生效，观众各自命令各自生效，不影响共享对端）§r"));
+		source.sendFeedback(Component.literal(" §e/wl brightness [0.2-3.0]§7 — 全部窗口默认亮度（0.2 变暗 / 1 原样 / 3 提亮；无参看当前，reset 恢复 1.0；持久化；窗口亮度不受 MC 昼夜/亮度/光影影响）§r"));
+		source.sendFeedback(Component.literal(" §e/wl childlayout [above|left|right|auto]§7 — 子窗口新开摆位（above=父窗正上方(默认，Y=父半高+间距+子半高，世界方块计)；left/right=父窗左/右侧同高(含曲面矢高安全余量)；auto=子宽≥父宽×0.6 取右否则上(父窗曲面核心时优先上，启发式)；无参看当前；持久化；仅新子窗生效，拖拽可覆写）§r"));
 		source.sendFeedback(Component.literal(" §e/wl localitems [auto|items|display]§7 — 显示档：auto=无 mod 服本地直显（默认）；items=可信无 mod 服客户端自维护物品（§c反作弊服可能判定刷物品§c）；display=强制直显；世界内设置按服务器记忆§r"));
 		source.sendFeedback(Component.literal(" §e/wl share start|stop|quality|preset|config|reset|info|resolution|stats <handle> [...]§7 — 共享管理（start/stop 支持 all 一键全部）§r"));
 		source.sendFeedback(Component.literal(" §e/wl share grant <handle> <player> [level] [时长]§7 / §erevoke <handle> <player>§7 / §eacl [handle]§7 — 按窗口授权（VIEW/INTERACT/CONTROL，限时如 10m/1h）与 ACL 报表§r"));
@@ -1445,6 +1477,9 @@ public class WaylandCraftCommand {
 		source.sendFeedback(Component.literal(" §egroundClearance§7 = §e" + wlc.settingsManager.getDoubleSetting(WaylandCraftSettings.GROUND_CLEARANCE) + "§r  §8(double, 窗口底部距地面最小净空格)§r"));
 		source.sendFeedback(Component.literal(" §emoveStep§7 = §e" + wlc.settingsManager.getDoubleSetting(WaylandCraftSettings.MOVE_STEP) + "§r  §8(double, 手动 Ctrl+方向键平移步长格)§r"));
 		source.sendFeedback(Component.literal(" §escreenCurveAngle§7 = §e" + wlc.settingsManager.getDoubleSetting(WaylandCraftSettings.SCREEN_CURVE_ANGLE) + "°§r  §8(double 0–120, 曲面角：0=直屏(默认)，>0 边缘向观看者包绕(IMAX 内凹)，任意角度可用；弧面自动等距补偿（后移矢高），边缘不再放大；120° 为几何硬上限；纯客户端视图状态，/wl screen flat|curve|angle|status)§r"));
+		source.sendFeedback(Component.literal(" §ewindowBrightness§7 = §e" + WindowBrightness.format(wlc.settings.getWindowBrightness()) + "§r  §8(double 0.2–3.0, 全部窗口默认亮度：<1 变暗 / 1 原样 / >1 提亮(过曝为预期)；本地+观众侧共享窗口即时生效；不受 MC 昼夜/亮度/光影影响；/wl brightness [值|reset])§r"));
+		source.sendFeedback(Component.literal(" §eglobalResolution§7 = §e" + wlc.settings.getGlobalResolution() + "§r  §8(string auto|WxH 1–10000, 全局输出/全屏分辨率：auto=跟随 MC 窗口(默认)；显式档 output 与未 resize 窗口全屏统一为该尺寸；/wl resolution [auto|<宽> <高>]；/wl resize 单窗尺寸不受它限制)§r"));
+		source.sendFeedback(Component.literal(" §echildWindowPlacement§7 = §e" + wlc.settings.getChildWindowPlacement() + "§r  §8(string above|left|right|auto, 子窗口新开摆位：above=父窗正上方(默认)；left/right=左/右侧同高(含曲面矢高余量)；auto=子宽≥父宽×0.6 取右否则上(父窗曲面核心优先上，启发式)；仅新子窗生效，/wl childlayout [above|left|right|auto])§r"));
 		// v0.14 嵌套输入法守护进程
 		source.sendFeedback(Component.literal(" §eimeNested§7 = §e" + wlc.settingsManager.getStringSetting(WaylandCraftSettings.IME_NESTED) + "§r  §8(auto|on|off, 嵌套 WAYLAND_DISPLAY 上拉起独立 fcitx5/ibus；/wl ime nested status 看裁决)§r"));
 		source.sendFeedback(Component.literal(" §eshaderCompat§7 = §e" + wlc.settingsManager.getStringSetting(WaylandCraftSettings.SHADER_COMPAT) + "§r  §8(auto|off, 光影激活时窗口纹理预补偿抗发灰压暗；当前光影: " + (dev.evvie.waylandcraft.render.IrisCompat.shaderPackName() != null ? dev.evvie.waylandcraft.render.IrisCompat.shaderPackName() : "无") + ")§r"));
@@ -1607,6 +1642,42 @@ public class WaylandCraftCommand {
 					source.sendFeedback(Component.literal("§a✔ §escreenCurveAngle§r = §e" + trimAngle(deg) + "°§r（" + (deg <= 0 ? "直屏" : "曲面，边缘向观看者包绕；弧面已等距补偿，边缘不放大") + "）"));
 					return 1;
 				}
+				// v1.6.4 任务2：窗口全局默认亮度（与 /wl brightness 同一持久化入口；读入越界 clamp）
+				case "windowBrightness" -> {
+					double b = WindowBrightness.parse(value);
+					if(Double.isNaN(b)) {
+						source.sendError(Component.literal("§c✘ windowBrightness 需要数字（范围 0.2–3.0，当前: " + value + "）§r"));
+						return 0;
+					}
+					wlc.settingsManager.setDoubleSetting(WaylandCraftSettings.WINDOW_BRIGHTNESS, b);
+					source.sendFeedback(Component.literal("§a✔ §ewindowBrightness§r = §e" + WindowBrightness.format(b) + "§r  §8(0.2–3.0，越界已 clamp；全部窗口即时生效)§r"));
+					return 1;
+				}
+				// v1.6.4 任务1：全局分辨率（与 /wl resolution 同一持久化入口）
+				case "globalResolution" -> {
+					String raw = value == null ? "" : value.trim();
+					boolean isAuto = raw.equalsIgnoreCase(WindowSizePolicy.AUTO);
+					WindowSizePolicy.Resolution r = WindowSizePolicy.parse(raw);
+					if(!isAuto && r == null) {
+						source.sendError(Component.literal("§c✘ globalResolution 只能是 auto 或 <宽>x<高>（1–10000，当前: " + value + "）§r"));
+						return 0;
+					}
+					String norm = isAuto ? WindowSizePolicy.AUTO : WindowSizePolicy.format(r.width(), r.height());
+					wlc.settingsManager.setStringSetting(WaylandCraftSettings.GLOBAL_RESOLUTION, norm);
+					source.sendFeedback(Component.literal("§a✔ §eglobalResolution§r = §e" + norm + "§r  §8(下一帧生效；/wl resize 单窗尺寸不受此限制)§r"));
+					return 1;
+				}
+				// v1.6.4 追加：子窗口新开摆位（与 /wl childlayout 同一持久化入口）
+				case "childWindowPlacement" -> {
+					ChildWindowPolicy.Placement p = ChildWindowPolicy.Placement.fromId(value);
+					if(p == null) {
+						source.sendError(Component.literal("§c✘ childWindowPlacement 只能是 above|left|right|auto（当前: " + value + "）§r"));
+						return 0;
+					}
+					wlc.settingsManager.setStringSetting(WaylandCraftSettings.CHILD_WINDOW_PLACEMENT, p.id());
+					source.sendFeedback(Component.literal("§a✔ §echildWindowPlacement§r = §e" + p.id() + "§r  §8(已持久化；仅影响之后新开的 auto-child，已存在子窗不瞬移；拖拽可覆写)§r"));
+					return 1;
+				}
 				case "hideCursor" -> {
 					wlc.settingsManager.setBooleanSetting(WaylandCraftSettings.HIDE_CURSOR, Boolean.parseBoolean(value));
 					source.sendFeedback(Component.literal("§a✔ §ehideCursor§r = §e" + value + "§r"));
@@ -1701,7 +1772,7 @@ public class WaylandCraftCommand {
 				}
 				default -> {
 					source.sendError(Component.literal("§c✘ Unknown setting: §f" + key + "§r"));
-					source.sendFeedback(Component.literal(" §7Available: pixelsPerBlock, windowAntialiasing, focusOnHover, hideCursor, layoutEnabled, layoutAutoJoin, layoutRadius, layoutSpacing, layoutStackSpacing, moveStep§r"));
+					source.sendFeedback(Component.literal(" §7Available: pixelsPerBlock, windowAntialiasing, focusOnHover, hideCursor, layoutEnabled, layoutAutoJoin, layoutRadius, layoutSpacing, layoutStackSpacing, moveStep, windowBrightness, childWindowPlacement§r"));
 					return 0;
 				}
 			}
@@ -1797,6 +1868,93 @@ public class WaylandCraftCommand {
 	/** 角度回显格式：整数值去尾 .0。 */
 	private static String trimAngle(double deg) {
 		return deg == Math.rint(deg) ? String.valueOf((long) deg) : String.valueOf(deg);
+	}
+
+	// ===== v1.6.4 任务2：/wl brightness =====
+
+	/** /wl brightness — 无参查看当前全局窗口亮度与用法提示。 */
+	private static int showWindowBrightness(CommandContext<FabricClientCommandSource> context) {
+		FabricClientCommandSource source = context.getSource();
+		WaylandCraft wlc = WaylandCraft.instance;
+		if(wlc == null || wlc.settingsManager == null || wlc.settings == null) {
+			source.sendError(Component.literal("§c✘ Settings not initialized§r"));
+			return 0;
+		}
+		double v = wlc.settings.getWindowBrightness();
+		source.sendFeedback(Component.literal(" §e窗口亮度§7 = §e" + WindowBrightness.format(v) + "§7  §8(范围 " + WindowBrightness.format(WindowBrightness.MIN) + "–" + WindowBrightness.format(WindowBrightness.MAX)
+				+ "，默认 1=原样；<1 变暗 / >1 提亮；作用全部本地窗口与观众侧共享窗口，持久化且不受 MC 昼夜/亮度/光影影响)§r"));
+		source.sendFeedback(Component.literal(" §7用法：§e/wl brightness <0.2-3.0>§7 设置；§e/wl brightness reset§7 恢复 1.0；§e/wl settings list§7 可查看同键 windowBrightness§r"));
+		return 1;
+	}
+
+	/** /wl brightness reset — 恢复默认 1.0（逐值恒等）。 */
+	private static int resetWindowBrightness(CommandContext<FabricClientCommandSource> context) {
+		return applyWindowBrightness(context, WindowBrightness.DEFAULT);
+	}
+
+	/** /wl brightness <0.2-3.0> — 写 settings.windowBrightness 并回显。 */
+	private static int setWindowBrightness(CommandContext<FabricClientCommandSource> context) {
+		double raw = DoubleArgumentType.getDouble(context, "value");
+		return applyWindowBrightness(context, raw);
+	}
+
+	private static int applyWindowBrightness(CommandContext<FabricClientCommandSource> context, double raw) {
+		FabricClientCommandSource source = context.getSource();
+		WaylandCraft wlc = WaylandCraft.instance;
+		if(wlc == null || wlc.settingsManager == null) {
+			source.sendError(Component.literal("§c✘ Settings not initialized§r"));
+			return 0;
+		}
+		double v = WindowBrightness.clamp(raw);
+		wlc.settingsManager.setDoubleSetting(WaylandCraftSettings.WINDOW_BRIGHTNESS, v);
+		String effect = v < 1.0 ? "变暗" : (v > 1.0 ? "提亮（超 1 区域过曝为预期）" : "原样（恒等）");
+		source.sendFeedback(Component.literal("§a✔ §e窗口亮度§r = §e" + WindowBrightness.format(v) + "§r（" + effect
+				+ "）  §8(全部本地窗口+观众侧共享窗口即时生效，已持久化；与 MC 昼夜/亮度设置无关)§r"));
+		return 1;
+	}
+
+	// ===== v1.6.4 追加：/wl childlayout 子窗口新开摆位 =====
+
+	/** /wl childlayout — 无参查看当前子窗口摆位与用法提示。 */
+	private static int showChildLayout(CommandContext<FabricClientCommandSource> context) {
+		FabricClientCommandSource source = context.getSource();
+		WaylandCraft wlc = WaylandCraft.instance;
+		if(wlc == null || wlc.settingsManager == null || wlc.settings == null) {
+			source.sendError(Component.literal("§c✘ Settings not initialized§r"));
+			return 0;
+		}
+		String current = wlc.settings.getChildWindowPlacement();
+		source.sendFeedback(Component.literal(" §e子窗口摆位§7 = §e" + current + "§7（" + describeChildLayout(current) + "）§r"));
+		source.sendFeedback(Component.literal(" §7用法：§e/wl childlayout above|left|right|auto§7 设置并持久化；"
+				+ "§8above=父窗正上方(默认，同 x/z，Y=父半高+间距+子半高，世界方块计)；left/right=父窗左/右侧同高(含曲面矢高安全余量)；"
+				+ "auto=子窗宽≥父窗宽×0.6 取右否则上(父窗曲面核心时优先上；启发式，可用 /wl childlayout 或拖拽覆写)；"
+				+ "仅影响之后新开的 auto-child，已存在子窗不瞬移；拖拽子窗可覆写相对偏移§r"));
+		return 1;
+	}
+
+	/** /wl childlayout above|left|right|auto — 写 settings.childWindowPlacement 并回显。 */
+	private static int applyChildLayout(CommandContext<FabricClientCommandSource> context, ChildWindowPolicy.Placement mode) {
+		FabricClientCommandSource source = context.getSource();
+		WaylandCraft wlc = WaylandCraft.instance;
+		if(wlc == null || wlc.settingsManager == null) {
+			source.sendError(Component.literal("§c✘ Settings not initialized§r"));
+			return 0;
+		}
+		String id = mode.id();
+		wlc.settingsManager.setStringSetting(WaylandCraftSettings.CHILD_WINDOW_PLACEMENT, id);
+		source.sendFeedback(Component.literal("§a✔ §e子窗口摆位§r = §e" + id + "§r（" + describeChildLayout(id)
+				+ "）  §8(已持久化；仅影响之后新开的 auto-child，已存在子窗不瞬移；拖拽可覆写；/wl settings list 同键 childWindowPlacement)§r"));
+		return 1;
+	}
+
+	/** 摆位模式中文说明（与 /wl childlayout 回显共用）。 */
+	private static String describeChildLayout(String id) {
+		return switch(id) {
+			case ChildWindowPolicy.PLACEMENT_LEFT -> "左侧：父窗中心左方（同高度；含父窗曲面矢高安全余量；子窗 Y 仍做地面钳制）";
+			case ChildWindowPolicy.PLACEMENT_RIGHT -> "右侧：父窗中心右方（同高度；含父窗曲面矢高安全余量；子窗 Y 仍做地面钳制）";
+			case ChildWindowPolicy.PLACEMENT_AUTO -> "自动：子窗宽 ≥ 父窗宽×0.6 → 右侧（配套大窗如 DevTools/并排编辑器），否则上方；父窗当前为曲面核心时优先上方（启发式，可用 /wl childlayout 或拖拽覆写）";
+			default -> "上方：父窗正上方（同 x/z，Y = 父半高 + 间距 + 子半高，世界方块计；弧面顶点不影响抬升；默认）";
+		};
 	}
 
 	// ===== 桌面窗口捕获 =====
@@ -2005,7 +2163,10 @@ public class WaylandCraftCommand {
 			return 0;
 		}
 
-		wlc.bridge.resizeToplevelInteractive(toplevel, width, height);
+		// 用户显式 resize：只受 1..10000 自身边界约束，不受全局分辨率裁剪；
+		// 同时写入该 toplevel 首选尺寸，应用内切全屏时优先使用它（见 WaylandCraftBridge）。
+		WindowSizePolicy.Resolution target = WindowSizePolicy.userResizeTarget(width, height);
+		wlc.bridge.resizeToplevelInteractive(toplevel, target.width(), target.height());
 		// 分辨率变化后立即重新执行垂直钳制（底部不低于地面 0.4 格），
 		// 不等下一帧 updateWorld 的 clampIfResized。
 		WindowDisplay display = wlc.getDisplay(toplevel);
@@ -2014,7 +2175,56 @@ public class WaylandCraftCommand {
 			display.clampVertical();
 		}
 		String alias = getWindowAlias(toplevel);
-		source.sendFeedback(Component.literal("§a✔ Resized §f" + alias + "§r → §e" + width + "x" + height + "§r"));
+		source.sendFeedback(Component.literal("§a✔ Resized §f" + alias + "§r → §e" + target.width() + "x" + target.height() + "§r§7（已记为全屏首选尺寸）§r"));
+		return 1;
+	}
+
+	// ===== v1.6.4 任务1：/wl resolution 全局分辨率 =====
+
+	/** /wl resolution — 无参显示当前全局分辨率与用法。 */
+	private static int showGlobalResolution(CommandContext<FabricClientCommandSource> context) {
+		FabricClientCommandSource source = context.getSource();
+		WaylandCraft wlc = WaylandCraft.instance;
+		if(wlc == null || wlc.settingsManager == null || wlc.settings == null) {
+			source.sendError(Component.literal("§c✘ Settings not initialized§r"));
+			return 0;
+		}
+		String setting = wlc.settings.getGlobalResolution();
+		WindowSizePolicy.Resolution explicit = WindowSizePolicy.parse(setting);
+		String desc = explicit == null
+				? "auto（跟随 Minecraft 窗口大小，默认/旧行为）"
+				: explicit.width() + "x" + explicit.height() + "（全局输出与未单独 resize 窗口的全屏尺寸）";
+		source.sendFeedback(Component.literal(" §e全局分辨率§7 = §e" + desc + " §r"));
+		source.sendFeedback(Component.literal(" §7用法：§e/wl resolution <宽> <高>§7 设全局（1–10000）；§e/wl resolution auto§7 恢复跟随 MC 窗口；单窗口尺寸用 §e/wl resize <handle> <宽> <高>§7（不受全局限制，全屏优先用该尺寸）§r"));
+		return 1;
+	}
+
+	/** /wl resolution auto — 恢复默认自动档（逐值回到跟随 MC 窗口的旧行为）。 */
+	private static int resetGlobalResolution(CommandContext<FabricClientCommandSource> context) {
+		FabricClientCommandSource source = context.getSource();
+		WaylandCraft wlc = WaylandCraft.instance;
+		if(wlc == null || wlc.settingsManager == null || wlc.settings == null) {
+			source.sendError(Component.literal("§c✘ Settings not initialized§r"));
+			return 0;
+		}
+		wlc.settingsManager.setStringSetting(WaylandCraftSettings.GLOBAL_RESOLUTION, WindowSizePolicy.AUTO);
+		source.sendFeedback(Component.literal("§a✔ §e全局分辨率§r = §eauto§r（跟随 MC 窗口；已持久化，下一帧生效）"));
+		return 1;
+	}
+
+	/** /wl resolution <width> <height> — 设置全局输出/全屏分辨率（1..10000）。 */
+	private static int setGlobalResolution(CommandContext<FabricClientCommandSource> context) {
+		FabricClientCommandSource source = context.getSource();
+		int width = IntegerArgumentType.getInteger(context, "width");
+		int height = IntegerArgumentType.getInteger(context, "height");
+		WaylandCraft wlc = WaylandCraft.instance;
+		if(wlc == null || wlc.settingsManager == null || wlc.settings == null) {
+			source.sendError(Component.literal("§c✘ Settings not initialized§r"));
+			return 0;
+		}
+		String norm = WindowSizePolicy.format(width, height);
+		wlc.settingsManager.setStringSetting(WaylandCraftSettings.GLOBAL_RESOLUTION, norm);
+		source.sendFeedback(Component.literal("§a✔ §e全局分辨率§r = §e" + norm + "§r  §8(已持久化，下一帧生效；未单独 /wl resize 的窗口全屏用此尺寸；/wl resize 的单窗尺寸不受此限制)§r"));
 		return 1;
 	}
 
@@ -3303,36 +3513,6 @@ public class WaylandCraftCommand {
 			source.sendError(Component.literal("§c✘ Invalid permission: " + permStr + " (NONE/VIEW/INTERACT/CONTROL)§r"));
 			return null;
 		}
-	}
-
-	// ===== ⑩ v1.5.0 沉浸模式（/wl immerse）=====
-	//
-	// 进入"特效空间"专注用窗口：世界内容隐藏、星空穹顶包裹、窗口照常渲染。
-	// 隐私由服务端权威执行（still 冻结原地 / ghost 取消追踪），vanilla 服降级
-	// local-only 纯特效（无隐私承诺，状态行如实标注）。
-
-	private static int immerse(CommandContext<FabricClientCommandSource> context, boolean enable, String mode) {
-		WaylandCraft wlc = WaylandCraft.instance;
-		if(wlc == null || wlc.immerseManager == null) {
-			context.getSource().sendError(Component.literal("§c✘ WaylandCraft not initialized§r"));
-			return 0;
-		}
-		String feedback = wlc.immerseManager.toggle(enable, mode);
-		if(feedback != null) {
-			context.getSource().sendFeedback(Component.literal(feedback));
-		}
-		return 1;
-	}
-
-	private static int immerseStatus(CommandContext<FabricClientCommandSource> context) {
-		WaylandCraft wlc = WaylandCraft.instance;
-		if(wlc == null || wlc.immerseManager == null) {
-			context.getSource().sendError(Component.literal("§c✘ WaylandCraft not initialized§r"));
-			return 0;
-		}
-		context.getSource().sendFeedback(Component.literal("§7immerse: §f" + wlc.immerseManager.statusLine()
-			+ " §8(/wl immerse on [still|ghost] | off)§r"));
-		return 1;
 	}
 
 	// ===== ⑥ 全局状态摘要（/wl status）=====

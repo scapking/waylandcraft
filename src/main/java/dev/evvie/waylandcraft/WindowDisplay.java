@@ -99,6 +99,18 @@ public class WindowDisplay {
 		return down.scale(pixelScale() * viewScale);
 	}
 	
+	/**
+	 * 当前几何宽度/高度换算到世界方块：width/height 为像素（geometry px），
+	 * 每像素世界长度 = pixelScale() × viewScale（与 localX/localY、clampVertical 同口径）。
+	 */
+	public double widthBlocks() {
+		return ChildWindowPolicy.dimensionBlocks(width, pixelScale(), viewScale);
+	}
+	
+	public double heightBlocks() {
+		return ChildWindowPolicy.dimensionBlocks(height, pixelScale(), viewScale);
+	}
+	
 	// World coordinates of the window geometry origin
 	public Vec3 origin() {
 		return pivot.add(localX().scale(-width/2)).add(localY().scale(-height/2));

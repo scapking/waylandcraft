@@ -512,6 +512,34 @@ impl BridgeState {
     }
 }
 
+/// v1.6.4 任务1：每窗全屏首选尺寸（Java 侧用户显式 `/wl resize` / ResizeGrab 设定）。
+///
+/// 存放在该 toplevel 的 `wl_surface` UserDataMap 上：随 surface 生命周期自动回收，
+/// 不需要额外的清理表。`UserDataMap` 本身只能 `insert_if_missing`（append-only，
+/// 无法替换/删除同类型节点），所以内层用 `Mutex<Option<..>>` 支持重复 fullscreen
+/// 调用更新首选或 (0,0) 清除首选；锁中毒时读取方回退 output 尺寸（不 panic）。
+struct FullscreenPreferredSize(Mutex<Option<(i32, i32)>>);
+
+/// 纯函数：规范化 JNI 传入的首选尺寸——两维都 >0 才有效，其余（(0,0)/负数/
+/// 只给一维）视为未设（清除首选，走 output.size()）。
+fn normalize_fullscreen_preference(width: jint, height: jint) -> Option<(i32, i32)> {
+    if width > 0 && height > 0 {
+        Some((width, height))
+    } else {
+        None
+    }
+}
+
+/// 纯函数：全屏目标尺寸选择——有首选（用户显式设置）用首选，否则用 output 新尺寸。
+/// output_resize / toplevel_fullscreen 共用同一优先级，避免两处漂移。
+fn resolve_fullscreen_size(
+    preferred: Option<(i32, i32)>,
+    output_width: i32,
+    output_height: i32,
+) -> (i32, i32) {
+    preferred.unwrap_or((output_width, output_height))
+}
+
 fn jptr_to_ref<T>(ptr: jlong) -> Option<&'static T> {
     let ptr = (ptr as usize) as *const T;
     if ptr.is_null() {
@@ -590,6 +618,11 @@ bind_java_type! {
             name = "toplevelPid",
             fn = toplevel_pid,
         },
+        static extern fn toplevel_parent {
+            sig = (instance: jlong, toplevel_handle: jlong) -> jlong,
+            name = "toplevelParent",
+            fn = toplevel_parent,
+        },
         static extern fn toplevel_resize {
             sig = (
                 toplevel_handle: jlong,
@@ -640,7 +673,7 @@ bind_java_type! {
             fn = toplevel_maximize,
         },
         static extern fn toplevel_fullscreen {
-            sig = (instance: jlong, toplevel_handle: jlong),
+            sig = (instance: jlong, toplevel_handle: jlong, width: jint, height: jint),
             fn = toplevel_fullscreen,
         },
         static extern fn popups {
@@ -3102,9 +3135,19 @@ fn output_resize<'local>(
     instance.state.output.resize(width, height);
 
     for toplevel in instance.state.xdg_state.toplevel_surfaces() {
+        // v1.6.4 任务1：有用户首选尺寸的全屏 toplevel 保持首选（不被 output 新尺寸
+        // 覆盖）；没有首选的才跟随新 output 尺寸（旧行为/全局分辨率档）。
+        let preferred = with_states(toplevel.wl_surface(), |states| {
+            states
+                .data_map
+                .get::<FullscreenPreferredSize>()
+                .and_then(|entry| entry.0.lock().ok())
+                .and_then(|guard| *guard)
+        });
+        let (target_w, target_h) = resolve_fullscreen_size(preferred, width, height);
         toplevel.with_pending_state(|state| {
             if state.states.contains(xdg_toplevel::State::Fullscreen) {
-                state.size = Some(Size::new(width, height));
+                state.size = Some(Size::new(target_w, target_h));
             }
         });
 
@@ -3299,6 +3342,38 @@ fn toplevel_pid<'local>(
     }
 }
 
+/// v1.6.4 任务2：读取 xdg_toplevel.parent（transient-for）并映射回本合成器
+/// 已知 alive toplevel 句柄；父不存在/未指向已知 toplevel/任何异常 → 0。
+fn toplevel_parent<'local>(
+    _env: &mut Env<'local>,
+    _class: JClass<'local>,
+    instance: jlong,
+    toplevel_handle: jlong,
+) -> Result<jlong, BridgeError> {
+    let instance = jptr_to_instance!(instance, "toplevelParent")?;
+    let toplevel = jptr_to_toplevel!(toplevel_handle, "toplevelParent")?;
+
+    let parent_surface = match toplevel.parent() {
+        None => return Ok(0),
+        Some(parent_surface) => parent_surface,
+    };
+
+    // 与 toplevels() 同源刷新/清理句柄表：返回的父句柄必须落在当前 alive 表中。
+    insert_all(
+        &mut instance.bridge.toplevels,
+        instance.state.xdg_state.toplevel_surfaces(),
+    );
+    instance.bridge.toplevels.retain(|t| t.alive());
+
+    for parent in &instance.bridge.toplevels {
+        if *parent.wl_surface() == parent_surface {
+            return Ok(get_handle(&instance.bridge.toplevels, parent));
+        }
+    }
+
+    Ok(0)
+}
+
 fn toplevel_resize<'local>(
     _env: &mut Env<'local>,
     _class: JClass<'local>,
@@ -3371,14 +3446,36 @@ fn toplevel_fullscreen<'local>(
     _class: JClass<'local>,
     instance: jlong,
     toplevel_handle: jlong,
+    width: jint,
+    height: jint,
 ) -> Result<(), BridgeError> {
     let instance = jptr_to_instance!(instance, "toplevelFullscreen")?;
     let toplevel = jptr_to_toplevel!(toplevel_handle, "toplevelFullscreen")?;
 
+    // v1.6.4 任务1：width/height 为 Java 侧用户显式首选尺寸（>0）；(0,0)/非法
+    // 表示未设/清除首选，全屏目标走 output.size()（旧行为/全局分辨率档）。
+    let preferred = normalize_fullscreen_preference(width, height);
+    let output = instance.state.output.size();
+    let (target_w, target_h) =
+        resolve_fullscreen_size(preferred, output.w, output.h);
+
     toplevel.with_pending_state(|state| {
-        let output = &instance.state.output;
-        state.size = Some(output.size());
+        state.size = Some(Size::new(target_w, target_h));
         state.states.set(xdg_toplevel::State::Fullscreen);
+    });
+
+    // 首选尺寸存到 wl_surface 的 UserDataMap，供 output_resize 循环判断是否覆盖。
+    // 先 insert_if_missing 建槽，再写入（含清除）同一 Mutex 槽；锁中毒回落忽略。
+    with_states(toplevel.wl_surface(), |states| {
+        states
+            .data_map
+            .insert_if_missing(|| FullscreenPreferredSize(Mutex::new(None)));
+        if let Some(entry) = states.data_map.get::<FullscreenPreferredSize>() {
+            match entry.0.lock() {
+                Ok(mut guard) => *guard = preferred,
+                Err(poisoned) => *poisoned.into_inner() = preferred,
+            }
+        }
     });
 
     toplevel.send_configure();
@@ -4302,6 +4399,41 @@ mod handle_tests {
         remove_element(&mut v, (alias.as_ref() as *const u32) as usize as jlong);
         assert_eq!(v.len(), 1, "等值但不同地址的句柄不得删除存活元素");
         let _ = alias;
+    }
+}
+
+#[cfg(test)]
+mod fullscreen_size_tests {
+    use super::{normalize_fullscreen_preference, resolve_fullscreen_size};
+
+    #[test]
+    fn preferred_size_requires_both_positive_dimensions() {
+        assert_eq!(normalize_fullscreen_preference(1080, 1920), Some((1080, 1920)));
+        assert_eq!(normalize_fullscreen_preference(0, 0), None);
+        assert_eq!(normalize_fullscreen_preference(1080, 0), None);
+        assert_eq!(normalize_fullscreen_preference(0, 1920), None);
+        assert_eq!(normalize_fullscreen_preference(-1, 500), None);
+    }
+
+    #[test]
+    fn preferred_size_wins_over_output_size() {
+        // 用户显式 /wl resize 1080x1920 后 output 变化（1920x1080）→ 全屏保持首选。
+        assert_eq!(
+            resolve_fullscreen_size(Some((1080, 1920)), 1920, 1080),
+            (1080, 1920)
+        );
+        // 即使首选比 output 小也不被裁剪（用户红线）。
+        assert_eq!(
+            resolve_fullscreen_size(Some((320, 200)), 1920, 1080),
+            (320, 200)
+        );
+    }
+
+    #[test]
+    fn no_preferred_size_follows_output() {
+        // 未设首选的窗口：旧行为/全局分辨率档——跟随 output 新尺寸。
+        assert_eq!(resolve_fullscreen_size(None, 1600, 900), (1600, 900));
+        assert_eq!(resolve_fullscreen_size(None, 1920, 1080), (1920, 1080));
     }
 }
 

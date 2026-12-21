@@ -26,9 +26,29 @@ static CAPTURE: Mutex<Option<CaptureEntry>> = Mutex::new(None);
 /// portal handle token 序列号（同进程内单调，配合 pid 保证跨重启唯一）
 static TOKEN_SEQ: AtomicU64 = AtomicU64::new(0);
 
+/// CreateSession 的 NoReply 重试上限（初始调用之外最多再试 2 次）。
+const CREATE_SESSION_MAX_RETRIES: u32 = 2;
+/// portal 崩溃后由 D-Bus 自动激活重启的等待窗口。
+const CREATE_SESSION_RETRY_DELAY_MS: u64 = 700;
+
 fn portal_token(prefix: &str) -> String {
     let seq = TOKEN_SEQ.fetch_add(1, Ordering::Relaxed);
-    format!("{}{}-{}", prefix, std::process::id(), seq)
+    // v1.6.4 批 3：token 必须是合法 D-Bus object path 元素（[A-Za-z0-9_]，
+    // 以字母开头）。旧格式 "{prefix}{pid}-{seq}" 含 '-'，会触发 portal 1.20.3
+    // 的 SIGSEGV（CreateSession 得到 NoReply）；统一改为下划线分隔。
+    format!("{}{}_{}", prefix, std::process::id(), seq)
+}
+
+/// 纯函数（可单测）：gdbus 错误文本是否表示门户在调用期间崩溃/退出
+/// （D-Bus NoReply: Message recipient disconnected from message bus without replying）。
+/// portal 崩溃后 D-Bus 会自动拉起新实例，CreateSession 是幂等可重试步骤。
+fn is_no_reply_error(error: &str) -> bool {
+    error.contains("NoReply")
+}
+
+/// 纯函数：CreateSession 是否应在本次失败后重试（仅 NoReply 且未超上限）。
+fn should_retry_create_session(attempt: u32, error: &str) -> bool {
+    attempt < CREATE_SESSION_MAX_RETRIES && is_no_reply_error(error)
 }
 
 #[derive(Clone)]
@@ -78,7 +98,7 @@ fn gdbus_call(args: &[&str]) -> Result<String, String> {
 ///
 /// **v1.5.2 issue3 代码级 bug① 修复**：旧实现取"行内第一个数字"——
 /// monitor 的信号行自带 object path
-/// `signal[6, /org/freedesktop/portal/desktop/request/1_60/wcr4242-3, …, Response, (uint32 0, …)]`，
+/// `signal[6, /org/freedesktop/portal/desktop/request/1_60/wcr4242_3, …, Response, (uint32 0, …)]`，
 /// `1_60` 里的 "1" 先于 Response 参数被当成 code → **成功应答也判成 code=1
 /// → 假失败**。现在锚定行内第一个 "Response"，取其后第一个**独立**数字：
 /// - uintNN/intNN 类型名的一部分（数字紧跟字母/下划线）跳过——与
@@ -130,7 +150,8 @@ struct PortalWaiter {
 }
 
 fn spawn_response_waiter(token: &str, timeout_secs: u64) -> Result<PortalWaiter, String> {
-    // token 字符集 [A-Za-z0-9-]（portal_token 生成），单引号包裹安全。
+    // token 字符集 [A-Za-z0-9_]（portal_token 生成），单引号包裹安全；
+    // grep -F 按完整 token 子串匹配 request 对象路径（新下划线格式仍含前缀与 token）。
     let shell_cmd = format!(
         "timeout {} gdbus monitor --session --dest org.freedesktop.portal.Desktop 2>/dev/null | grep -m1 -F -- '{}'",
         timeout_secs, token
@@ -236,63 +257,98 @@ pub fn start_portal_capture() -> Result<u32, String> {
 
     // 1. CreateSession
     // P1-4：token 固定 wcs1/wcr1 → 第二次 start 被 portal 以重复 token 拒绝。
-    // 改为 pid+自增序列，进程内单调、重启后仍唯一。
-    let tok_session = portal_token("wcs");
-    let tok_request = portal_token("wcr");
-    portal_log!("[portal] step 1/4 CreateSession (session_token={tok_session} request_token={tok_request})...");
-    // 时序（bug② 修复）：先订阅，再发调用。
-    let waiter = spawn_response_waiter(&tok_request, 10)?;
-    let session_opts = format!(
-        "{{'session_handle_token': <'{}'>, 'handle_token': <'{}'>}}",
-        tok_session, tok_request
-    );
-    let out = match gdbus_call(&[
-        "call", "--session",
-        "--dest", "org.freedesktop.portal.Desktop",
-        "--object-path", "/org/freedesktop/portal/desktop",
-        "--method", "org.freedesktop.portal.ScreenCast.CreateSession",
-        &session_opts,
-    ]) {
-        Ok(v) => v,
-        Err(e) => {
-            waiter.abort();
-            portal_log!("[portal] step 1/4 FAILED: call: {e}");
-            return Err(format!("CreateSession call failed: {e}"));
-        }
-    };
-    // 返回: (objectpath '/org/.../wcr…',)
-    let req1 = match extract_object_path(&out) {
-        Ok(p) => p,
-        Err(e) => {
-            waiter.abort();
-            portal_log!("[portal] step 1/4 FAILED: reply path ({e}) in: {}", crate::utils::truncate_chars(&out, 120));
-            return Err(format!("CreateSession reply path: {e}"));
-        }
-    };
-    portal_log!("[portal] step 1/4 request object: {req1}");
+    // 改为 pid+自增序列，进程内单调、重启后仍唯一（v1.6.4：下划线分隔）。
+    // v1.6.4 批 3：每轮（含重试）都生成**新 token** 并新建 waiter——失败
+    // attempt 可能已在 portal 侧留下同名 session/request，复用 token 会被
+    // 拒绝；失败路径先 abort() 回收 monitor 子进程再重试（不泄漏管道）。
+    let session = {
+        let mut attempt: u32 = 0;
+        loop {
+            let tok_session = portal_token("wcs");
+            let tok_request = portal_token("wcr");
+            if attempt == 0 {
+                portal_log!(
+                    "[portal] step 1/4 CreateSession (session_token={tok_session} request_token={tok_request})..."
+                );
+            } else {
+                portal_log!(
+                    "[portal] step 1/4 CreateSession retry {}/{} (session_token={tok_session} request_token={tok_request})...",
+                    attempt, CREATE_SESSION_MAX_RETRIES
+                );
+            }
+            // 时序（bug② 修复）：先订阅，再发调用。
+            let waiter = match spawn_response_waiter(&tok_request, 10) {
+                Ok(w) => w,
+                Err(e) => {
+                    portal_log!("[portal] step 1/4 FAILED: monitor: {e}");
+                    return Err(format!("CreateSession monitor: {e}"));
+                }
+            };
+            let session_opts = format!(
+                "{{'session_handle_token': <'{}'>, 'handle_token': <'{}'>}}",
+                tok_session, tok_request
+            );
+            let out = match gdbus_call(&[
+                "call", "--session",
+                "--dest", "org.freedesktop.portal.Desktop",
+                "--object-path", "/org/freedesktop/portal/desktop",
+                "--method", "org.freedesktop.portal.ScreenCast.CreateSession",
+                &session_opts,
+            ]) {
+                Ok(v) => v,
+                Err(e) => {
+                    waiter.abort();
+                    if should_retry_create_session(attempt, &e) {
+                        attempt += 1;
+                        portal_log!(
+                            "[portal] step 1/4 retry after NoReply ({}/{}, {}ms 后重建 waiter 与新 token): {}",
+                            attempt, CREATE_SESSION_MAX_RETRIES, CREATE_SESSION_RETRY_DELAY_MS, e
+                        );
+                        std::thread::sleep(std::time::Duration::from_millis(
+                            CREATE_SESSION_RETRY_DELAY_MS,
+                        ));
+                        continue;
+                    }
+                    portal_log!("[portal] step 1/4 FAILED: call: {e}");
+                    return Err(format!("CreateSession call failed: {e}"));
+                }
+            };
+            // 返回: (objectpath '/org/.../wcr…',)
+            let req1 = match extract_object_path(&out) {
+                Ok(p) => p,
+                Err(e) => {
+                    waiter.abort();
+                    portal_log!("[portal] step 1/4 FAILED: reply path ({e}) in: {}", crate::utils::truncate_chars(&out, 120));
+                    return Err(format!("CreateSession reply path: {e}"));
+                }
+            };
+            portal_log!("[portal] step 1/4 request object: {req1}");
 
-    let (code, create_response) = match waiter.wait() {
-        Ok(v) => v,
-        Err(e) => {
-            portal_log!("[portal] step 1/4 FAILED: {e}");
-            return Err(format!("CreateSession response: {e}"));
+            let (code, create_response) = match waiter.wait() {
+                Ok(v) => v,
+                Err(e) => {
+                    portal_log!("[portal] step 1/4 FAILED: {e}");
+                    return Err(format!("CreateSession response: {e}"));
+                }
+            };
+            if code != 0 {
+                portal_log!("[portal] step 1/4 FAILED: portal 返回 code={code}（0=成功 1=用户取消 2=其他）");
+                return Err(format!("CreateSession refused: code={code}"));
+            }
+            // session_handle 从 Response 中提取，而不是靠固定 token 硬编码推导
+            // （硬编码 replace("wcr1","wcs1") 依赖 handle_token 恰好是 wcr1/wcs1，
+            //   一旦 portal 返回不同 token 就会得到错误路径）
+            let session = match extract_session_handle(&create_response) {
+                Some(s) => s,
+                None => {
+                    portal_log!("[portal] step 1/4 FAILED: cannot extract session_handle");
+                    return Err("CreateSession: cannot extract session_handle from Response".to_string());
+                }
+            };
+            portal_log!("[portal] step 1/4 OK — session={session}");
+            break session;
         }
     };
-    if code != 0 {
-        portal_log!("[portal] step 1/4 FAILED: portal 返回 code={code}（0=成功 1=用户取消 2=其他）");
-        return Err(format!("CreateSession refused: code={code}"));
-    }
-    // session_handle 从 Response 中提取，而不是靠固定 token 硬编码推导
-    // （硬编码 replace("wcr1","wcs1") 依赖 handle_token 恰好是 wcr1/wcs1，
-    //   一旦 portal 返回不同 token 就会得到错误路径）
-    let session = match extract_session_handle(&create_response) {
-        Some(s) => s,
-        None => {
-            portal_log!("[portal] step 1/4 FAILED: cannot extract session_handle");
-            return Err("CreateSession: cannot extract session_handle from Response".to_string());
-        }
-    };
-    portal_log!("[portal] step 1/4 OK — session={session}");
 
     // 会话已建立——立即登记，此后任何失败路径都能被 stop_portal_capture 关闭
     match CAPTURE.lock() {
@@ -304,6 +360,9 @@ pub fn start_portal_capture() -> Result<u32, String> {
         Err(e) => return Err(format!("lock: {e}")),
     }
 
+    // 说明（v1.6.4）：仅 CreateSession 对 NoReply 重试（上一步已覆盖 portal
+    // 崩溃/重启场景）；后续步骤若 NoReply 说明会话已随 portal 崩溃，直接报错
+    // 由 stop_portal_capture 清理，不自动重试以免重复弹选窗确认。
     // 2. SelectSources
     let tok_select = portal_token("wcr");
     portal_log!("[portal] step 2/4 SelectSources (token={tok_select})...");
@@ -740,7 +799,7 @@ mod portal_tests {
         // gdbus monitor 真实信号行：前缀数字 "6"、object path 的 "1_60" 与
         // unique name ":1.24" 全部出现在 Response 之前——旧"行内第一个数字"
         // 把它们当码，成功应答（uint32 0）被判成非 0 → 假失败。
-        let line = "signal[6, /org/freedesktop/portal/desktop/request/1_60/wcr4242-3, :1.24, org.freedesktop.portal.Request, Response, (uint32 0, {})]";
+        let line = "signal[6, /org/freedesktop/portal/desktop/request/1_60/wcr4242_3, :1.24, org.freedesktop.portal.Request, Response, (uint32 0, {})]";
         assert_eq!(parse_response_code(line), Some(0));
     }
 
@@ -750,7 +809,7 @@ mod portal_tests {
         assert_eq!(parse_response_code("Response (0, {'x': <1>})"), Some(0));
         // 取消=1、其他=2 必须如实透出（聊天回执带码值）
         assert_eq!(parse_response_code("Response (uint32 1, @a{sv} {})"), Some(1));
-        let cancelled = "signal[3, /org/freedesktop/portal/desktop/request/1_9/wcr7-2, :1.11, org.freedesktop.portal.Request, Response, (uint32 2, {\"message\": <'user dismissed'>})]";
+        let cancelled = "signal[3, /org/freedesktop/portal/desktop/request/1_9/wcr7_2, :1.11, org.freedesktop.portal.Request, Response, (uint32 2, {\"message\": <'user dismissed'>})]";
         assert_eq!(parse_response_code(cancelled), Some(2));
         // JSON 双引号风格：payload 里 "1_7" 在应答码之后，不干扰
         assert_eq!(parse_response_code("\"Response (0, {\\\"x\\\": <'1_7'>})\""), Some(0));
@@ -773,38 +832,97 @@ mod portal_tests {
     #[test]
     fn portal_tokens_are_unique_and_valid_dbus_tokens() {
         // P1-4：固定 wcs1/wcr1 会让第二次 start 被 portal 以重复 token 拒绝。
+        // v1.6.4：token 必须是合法 D-Bus object path 元素（[A-Za-z0-9_]，字母
+        // 开头）；旧格式的 '-' 会让 portal 1.20.3 SIGSEGV。
         let mut seen = std::collections::HashSet::new();
-        for _ in 0..100 {
+        for _ in 0..200 {
             let a = portal_token("wcs");
             let b = portal_token("wcr");
+            assert!(a.starts_with("wcs"), "prefix 丢失: {a}");
+            assert!(b.starts_with("wcr"), "prefix 丢失: {b}");
+            for t in [&a, &b] {
+                assert!(
+                    t.chars().next().is_some_and(|c| c.is_ascii_alphabetic()),
+                    "token 须以字母开头: {t}"
+                );
+                assert!(!t.contains('-'), "token 不得含连字符: {t}");
+                assert!(
+                    t.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'),
+                    "非法 token 字符（portal 1.20.3 对 '-' SIGSEGV）: {t}"
+                );
+            }
             assert!(seen.insert(a.clone()) && seen.insert(b.clone()), "token 重复: {a}/{b}");
-            // D-Bus object-path element 合法字符集（[A-Za-z0-9_] 为安全子集，'-' 也允许）
-            assert!(
-                a.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-'),
-                "非法 token 字符: {a}"
-            );
         }
+        // 进程内单调格式：<prefix><pid>_<seq>
+        let tok = portal_token("wcs");
+        let pid = std::process::id().to_string();
+        let rest = tok.strip_prefix("wcs").expect("prefix missing");
+        let expected_prefix = format!("{pid}_");
+        assert!(rest.starts_with(&expected_prefix), "unexpected token shape: {tok}");
+        assert!(
+            rest[expected_prefix.len()..].chars().all(|c| c.is_ascii_digit()),
+            "seq not numeric: {tok}"
+        );
+    }
+
+    #[test]
+    fn new_token_format_still_matches_monitor_response_line() {
+        // spawn_response_waiter 用 `grep -F <token>` 过滤 gdbus monitor 输出：
+        // 新下划线 token 仍出现在 request 对象路径与 Response 信号行内。
+        let tok = portal_token("wcr");
+        let sig = format!(
+            "signal[6, /org/freedesktop/portal/desktop/request/1000_42/{tok}, :1.24, org.freedesktop.portal.Request, Response, (uint32 0, {{'session_handle': <'/org/freedesktop/portal/desktop/session/1000_42/wcs1000_1'>}})]"
+        );
+        assert!(sig.contains(&tok));
+        assert_eq!(parse_response_code(&sig), Some(0));
+        assert_eq!(
+            extract_session_handle(&sig).as_deref(),
+            Some("/org/freedesktop/portal/desktop/session/1000_42/wcs1000_1")
+        );
+    }
+
+    #[test]
+    fn no_reply_error_detection_covers_real_portal_crash_stderr() {
+        // 用户真机复现的错误串（portal SIGSEGV 后调用方拿到的 NoReply）
+        let real = "gdbus failed: 错误：GDBus.Error:org.freedesktop.DBus.Error.NoReply: Message recipient disconnected from message bus without replying";
+        assert!(is_no_reply_error(real));
+        assert!(is_no_reply_error("GDBus.Error:org.freedesktop.DBus.Error.NoReply: x"));
+        assert!(!is_no_reply_error("gdbus failed: 错误：GDBus.Error:org.freedesktop.DBus.Error.ServiceUnknown: x"));
+        assert!(!is_no_reply_error("gdbus failed: 错误：GDBus.Error:org.freedesktop.DBus.Error.Failed: denied"));
+        assert!(!is_no_reply_error(""));
+    }
+
+    #[test]
+    fn create_session_retry_policy_is_bounded() {
+        let noreply = "GDBus.Error:org.freedesktop.DBus.Error.NoReply: disconnected";
+        assert!(should_retry_create_session(0, noreply));
+        assert!(should_retry_create_session(1, noreply));
+        // 最多重试 2 次（attempt=2 即已重试 2 次，不再继续）
+        assert!(!should_retry_create_session(2, noreply));
+        // 仅针对 NoReply；其他错误不重试
+        assert!(!should_retry_create_session(0, "ServiceUnknown"));
+        assert!(!should_retry_create_session(0, "Timeout was reached"));
     }
 
     #[test]
     fn extract_session_handles_quoted_and_annotated_forms() {
         // gdbus call 风格：'...' 直接包裹
-        let line = "Response (uint32 0, {'session_handle': <'/org/freedesktop/portal/desktop/session/1_42/wcs12345-7'>, })";
+        let line = "Response (uint32 0, {'session_handle': <'/org/freedesktop/portal/desktop/session/1_42/wcs12345_7'>, })";
         assert_eq!(
             extract_session_handle(line).as_deref(),
-            Some("/org/freedesktop/portal/desktop/session/1_42/wcs12345-7")
+            Some("/org/freedesktop/portal/desktop/session/1_42/wcs12345_7")
         );
         // gdbus monitor 风格："..." + objectpath 类型标注
-        let line2 = "  \"session_handle\": objectpath \"/org/freedesktop/portal/desktop/session/1_7/wcs99-3\"\n";
+        let line2 = "  \"session_handle\": objectpath \"/org/freedesktop/portal/desktop/session/1_7/wcs99_3\"\n";
         assert_eq!(
             extract_session_handle(line2).as_deref(),
-            Some("/org/freedesktop/portal/desktop/session/1_7/wcs99-3")
+            Some("/org/freedesktop/portal/desktop/session/1_7/wcs99_3")
         );
         // 混入 request token 干扰也不误取
-        let line3 = "Response (uint32 0, {'x': <'wcs5-1'>, 'session_handle': <'/org/freedesktop/portal/desktop/session/1_9/wcs5-2'>})";
+        let line3 = "Response (uint32 0, {'x': <'wcs5_1'>, 'session_handle': <'/org/freedesktop/portal/desktop/session/1_9/wcs5_2'>})";
         assert_eq!(
             extract_session_handle(line3).as_deref(),
-            Some("/org/freedesktop/portal/desktop/session/1_9/wcs5-2")
+            Some("/org/freedesktop/portal/desktop/session/1_9/wcs5_2")
         );
         assert_eq!(extract_session_handle("Response (uint32 1, {})"), None);
     }

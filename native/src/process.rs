@@ -1,20 +1,33 @@
 use std::ffi::OsString;
 use std::os::unix::process::CommandExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::io::Write;
 use std::sync::{LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
-// ═══ A4：D-Bus 服务激活应用包裹（v1.5.2 issue2 根治）═══
+// ═══ A4：D-Bus 服务激活应用包裹（v1.5.2 issue2 根治 + v1.6.4 终端兼容）═══
 //
 // gnome-terminal 这类 **GApplication/D-Bus 激活**应用的 CLI 进程只是信使：
 // 启动后经宿主会话总线找到**已在跑的 server**（宿主桌面会话拉起的），
 // 新窗口开在宿主桌面上，我们的 WAYLAND_DISPLAY 注入对这条交接毫无作用
 // （用户实证：/wl launch gnome-terminal → 终端出现在桌面而非游戏内）。
 // 修复：spawn 计划里对名单命中的 argv 自动包一层
-// `/usr/bin/dbus-run-session -- <exec…>`——子进程树看到的全是**私有总线**，
-// 找不到旧 server，只能自己拉一个新的；新 server 连我们的 WAYLAND_DISPLAY。
+// `/usr/bin/dbus-run-session --config-file=<受限 session.conf> -- <exec…>`
+// ——子进程树看到的全是**私有总线**，找不到旧 server，只能自己拉一个新的；
+// 新 server 连我们的 WAYLAND_DISPLAY。
+//
+// v1.6.4 批 3（终端兼容）：仅隔离总线仍不够。gnome-terminal-server 在私有
+// 总线上启动期会尝试激活 org.freedesktop.portal.Desktop → portal 再去激活
+// org.freedesktop.secrets（gnome-keyring-daemon）撞上宿主已有实例（不占名）
+// → StartServiceByName 卡满 25s 超时 → gnome-terminal 客户端报
+// `Error constructing proxy ... StartServiceByName 超时` 退出 → 无窗口。
+// 因此改用**受限 session 配置**：把 `<standard_session_servicedirs />` 替换为
+// 白名单服务目录（软链系统 *.service，排除 org.freedesktop.portal.*、
+// org.freedesktop.impl.portal.*、org.freedesktop.secrets*、org.gnome.keyring*）。
+// 私有总线内 portal/secrets 激活立即 ServiceUnknown 快速失败，而
+// org.gnome.Terminal 等应用自身服务仍可激活。
+//
 // 保守白名单（命中不了就走原路径 + 8s 无窗 WARN 诊断指路），绝不无差别
 // 包——无差别包会切断嵌套应用访问宿主 portal/IMD 总线（v1.4.x C 方案）。
 //
@@ -23,12 +36,27 @@ use std::time::{Duration, Instant};
 pub const SERVICE_ACTIVATED_EXECS: &[&str] = &[
     "gnome-terminal",
     "org.gnome.Terminal",
+    // GNOME Console（GtkApplication 单实例，D-Bus 名 org.gnome.Console）
+    "kgx",
+    "gnome-console",
+    // Tilix（GtkApplication 单实例交接）
+    "tilix",
+    // Terminator（默认走 D-Bus server 接管新窗口，--no-dbus 可关）
+    "terminator",
+    // MATE Terminal（mate-terminal-server / org.mate.Terminal D-Bus 激活）
+    "mate-terminal",
+    // Xfce Terminal（GTK3 起默认 D-Bus server 单实例，--disable-server 才关）
+    "xfce4-terminal",
     "konsole",
     "org.kde.konsole",
     "kate",
     "org.kde.kate",
     "gtklp",
 ];
+//
+// 刻意不收录普通终端客户端（xterm/uxterm/alacritty/kitty/foot/wezterm）：
+// 它们直接创建窗口、没有 D-Bus 单实例交接可隔离；包进私有总线只会无谓
+// 切断其 portal（文件对话框等）访问。
 
 static DBUS_RUN_SESSION: LazyLock<bool> =
     LazyLock::new(|| Path::new("/usr/bin/dbus-run-session").exists());
@@ -43,7 +71,194 @@ pub fn is_service_activated_exec(cmd: &str) -> bool {
     SERVICE_ACTIVATED_EXECS.iter().any(|k| k.to_lowercase() == base)
 }
 
-/// 纯函数（可单测）：命中服务激活名单且 dbus-run-session 可用 → 包一层；
+/// 纯函数：portal/keyring 相关 .service 文件名是否应从受限私有总线排除。
+/// 这些服务在私有总线里没有可用语义（无配套桌面会话），其中 portal 激活链
+/// 更会拖死 gnome-terminal-server（gnome-keyring 撞宿主实例不占名 → 25s 超时）。
+pub fn is_excluded_dbus_service_file(file_name: &str) -> bool {
+    file_name.starts_with("org.freedesktop.portal.")
+        || file_name.starts_with("org.freedesktop.impl.portal.")
+        || file_name.starts_with("org.freedesktop.secrets")
+        || file_name.starts_with("org.gnome.keyring")
+}
+
+/// 纯函数：候选服务文件名是否应软链进受限服务目录（只收 .service 且不在排除名单）。
+pub fn should_link_dbus_service_file(file_name: &str) -> bool {
+    file_name.ends_with(".service") && !is_excluded_dbus_service_file(file_name)
+}
+
+fn xml_escape_text(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&apos;"),
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+/// 纯函数：把 session.conf 里的 `<standard_session_servicedirs />`（兼容无空格 /
+/// 多空格 / 换行 / 制表符等变体）替换为单一
+/// `<servicedir>{services_dir}</servicedir>`。找不到该标签（非标准配置）返回
+/// None——调用方回退旧行为（无 config-file 的 dbus-run-session），不冒险乱改。
+pub fn restricted_session_conf_from(base: &str, services_dir: &str) -> Option<String> {
+    const TAG: &str = "<standard_session_servicedirs";
+    let replacement = format!(
+        "<servicedir>{}</servicedir>",
+        xml_escape_text(services_dir)
+    );
+    let mut out = String::with_capacity(base.len() + replacement.len());
+    let mut rest = base;
+    let mut replaced = false;
+    while let Some(pos) = rest.find(TAG) {
+        let after = &rest[pos + TAG.len()..];
+        let Some(gt_rel) = after.find('>') else {
+            // 残缺标签：整段保留，按"没找到标准标签"处理
+            break;
+        };
+        let inner = after[..gt_rel].trim();
+        if inner.is_empty() || inner == "/" {
+            out.push_str(&rest[..pos]);
+            out.push_str(&replacement);
+            rest = &after[gt_rel + 1..];
+            replaced = true;
+        } else {
+            // 同名但带其他属性/内容的未知标签：原样保留继续向后找
+            out.push_str(&rest[..pos + TAG.len()]);
+            rest = &rest[pos + TAG.len()..];
+        }
+    }
+    out.push_str(rest);
+    if replaced { Some(out) } else { None }
+}
+
+/// 内置最小 session.conf 模板：仅在系统 `/usr/share/dbus-1/session.conf`
+/// 缺失/不可读时兜底（保留私有 session bus 关键语义：EXTERNAL 认证 +
+/// 默认 allow 策略；服务目录仍会被替换为受限白名单目录）。
+const BUILTIN_SESSION_CONF_TEMPLATE: &str = r#"<!DOCTYPE busconfig PUBLIC "-//freedesktop//DTD D-Bus Bus Configuration 1.0//EN"
+ "http://www.freedesktop.org/standards/dbus/1.0/busconfig.dtd">
+<busconfig>
+  <type>session</type>
+  <keep_umask/>
+  <listen>unix:tmpdir=/tmp</listen>
+  <auth>EXTERNAL</auth>
+  <standard_session_servicedirs />
+  <policy context="default">
+    <allow send_destination="*" eavesdrop="true"/>
+    <allow eavesdrop="true"/>
+    <allow own="*"/>
+  </policy>
+</busconfig>
+"#;
+
+/// 纯函数：生成受限 session 配置文本。
+/// - `Some(system_conf)`：只做 standard_session_servicedirs 替换；标签不存在
+///   → None（调用方回退旧行为，保持健壮）。
+/// - `None`（系统配置缺失/不可读）：使用内置最小模板兜底。
+pub fn build_restricted_session_conf(
+    system_conf: Option<&str>,
+    services_dir: &str,
+) -> Option<String> {
+    match system_conf {
+        Some(base) => restricted_session_conf_from(base, services_dir),
+        None => restricted_session_conf_from(BUILTIN_SESSION_CONF_TEMPLATE, services_dir),
+    }
+}
+
+/// 受限私有总线的候选服务源目录（用户目录优先，与 standard servicedirs
+/// 语义一致；不检查存在性，由调用方忽略不存在的目录）。
+fn system_dbus_service_dirs() -> Vec<PathBuf> {
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    if let Some(xdg) = std::env::var_os("XDG_DATA_HOME") {
+        if !xdg.is_empty() {
+            dirs.push(PathBuf::from(xdg).join("dbus-1/services"));
+        }
+    }
+    if let Some(home) = std::env::var_os("HOME") {
+        let p = PathBuf::from(home).join(".local/share/dbus-1/services");
+        if !dirs.contains(&p) {
+            dirs.push(p);
+        }
+    }
+    for system in ["/usr/local/share/dbus-1/services", "/usr/share/dbus-1/services"] {
+        let p = PathBuf::from(system);
+        if !dirs.contains(&p) {
+            dirs.push(p);
+        }
+    }
+    dirs
+}
+
+/// 生成（或复用同 pid 目录的）受限 session 配置与服务白名单目录。
+/// 任何 I/O 失败都返回 None → 调用方安全回退旧行为，绝不 panic。
+fn restricted_dbus_conf_path() -> Option<PathBuf> {
+    let base = std::env::temp_dir().join(format!("waylandcraft-dbus-{}", std::process::id()));
+    let services_dir = base.join("services");
+    let conf_path = base.join("session.conf");
+    std::fs::create_dir_all(&base).ok()?;
+    // 幂等复用同 pid 目录：清掉历史链接（可能来自旧版本或已变更的排除名单）
+    // 后按当前白名单重建，避免残留 portal/keyring 链接被误激活。
+    if services_dir.exists() {
+        let _ = std::fs::remove_dir_all(&services_dir);
+    }
+    std::fs::create_dir_all(&services_dir).ok()?;
+    let mut linked = 0usize;
+    for dir in system_dbus_service_dirs() {
+        let Ok(entries) = std::fs::read_dir(&dir) else { continue };
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let Some(name_str) = name.to_str() else { continue };
+            if !should_link_dbus_service_file(name_str) {
+                continue;
+            }
+            let dst = services_dir.join(name_str);
+            if dst.symlink_metadata().is_ok() {
+                continue; // 高优先级服务目录已提供同名服务
+            }
+            if std::os::unix::fs::symlink(entry.path(), &dst).is_ok() {
+                linked += 1;
+            }
+        }
+    }
+    let system_conf = std::fs::read_to_string("/usr/share/dbus-1/session.conf").ok();
+    let services_dir_text = services_dir.to_string_lossy();
+    let conf_text =
+        build_restricted_session_conf(system_conf.as_deref(), services_dir_text.as_ref())?;
+    std::fs::write(&conf_path, conf_text).ok()?;
+    log(&format!(
+        "[spawn] restricted dbus session config: {} (services_dir={}, linked_services={})",
+        conf_path.display(),
+        services_dir.display(),
+        linked
+    ));
+    Some(conf_path)
+}
+
+/// 生产缓存：同一进程只生成一次受限配置（同 pid 目录幂等复用）。
+static RESTRICTED_DBUS_CONF: LazyLock<Option<PathBuf>> =
+    LazyLock::new(restricted_dbus_conf_path);
+
+/// 纯函数（可单测）：按是否拿到受限配置路径构建最终 argv。
+/// - 有配置：`/usr/bin/dbus-run-session --config-file=<conf> -- <原 argv…>`
+/// - 无配置（生成失败/系统配置无标准标签）：回退旧形态
+///   `/usr/bin/dbus-run-session -- <原 argv…>`
+/// 注：`--config-file=FILE` 已在 dbus-run-session 1.16.2 --help 实测；该选项
+/// 自 dbus 1.8 起存在，极老发行版若缺失会直接报错退出（可接受风险）。
+pub fn build_wrapped_service_argv(argv: &[String], config_file: Option<&Path>) -> Vec<String> {
+    let mut out = vec!["/usr/bin/dbus-run-session".to_string()];
+    if let Some(conf) = config_file {
+        out.push(format!("--config-file={}", conf.display()));
+    }
+    out.push("--".to_string());
+    out.extend(argv.iter().cloned());
+    out
+}
+
+/// 命中服务激活名单且 dbus-run-session 可用 → 包一层（带受限 session 配置）；
 /// 未命中 / 已包裹（幂等）/ 二进制不存在 → 原样返回。输入输出都是
 /// 完整 argv（argv[0]=程序，其余=参数）。
 pub fn wrap_service_activation_exec(argv: &[String], dbus_run_available: bool) -> Vec<String> {
@@ -60,9 +275,8 @@ pub fn wrap_service_activation_exec(argv: &[String], dbus_run_available: bool) -
     if !is_service_activated_exec(cmd) {
         return argv.to_vec();
     }
-    let mut out = vec!["/usr/bin/dbus-run-session".to_string(), "--".to_string()];
-    out.extend(argv.iter().cloned());
-    out
+    let cached: &Option<PathBuf> = &RESTRICTED_DBUS_CONF;
+    build_wrapped_service_argv(argv, cached.as_deref())
 }
 
 // ═══ A4 诊断：launch → 窗口缺席看门狗 ═══
@@ -73,16 +287,42 @@ pub fn wrap_service_activation_exec(argv: &[String], dbus_run_available: bool) -
 // "N 秒无窗 → 一条 WARN"的可操作提示（复用既有收养信号，不新建通道）。
 const LAUNCH_WINDOW_BUDGET_SECS: u64 = 8;
 
-/// 待观察的启动项：(收养 pid, appId, 登记时刻)。
-static LAUNCH_PENDING: LazyLock<Mutex<Vec<(i32, String, Instant)>>> =
+/// 待观察的启动项：(收养 pid, appId, 登记时刻, 是否已按服务激活名单包
+/// dbus-run-session 私有总线)。
+static LAUNCH_PENDING: LazyLock<Mutex<Vec<(i32, String, Instant, bool)>>> =
     LazyLock::new(|| Mutex::new(Vec::new()));
 
 /// record_adopted 顺带登记；launch_watch 消费。
-fn note_launch_watch(pid: i32, app_id: &str) {
+fn note_launch_watch(pid: i32, app_id: &str, wrapped_in_dbus_session: bool) {
     if let Ok(mut q) = LAUNCH_PENDING.lock() {
         // 同 app 重复启动只保留最新观察点（旧项的窗口判定对新项同样成立）
-        q.retain(|(_, a, _)| a != app_id);
-        q.push((pid, app_id.to_string(), Instant::now()));
+        q.retain(|(_, a, _, _)| a != app_id);
+        q.push((pid, app_id.to_string(), Instant::now(), wrapped_in_dbus_session));
+    }
+}
+
+/// 纯函数（可单测）：8s 无窗 WARN 文案。
+/// - 已包裹（本次 launch 已按服务激活名单包进受限私有总线）：不再提示"加进
+///   SERVICE_ACTIVATED_EXECS"（它已在名单里），改为指向应用日志 / server 报错
+///   与反馈路径；
+/// - 未包裹：保留原诊断提示（服务激活应用需加名单）。
+pub fn launch_watch_warning(
+    app_id: &str,
+    pid: i32,
+    alive: bool,
+    wrapped_in_dbus_session: bool,
+    budget_secs: u64,
+) -> String {
+    let state = if alive { "进程仍在" } else { "进程已退出" };
+    if wrapped_in_dbus_session {
+        // 非沙箱路径经 /bin/bash 包装，应用 stdout/stderr 落 waylandcraft-app-bash.log
+        format!(
+            "[launch] {app_id}（pid {pid}，{state}）{budget_secs}s 内没有窗口出现——已在私有总线（dbus-run-session，portal 已快速失败）内启动；若仍无窗口请查 /tmp/waylandcraft-app-bash.log 与 gnome-terminal-server 报错，或把应用名反馈以便核查"
+        )
+    } else {
+        format!(
+            "[launch] {app_id}（pid {pid}，{state}）{budget_secs}s 内没有窗口出现——可能是 D-Bus 服务激活应用（窗口经宿主会话总线开在了宿主桌面）。已知的可加进 process.rs SERVICE_ACTIVATED_EXECS 自动包 dbus-run-session"
+        )
     }
 }
 
@@ -90,13 +330,13 @@ fn note_launch_watch(pid: i32, app_id: &str) {
 /// pid（SO_PEERCRED，与音频 A1 同一来源）。
 /// - 启动进程（或其祖先后代）的窗口出现 → 收养成功，撤防；
 /// - 超预算仍无窗 → 一次性 WARN（launch 日志 + status error ring），
-///   指向"服务激活/私有总线"这一根因与名单扩充路径。
+///   按是否已包裹私有总线给出对应诊断提示。
 pub fn launch_watch(live_pids: &[u32]) {
     let Ok(mut q) = LAUNCH_PENDING.lock() else {
         return;
     };
     let now = Instant::now();
-    q.retain(|(pid, app_id, since)| {
+    q.retain(|(pid, app_id, since, wrapped)| {
         let pidu = (*pid).max(0) as u32;
         let windowed = live_pids.iter().any(|lp| {
             *lp == pidu || crate::utils::pid_tree_related(*lp, pidu, crate::utils::read_proc_ppid)
@@ -105,10 +345,12 @@ pub fn launch_watch(live_pids: &[u32]) {
             return false;
         }
         if now.duration_since(*since) >= Duration::from_secs(LAUNCH_WINDOW_BUDGET_SECS) {
-            let alive = proc_alive(*pid);
-            let msg = format!(
-                "[launch] {app_id}（pid {pid}，{}）{LAUNCH_WINDOW_BUDGET_SECS}s 内没有窗口出现——可能是 D-Bus 服务激活应用（窗口经宿主会话总线开在了宿主桌面）。已知的可加进 process.rs SERVICE_ACTIVATED_EXECS 自动包 dbus-run-session",
-                if alive { "进程仍在" } else { "进程已退出" }
+            let msg = launch_watch_warning(
+                app_id,
+                *pid,
+                proc_alive(*pid),
+                *wrapped,
+                LAUNCH_WINDOW_BUDGET_SECS,
             );
             log(&msg);
             crate::status::note_error("warn", &msg);
@@ -187,12 +429,18 @@ pub fn list_adopted() -> Vec<AdoptedApp> {
     reg.iter().cloned().collect()
 }
 
-fn record_adopted(pid: i32, pgid: i32, cmd: &str, app_id: &str) {
+fn record_adopted(
+    pid: i32,
+    pgid: i32,
+    cmd: &str,
+    app_id: &str,
+    wrapped_in_dbus_session: bool,
+) {
     let Ok(mut reg) = ADOPTED.lock() else { return };
     reg.push(AdoptedApp { pid, pgid, cmd: cmd.to_string(), app_id: app_id.to_string() });
     log(&format!("[adopt] tracked pid={} pgid={} cmd={} app_id={}", pid, pgid, cmd, app_id));
     // A4 诊断：顺带登记 launch→窗口缺席观察（lib.rs update 每秒驱动）
-    note_launch_watch(pid, app_id);
+    note_launch_watch(pid, app_id, wrapped_in_dbus_session);
 }
 
 fn kill_pid(pid: i32, sig: i32) {
@@ -501,6 +749,7 @@ pub fn spawn(
     let runtime_dir = std::env::var("XDG_RUNTIME_DIR").unwrap_or_else(|_| "/run/user/1000".to_string());
     let session_marker = session_marker_for(&wayland_display);
 
+    let mut service_activation_wrapped = false;
     let (final_cmd, final_args) = if app_type == "flatpak" {
         let mut flatpak_args = args.clone();
         inject_flatpak_env(&mut flatpak_args, &wayland_display, &display, &session_marker);
@@ -524,15 +773,24 @@ pub fn spawn(
         // 构建 bash 命令: export VAR=val; exec cmd args...
         //
         // A4：exec 目标先过服务激活白名单——gnome-terminal/kate/konsole/
-        // gtklp/org.gnome.* 之类经宿主总线交接的启动，自动包
-        // `dbus-run-session --` 强制子树走私有总线、自拉 server 连我们。
-        // 只覆盖"直接 exec"路径：flatpak/snap 有自己的总线语义，不碰
-        // （detect_app_type 分支在上面已分流）。
+        // gtklp/org.gnome.* 及常见 D-Bus 单实例终端，自动包带受限 session.conf
+        // 的 dbus-run-session 强制子树走私有总线（portal/secrets 快速失败）、
+        // 自拉 server 连我们。只覆盖"直接 exec"路径：flatpak/snap 有自己的
+        // 总线语义，不碰（detect_app_type 分支在上面已分流）。
         let raw_argv: Vec<String> = std::iter::once(cmd.clone()).chain(args.iter().cloned()).collect();
         let exec_argv = wrap_service_activation_exec(&raw_argv, *DBUS_RUN_SESSION);
-        if exec_argv.len() != raw_argv.len() {
-            log(&format!("[spawn] service-activation hit: '{}' → dbus-run-session 包裹", cmd));
-            eprintln!("[waylandcraft] spawn: '{}' 按服务激活名单包进私有 session bus（dbus-run-session）", cmd);
+        service_activation_wrapped = exec_argv != raw_argv;
+        if service_activation_wrapped {
+            let restricted_conf = exec_argv.iter().any(|a| a.starts_with("--config-file="));
+            log(&format!(
+                "[spawn] service-activation hit: '{}' → dbus-run-session 包裹 (restricted_dbus_conf={})",
+                cmd, restricted_conf
+            ));
+            eprintln!(
+                "[waylandcraft] spawn: '{}' 按服务激活名单包进私有 session bus（dbus-run-session{}）",
+                cmd,
+                if restricted_conf { "，受限服务目录：portal/secrets 激活快速失败" } else { "" }
+            );
         }
         let mut bash_cmd = String::new();
         for (k, v) in &env_list {
@@ -657,7 +915,7 @@ pub fn spawn(
                     log("[spawn] second fork failed in child; launch reported as error");
                     return Err(());
                 }
-                g if g > 0 => record_adopted(g, middle, &cmd, &app_id),
+                g if g > 0 => record_adopted(g, middle, &cmd, &app_id, service_activation_wrapped),
                 _ => {
                     // pipe 不可用/读失败：进程可能已正常 spawn，但本会话无法收养它。
                     log("[spawn] adopted pid unavailable - app running untracked this session");
@@ -709,23 +967,56 @@ mod tests {
         assert!(is_service_activated_exec("gnome-terminal"));
         assert!(is_service_activated_exec("/usr/bin/gnome-terminal"));
         assert!(is_service_activated_exec("org.gnome.TextEditor")); // 前缀命中
+        assert!(is_service_activated_exec("org.gnome.Console"));
         assert!(is_service_activated_exec("konsole"));
+        assert!(is_service_activated_exec("org.kde.konsole"));
         assert!(is_service_activated_exec("kate"));
+        assert!(is_service_activated_exec("org.kde.kate"));
         assert!(is_service_activated_exec("gtklp"));
-        // 名单外：直启应用绝不误包（包了反而切断宿主总线依赖）
-        assert!(!is_service_activated_exec("chrome"));
-        assert!(!is_service_activated_exec("firefox"));
-        assert!(!is_service_activated_exec("flatpak"));
-        assert!(!is_service_activated_exec("snap"));
-        assert!(!is_service_activated_exec(""));
+        // v1.6.4 扩充：已知 D-Bus 单实例终端（含绝对路径形态）
+        for name in [
+            "kgx",
+            "gnome-console",
+            "tilix",
+            "terminator",
+            "mate-terminal",
+            "xfce4-terminal",
+        ] {
+            assert!(is_service_activated_exec(name), "missing terminal {name}");
+            assert!(
+                is_service_activated_exec(&format!("/usr/bin/{name}")),
+                "missing abspath terminal {name}"
+            );
+        }
+        // 名单外：直启应用/普通终端绝不误包（包了反而切断宿主总线依赖与 portal）
+        for name in [
+            "chrome", "firefox", "flatpak", "snap", "xterm", "uxterm", "alacritty", "kitty",
+            "foot", "wezterm", "",
+        ] {
+            assert!(!is_service_activated_exec(name), "must not wrap {name}");
+        }
     }
 
     #[test]
     fn wrap_service_activation_hit_miss_idempotent() {
         let argv = |s: &[&str]| -> Vec<String> { s.iter().map(|x| x.to_string()).collect() };
-        // 命中 → 包一层 `dbus-run-session -- …`
+        // 命中 → 包一层 `dbus-run-session --config-file=<受限 conf> -- …`
         let wrapped = wrap_service_activation_exec(&argv(&["gnome-terminal", "--tab"]), true);
-        assert_eq!(wrapped, argv(&["/usr/bin/dbus-run-session", "--", "gnome-terminal", "--tab"]));
+        assert_eq!(wrapped[0], "/usr/bin/dbus-run-session");
+        let conf_arg = wrapped.get(1).expect("missing --config-file arg");
+        assert!(
+            conf_arg.starts_with("--config-file="),
+            "expected restricted config arg, got {:?}",
+            wrapped
+        );
+        let conf_path = Path::new(conf_arg.strip_prefix("--config-file=").unwrap());
+        assert!(
+            conf_path.is_file(),
+            "restricted conf must exist: {}",
+            conf_path.display()
+        );
+        assert_eq!(wrapped[2], "--");
+        assert_eq!(&wrapped[3..], argv(&["gnome-terminal", "--tab"]).as_slice());
         // 幂等：已包裹再喂回来 → 原样
         let again = wrap_service_activation_exec(&wrapped, true);
         assert_eq!(again, wrapped);
@@ -736,6 +1027,203 @@ mod tests {
         assert_eq!(wrap_service_activation_exec(&argv(&["gnome-terminal"]), false), argv(&["gnome-terminal"]));
         // 空 argv 防御
         assert!(wrap_service_activation_exec(&[], true).is_empty());
+    }
+
+    #[test]
+    fn build_wrapped_service_argv_forms() {
+        let argv = |s: &[&str]| -> Vec<String> { s.iter().map(|x| x.to_string()).collect() };
+        let base = argv(&["gnome-terminal", "--tab"]);
+        let with_conf = build_wrapped_service_argv(
+            &base,
+            Some(Path::new("/tmp/waylandcraft-dbus-1/session.conf")),
+        );
+        assert_eq!(
+            with_conf,
+            argv(&[
+                "/usr/bin/dbus-run-session",
+                "--config-file=/tmp/waylandcraft-dbus-1/session.conf",
+                "--",
+                "gnome-terminal",
+                "--tab",
+            ])
+        );
+        // 配置生成失败 → 回退旧形态（无 config-file 的 dbus-run-session）
+        let fallback = build_wrapped_service_argv(&base, None);
+        assert_eq!(
+            fallback,
+            argv(&["/usr/bin/dbus-run-session", "--", "gnome-terminal", "--tab"])
+        );
+    }
+
+    #[test]
+    fn restricted_conf_replaces_standard_servicedirs_space_variants() {
+        for tag in [
+            "<standard_session_servicedirs />",
+            "<standard_session_servicedirs/>",
+            "<standard_session_servicedirs   />",
+            "<standard_session_servicedirs\n/>",
+            "<standard_session_servicedirs\t/>",
+        ] {
+            let base = format!("<busconfig>{tag}</busconfig>");
+            let out = restricted_session_conf_from(&base, "/tmp/services")
+                .unwrap_or_else(|| panic!("tag variant not replaced: {tag:?}"));
+            assert_eq!(
+                out, "<busconfig><servicedir>/tmp/services</servicedir></busconfig>",
+                "variant {tag:?}"
+            );
+        }
+        // 路径 XML 特殊字符必须转义
+        let escaped =
+            restricted_session_conf_from("<standard_session_servicedirs />", "/tmp/a&b<c>/services")
+                .unwrap();
+        assert_eq!(
+            escaped,
+            "<servicedir>/tmp/a&amp;b&lt;c&gt;/services</servicedir>"
+        );
+        // 非标准配置找不到标签 → None（调用方回退旧行为，不冒险乱改）
+        assert!(restricted_session_conf_from("<busconfig></busconfig>", "/tmp/services").is_none());
+        // 系统 session.conf 缺失/不可读 → 内置最小模板兜底
+        let builtin =
+            build_restricted_session_conf(None, "/tmp/services").expect("builtin template");
+        assert!(builtin.contains("<servicedir>/tmp/services</servicedir>"));
+        assert!(builtin.contains("<auth>EXTERNAL</auth>"));
+        assert!(!builtin.contains("<standard_session_servicedirs"));
+    }
+
+    #[test]
+    fn dbus_service_filter_excludes_portal_and_keyring() {
+        let excluded = [
+            "org.freedesktop.portal.Desktop.service",
+            "org.freedesktop.portal.Documents.service",
+            "org.freedesktop.portal.Flatpak.service",
+            "org.freedesktop.impl.portal.Secret.service",
+            "org.freedesktop.impl.portal.PermissionStore.service",
+            "org.freedesktop.impl.portal.desktop.gnome.service",
+            "org.freedesktop.secrets.service",
+            "org.gnome.keyring.service",
+            "org.gnome.keyring.SystemPrompter.service",
+        ];
+        for name in excluded {
+            assert!(is_excluded_dbus_service_file(name), "should exclude {name}");
+            assert!(!should_link_dbus_service_file(name), "should not link {name}");
+        }
+        for name in [
+            "org.gnome.Terminal.service",
+            "org.kde.konsole.service",
+            "org.freedesktop.FileManager1.service",
+            "com.example.Terminal.service",
+        ] {
+            assert!(!is_excluded_dbus_service_file(name), "should keep {name}");
+            assert!(should_link_dbus_service_file(name), "should link {name}");
+        }
+        assert!(!should_link_dbus_service_file("README"));
+        assert!(!should_link_dbus_service_file("org.gnome.Terminal.service.bak"));
+    }
+
+    #[test]
+    fn restricted_dbus_conf_generation_produces_valid_files_and_safe_links() {
+        let wrapped = wrap_service_activation_exec(&["gnome-terminal".to_string()], true);
+        let conf_arg = wrapped
+            .iter()
+            .find(|a| a.starts_with("--config-file="))
+            .expect("expected --config-file=<conf> in wrapped argv");
+        let conf_path = PathBuf::from(conf_arg.strip_prefix("--config-file=").unwrap());
+        let conf_text = std::fs::read_to_string(&conf_path).expect("read generated conf");
+        let services_dir = conf_path.parent().unwrap().join("services");
+        assert!(
+            conf_text.contains(&format!("<servicedir>{}</servicedir>", services_dir.display())),
+            "generated conf missing our servicedir: {conf_text}"
+        );
+        assert!(!conf_text.contains("<standard_session_servicedirs"));
+
+        let names: Vec<String> = std::fs::read_dir(&services_dir)
+            .expect("read generated services dir")
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        if Path::new("/usr/share/dbus-1/services").is_dir() {
+            assert!(!names.is_empty(), "expected system .service links on this machine");
+        }
+        for n in &names {
+            assert!(
+                should_link_dbus_service_file(n),
+                "unexpected link in restricted services dir: {n}"
+            );
+            assert!(!is_excluded_dbus_service_file(n), "excluded service leaked: {n}");
+        }
+        if Path::new("/usr/share/dbus-1/services/org.gnome.Terminal.service").exists() {
+            assert!(
+                names.iter().any(|n| n == "org.gnome.Terminal.service"),
+                "org.gnome.Terminal.service missing from links: {names:?}"
+            );
+        }
+        let link = services_dir.join("org.gnome.Terminal.service");
+        if link.exists() {
+            assert!(
+                std::fs::read_to_string(&link)
+                    .unwrap()
+                    .contains("Name=org.gnome.Terminal")
+            );
+        }
+    }
+
+    #[test]
+    fn launch_watch_warning_branches_differ_by_wrapped_marker() {
+        let wrapped = launch_watch_warning("org.gnome.Terminal", 4242, true, true, 8);
+        assert!(
+            wrapped.contains("已在私有总线（dbus-run-session，portal 已快速失败）内启动"),
+            "{wrapped}"
+        );
+        assert!(wrapped.contains("waylandcraft-app-bash.log"), "{wrapped}");
+        assert!(wrapped.contains("gnome-terminal-server"), "{wrapped}");
+        assert!(wrapped.contains("进程仍在"), "{wrapped}");
+        assert!(
+            !wrapped.contains("SERVICE_ACTIVATED_EXECS"),
+            "already-wrapped launch must not suggest whitelisting: {wrapped}"
+        );
+
+        let unwrapped = launch_watch_warning("org.example.App", 4243, false, false, 8);
+        assert!(unwrapped.contains("SERVICE_ACTIVATED_EXECS"), "{unwrapped}");
+        assert!(unwrapped.contains("进程已退出"), "{unwrapped}");
+        assert!(!unwrapped.contains("已在私有总线"), "{unwrapped}");
+    }
+
+    #[test]
+    fn launch_pending_records_wrapped_marker() {
+        if let Ok(mut q) = LAUNCH_PENDING.lock() {
+            q.clear();
+        }
+        note_launch_watch(5001, "org.test.Wrapped", true);
+        note_launch_watch(5002, "org.test.Plain", false);
+        {
+            let q = LAUNCH_PENDING.lock().unwrap();
+            let w = q
+                .iter()
+                .find(|(pid, _, _, _)| *pid == 5001)
+                .expect("wrapped entry missing");
+            assert_eq!(w.1, "org.test.Wrapped");
+            assert!(w.3);
+            let p = q
+                .iter()
+                .find(|(pid, _, _, _)| *pid == 5002)
+                .expect("plain entry missing");
+            assert!(!p.3);
+        }
+        // 同 app 重复登记只保留最新项（含 marker 更新）
+        note_launch_watch(5003, "org.test.Wrapped", false);
+        {
+            let q = LAUNCH_PENDING.lock().unwrap();
+            let matches: Vec<_> = q
+                .iter()
+                .filter(|(_, app, _, _)| app == "org.test.Wrapped")
+                .collect();
+            assert_eq!(matches.len(), 1);
+            assert_eq!(matches[0].0, 5003);
+            assert!(!matches[0].3);
+        }
+        if let Ok(mut q) = LAUNCH_PENDING.lock() {
+            q.clear();
+        }
     }
 
     #[test]

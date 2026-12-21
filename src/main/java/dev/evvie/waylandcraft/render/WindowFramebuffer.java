@@ -175,7 +175,10 @@ public class WindowFramebuffer {
 		// 的 tonemap/色彩处理发生在其上游/下游，我们改不了），因此把**预补偿**
 		// 烘进窗口纹理：shader 压暗一点、我们提前亮一点。参数数据驱动
 		// （ShaderCompatPolicy 按光影包名匹配，新光影=加一行表，不动代码路径）。
-		float[] compat = ShaderCompatPolicy.current();
+		// v1.6.4 任务2：窗口全局亮度 /wl brightness 乘入 compat.x（effective = compat.x * windowBrightness）。
+		// 亮度=1.0 时 effectiveCompat 逐值返回原 compat（恒等红线，不改既有光影预补偿）；所有经
+		// WindowFramebuffer 离屏合成的本地窗口（普通/曲面/弧带/候选/预览等）统一经此颜色出口。
+		float[] compat = WindowBrightness.effectiveCompat(ShaderCompatPolicy.current(), WindowBrightness.current());
 		GpuBufferSlice alphaUniforms = uniformStorage.writeUniform(new WindowInfoUniform(poseStack.last().pose(), true, compat));
 		GpuBufferSlice opaqueUniforms = uniformStorage.writeUniform(new WindowInfoUniform(poseStack.last().pose(), false, compat));
 		

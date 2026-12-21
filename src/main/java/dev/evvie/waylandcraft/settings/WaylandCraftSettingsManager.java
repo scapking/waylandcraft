@@ -128,6 +128,12 @@ public class WaylandCraftSettingsManager {
 				loaded.sharePlayoutDelayMs = -1;
 			}
 			if(loaded != null) {
+				// v1.6.4 任务2：读入越界 clamp（旧档/手改 settings.json 防御）。
+				loaded.windowBrightness = dev.evvie.waylandcraft.render.WindowBrightness.clamp(loaded.windowBrightness);
+				// v1.6.4 任务1：全局分辨率规范化（auto / 逐维 clamp / 非法回退 auto）。
+				loaded.globalResolution = dev.evvie.waylandcraft.WindowSizePolicy.normalize(loaded.globalResolution);
+				// v1.6.4 追加：子窗口摆位规范化（above|left|right|auto；非法/空白回退 above）。
+				loaded.childWindowPlacement = dev.evvie.waylandcraft.ChildWindowPolicy.normalizePlacement(loaded.childWindowPlacement);
 				wlc.settings = loaded;
 			}
 		} catch(IOException e) {

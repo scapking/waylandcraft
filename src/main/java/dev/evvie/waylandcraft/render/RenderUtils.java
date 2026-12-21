@@ -146,9 +146,16 @@ public class RenderUtils {
 	// === Iris（光影）兼容回退：使用原版管线替代自定义管线 ===
 	// Iris 拦截所有自定义 RenderPipeline（iris$redirectIrisProgram），自定义 rendertype_window
 	// 不被认识 → 抛异常。原版 entity 管线 Iris 认识，可正常渲染。
-	// 注意：原版 entity shader 会乘 diffuse light + lightmap，这里用 FULL_SKY lightmap
-	// 保证窗口内容满亮度显示（与自定义管线一致）。上游实测 FULL_BRIGHT（block+sky 全亮）
-	// 会让部分光影在窗口上渲染出不想要的特效（如 TAA/泛光），只给天空光更干净 [upstream 2aa56bc]。
+	//
+	// v1.6.4 任务2（用户红线："窗口亮度不能被 Minecraft 光影或者亮度影响"）：
+	// 上游 2aa56bc 为规避部分光影包对 FULL_BRIGHT 的 TAA/泛光副作用改用 FULL_SKY，
+	// 但原版 lightmap.fsh 里 FULL_SKY 只有天空光（block=0, sky=15）→ 亮度乘
+	// SkyFactor 随昼夜下降（夜里窗口变暗），且终段 mix(color, notGamma(color),
+	// BrightnessFactor) 让 MC 亮度滑块影响窗口。这里改回 FULL_BRIGHT（pack 15+15）：
+	// block_level=1 → get_brightness(1)=1，BlockFactor=1.4+flicker ≥1.4 → 颜色
+	// clamp 到白；终段 notGamma(白)=白，与 SkyFactor/BrightnessFactor 完全无关。
+	// 取舍：shaderpack 启用时若出现包级泛光/TAA 伪影，优先保证用户红线（昼夜/亮度
+	// 无关）；composite 后处理的压暗/去饱和仍由既有 ShaderCompatPolicy 预补偿处理。
 	private static final Function<Identifier, RenderType> VANILLA_ENTITY_CUTOUT = Util.memoize(
 		(Identifier identifier) -> RenderTypes.entityCutout(identifier)
 	);
@@ -162,7 +169,7 @@ public class RenderUtils {
 			.setColor(r, g, b, a)
 			.setUv(u, v)
 			.setOverlay(OverlayTexture.NO_OVERLAY)
-			.setLight(LightCoordsUtil.FULL_SKY) // 仅天空光满亮度 lightmap（避免 FULL_BRIGHT 触发光影特效，见上游 2aa56bc）
+			.setLight(LightCoordsUtil.FULL_BRIGHT) // v1.6.4：block+sky 全亮，clamp 到白，昼夜/SkyFactor/MC 亮度滑块无关（取代 FULL_SKY，见上方注释）
 			.setNormal(0.0f, 0.0f, 1.0f);
 	}
 	

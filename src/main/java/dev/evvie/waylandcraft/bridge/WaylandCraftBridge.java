@@ -673,6 +673,8 @@ public class WaylandCraftBridge {
 			toplevel.title = toplevelTitle(toplevel.getHandle());
 			toplevel.appID = toplevelAppID(toplevel.getHandle());
 			toplevel.pid = toplevelPid(this.instance, toplevel.getHandle());
+			// v1.6.4 任务2：xdg_toplevel.parent（transient-for）→ 父 toplevel 句柄（0=无/未知）
+			toplevel.parentHandle = toplevelParent(this.instance, toplevel.getHandle());
 
 			if(ArrayUtils.contains(minimizeRequests, handle)) toplevel.requests.minimize = true;
 			if(ArrayUtils.contains(maximizeRequests, handle)) toplevel.requests.maximize= true;
@@ -954,6 +956,13 @@ public class WaylandCraftBridge {
 		return toplevelPid(this.instance, topLevelHandle);
 	}
 	
+	/** v1.6.4 任务2：xdg_toplevel 的父 toplevel 句柄；0=无父/父不在已知 toplevel 表。
+	 *  与 toplevelPid 同款线程留痕（触碰 native 合成器句柄表，须在客户端线程调用）。 */
+	public long toplevelParent(long topLevelHandle) {
+		warnIfOffClientThread("toplevelParent");
+		return toplevelParent(this.instance, topLevelHandle);
+	}
+
 	public boolean inputRegionContains(WLCSurface surface, double x, double y) {
 		return checkInputRegion(surface.getHandle(), x, y);
 	}
@@ -1189,8 +1198,19 @@ public class WaylandCraftBridge {
 		return audioCaptureStatusNative(instance);
 	}
 	
+	/**
+	 * 用户显式交互 resize（/wl resize 命令与 ResizeGrab 拖拽共用入口）。
+	 * v1.6.4 任务1：
+	 *  - 目标尺寸只受窗口自身 1..10000 边界约束，不受全局分辨率限制；
+	 *  - 写入 toplevel 首选尺寸（全屏优先使用）；这里也是唯一写入口，
+	 *    unfullscreen/maximize 恢复/模板等 resizeToplevel 路径不会覆盖它。
+	 */
 	public void resizeToplevelInteractive(WLCToplevel toplevel, int width, int height) {
-		toplevelResize(toplevel.getHandle(), width, height, true);
+		dev.evvie.waylandcraft.WindowSizePolicy.Resolution target =
+				dev.evvie.waylandcraft.WindowSizePolicy.userResizeTarget(width, height);
+		toplevel.preferredWidth = target.width();
+		toplevel.preferredHeight = target.height();
+		toplevelResize(toplevel.getHandle(), target.width(), target.height(), true);
 	}
 	
 	public void resizeToplevel(WLCToplevel toplevel, int width, int height) {
@@ -1205,8 +1225,17 @@ public class WaylandCraftBridge {
 		toplevelMaximize(instance, toplevel.getHandle());
 	}
 	
+	/**
+	 * 全屏 toplevel。v1.6.4 任务1：优先下发用户显式设定的首选尺寸（/wl resize/拖拽），
+	 * 未设则传 (0,0) 由 native 走 output.size()（旧行为/全局分辨率档）。
+	 */
 	public void fullscreenToplevel(WLCToplevel toplevel) {
-		toplevelFullscreen(instance, toplevel.getHandle());
+		dev.evvie.waylandcraft.WindowSizePolicy.Resolution pref =
+				dev.evvie.waylandcraft.WindowSizePolicy.fullscreenPreference(
+						toplevel.preferredWidth, toplevel.preferredHeight);
+		int width = pref != null ? pref.width() : 0;
+		int height = pref != null ? pref.height() : 0;
+		toplevelFullscreen(instance, toplevel.getHandle(), width, height);
 	}
 	
 	public Integer checkMoveRequest() {
@@ -1528,6 +1557,8 @@ public class WaylandCraftBridge {
 	private static native String toplevelTitle(long topLevelHandle);
 	private static native String toplevelAppID(long topLevelHandle);
 	private static native int toplevelPid(long instance, long topLevelHandle);
+	/** v1.6.4 任务2：xdg_toplevel.parent → 已知 toplevel 句柄（0=无/未知）。 */
+	private static native long toplevelParent(long instance, long topLevelHandle);
 	// Resize toplevel
 	private static native void toplevelResize(long topLevelHandle, int width, int height, boolean interactive);
 	// Resize toplevel override, keep maximized and fullscreen state, stop interactive resize
@@ -1553,7 +1584,8 @@ public class WaylandCraftBridge {
 	private static native long[] fullscreened(long instance);
 	
 	private static native void toplevelMaximize(long instance, long topLevelHandle);
-	private static native void toplevelFullscreen(long instance, long topLevelHandle);
+	/** v1.6.4 任务1：width/height 为全屏首选尺寸（0,0=清除首选、跟随 output.size()）。 */
+	private static native void toplevelFullscreen(long instance, long topLevelHandle, int width, int height);
 	
 	private static native long[] popups(long instance);
 	private static native long popupSurface(long instance, long topLevelHandle);

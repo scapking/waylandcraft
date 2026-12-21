@@ -4,6 +4,7 @@ import java.io.File;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -44,8 +45,6 @@ import dev.evvie.waylandcraft.render.WindowSurfaceGeometry;
 import dev.evvie.waylandcraft.render.WindowInHandRenderer;
 import dev.evvie.waylandcraft.render.WindowInItemFrameRenderer;
 import dev.evvie.waylandcraft.render.model.WindowItemModel;
-import dev.evvie.waylandcraft.immerse.ImmerseManager;
-import dev.evvie.waylandcraft.immerse.ImmerseSkyRenderer;
 import dev.evvie.waylandcraft.render.SharedWindowDisplay;
 import dev.evvie.waylandcraft.shared.WindowShareManager;
 import dev.evvie.waylandcraft.shared.AudioCaptureManager;
@@ -118,8 +117,6 @@ public class WaylandCraft implements ClientModInitializer {
 	// 共享窗口音频：发送端捕获（PipeWire 按进程）+ 接收端播放（OpenAL）
 	public AudioCaptureManager audioCaptureManager;
 	public AudioPlaybackManager audioPlaybackManager = new AudioPlaybackManager();
-	/** ⑩ v1.5.0 沉浸模式（/wl immerse）：星空穹顶 + 世界隐藏 + still/ghost 隐私档位 */
-	public final ImmerseManager immerseManager = ImmerseManager.instance();
 	
 	public WindowItemManager itemManager = new WindowItemManager();
 	public XDGDesktopManager xdgManager;
@@ -134,7 +131,7 @@ public class WaylandCraft implements ClientModInitializer {
 	
 	public KeyMapping keyOpenScreen;
 	public KeyMapping keyCaptureKeyboard;
-	// 切换鼠标隐藏（沉浸游玩；默认 H，可在按键设置改）
+	// 切换鼠标隐藏（专注游玩；默认 H，可在按键设置改）
 	public KeyMapping keyToggleCursor;
 	
 	public WindowInHandRenderer windowInHandRenderer = new WindowInHandRenderer();
@@ -207,6 +204,9 @@ public class WaylandCraft implements ClientModInitializer {
 	
 	public KeyboardCaptureMode keyboardCaptureMode = KeyboardCaptureMode.NONE;
 	
+	/** v1.6.4 任务1：ESC 连续按 8 次退出捕获的进度/状态机（HUD 同线程读取）。 */
+	public final EscExitSequence escExit = new EscExitSequence();
+	
 	public PointerCapture pointerCapture = null;
 	
 	private boolean playerWasUsingWindowItem = false;
@@ -240,8 +240,6 @@ public class WaylandCraft implements ClientModInitializer {
 		// 初始化窗口共享管理器
 		windowShareManager = new WindowShareManager(this);
 		audioCaptureManager = new AudioCaptureManager(this);
-		// ⑩ v1.5.0 沉浸模式（星空穹顶 + 世界隐藏 + 服务端权威隐私档位）
-		immerseManager.register();
 		WaylandCraftCommand.register();
 	}
 	
@@ -385,9 +383,6 @@ public class WaylandCraft implements ClientModInitializer {
 		// v1.5.3 A3：剪贴板桥（应用 ↔ 宿主），内部 500ms 节流，此处每帧调用安全
 		tickClipboardBridge();
 
-		// ⑩ 沉浸模式：PENDING 超时降级检测（vanilla 服 → local-only，视觉保留）
-		immerseManager.clientTick();
-		
 		// 更新 Portal 桌面捕获帧
 		if(captureManager != null) {
 			captureManager.tick();
@@ -448,8 +443,6 @@ public class WaylandCraft implements ClientModInitializer {
 	}
 	
 	public void renderWorld(LevelRenderContext ctx) {
-		// ⑩ 沉浸模式星空穹顶（先于窗口提交：穹顶在底，窗口在上；未激活时零开销返回）
-		ImmerseSkyRenderer.renderSky(ctx);
 		// 本地窗口需要 bridge（native）才能渲染；共享窗口走网络层数据，
 		// 不依赖本地 bridge —— Android 手机端（native 不可用）也能查看共享窗口。
 		if(bridge != null) {
@@ -526,6 +519,11 @@ public class WaylandCraft implements ClientModInitializer {
 			windowAliases.getOrCreate(t.getHandle());
 		}
 		windowAliases.cleanup(aliveHandles);
+		// v1.6.4 任务2：auto-child 标记与父窗跟随记录随窗口句柄死亡清理（避免泄漏；
+		// WindowDisplay 自身由上方 displays.removeIf(!isValid()) 随 handle=0 回收）。
+		autoChildHandles.retainAll(aliveHandles);
+		autoChildParentTracks.keySet().retainAll(aliveHandles);
+		autoChildParents.keySet().retainAll(aliveHandles);
 		
 		// 处理等待窗口出现的永久模板应用
 		templateManager.tick(this);
@@ -539,6 +537,11 @@ public class WaylandCraft implements ClientModInitializer {
 		
 		updateDisplayRequests();
 		
+		// v1.6.4 任务2：Chrome 等应用的子窗口（xdg_toplevel.parent 指向已有显示的父窗）
+		// 自动创建展示并贴随父窗；必须在下方 ITEM 模式发物品前完成，当帧新判定的
+		// auto-child 才能同时被物品过滤挡掉。
+		updateAutoChildWindows();
+
 		// 对所有已映射窗口幂等地尝试给物品（服务端 giveItemIfMissing 检查背包已有则不重复给）。
 		// 不用 getNewToplevels()（一次性消费）：若服务端 10 tick 冷却或时序错过，
 		// 新窗口的物品会永久漏发；改为每 tick 全量检查，窗口出现后总能补上。
@@ -546,14 +549,19 @@ public class WaylandCraft implements ClientModInitializer {
 		// 不再依赖"手持物品"路径，为新 toplevel 直接建 display 并以初始姿态摆放，
 		// 窗口照样可见/可点/可拖（拖拽走 PointerGrabMap 世界射线，本就纯客户端）。
 		if(effectiveDisplayMode() == WindowDisplayMode.ITEM) {
+			// v1.6.4 任务2：auto-child 已在父窗旁自动展示，不进入物品体系
+			// （普通/父窗口/父窗未显示的窗口仍按既有幂等路径发物品）。
+			WLCToplevel[] giveTargets = ChildWindowPolicy.filterItemGiveTargets(
+					java.util.Arrays.asList(mappedToplevelsThisTick()),
+					WLCToplevel::getHandle, autoChildHandles).toArray(WLCToplevel[]::new);
 			if(serverHasMod) {
 				// 标准档：payload 仅在服务端真有 mod 时发送（反作弊红线：客户端零背包写入）
-				itemManager.giveItemsIfMissing(mappedToplevelsThisTick());
+				itemManager.giveItemsIfMissing(giveTargets);
 			}
 			else {
 				// 显式 items 档（无 mod、无反作弊的可信服）：客户端自维护物品，
 				// 服务端每次背包回同步后由本循环补回——风险与语义见 LocalModePolicy。
-				itemManager.giveItemsLocallyIfMissing(mappedToplevelsThisTick());
+				itemManager.giveItemsLocallyIfMissing(giveTargets);
 			}
 		}
 		else {
@@ -691,6 +699,7 @@ public class WaylandCraft implements ClientModInitializer {
 		// G（CAPTURE）只设 sharedKeyboardCapture，不设 sharedPointerCapture。
 		if(hoveredSharedDisplay != null) {
 			keyboardCaptureMode = hardCapture ? KeyboardCaptureMode.HARD_CAPTURE : KeyboardCaptureMode.CAPTURE;
+			escExit.setCaptureActive(true);
 			sharedKeyboardCapture = hoveredSharedDisplay;
 			if(hardCapture) {
 				sharedPointerCapture = new SharedPointerCapture(
@@ -702,6 +711,7 @@ public class WaylandCraft implements ClientModInitializer {
 		if(bridge == null) return; // native disabled: no bridge to activate
 		
 		keyboardCaptureMode = hardCapture ? KeyboardCaptureMode.HARD_CAPTURE : KeyboardCaptureMode.CAPTURE;
+		escExit.setCaptureActive(true);
 		bridge.activateKeyboard();
 		
 		// 关键：绑定后立即把键盘焦点给当前 hover 的本地窗口（或最近焦点窗口）。
@@ -919,6 +929,8 @@ public class WaylandCraft implements ClientModInitializer {
 		// v1.5.3 A3：解绑即清剪贴板基线——重新绑定后宿主内容按全新文本对待。
 		// 放在 NONE 早退之前：断线（onClientDisconnect）等未绑定状态下的调用同样生效。
 		lastHostClipboard = null;
+		// v1.6.4 任务1：序列随模式同步清零（保留第 8 次退出后的 pending release 消费标记）。
+		escExit.setCaptureActive(false);
 		if(keyboardCaptureMode == KeyboardCaptureMode.NONE) return;
 		
 		WaylandCraftCommon.LOGGER.info("[kb-debug] disableKeyboardCapture mode={} sharedCap={}",
@@ -1187,6 +1199,27 @@ public class WaylandCraft implements ClientModInitializer {
 	/** 本地直显模式下被 /wl hide 主动隐藏的窗口：自动摆位不得"复活"它们（否则下帧即重建）。 */
 	public final Set<Long> localHiddenHandles = new HashSet<Long>();
 
+	/**
+	 * v1.6.4 任务2：已自动创建展示的 xdg_toplevel 子窗口（parent/transient-for 且父窗
+	 * 已有 WindowDisplay）。这些窗口不进入 ITEM 模式的发物品候选（不再变成背包物品），
+	 * 不参与布局槽位，随父窗刚性跟随；窗口句柄死亡/断线时清理（见 updateWorld）。
+	 */
+	public final Set<Long> autoChildHandles = new HashSet<Long>();
+
+	/** auto-child handle → 上次记录的父窗姿态（刚性跟随 delta 基准；随 handle 死亡清理）。 */
+	private final Map<Long, ChildWindowPolicy.ParentTrack> autoChildParentTracks = new HashMap<Long, ChildWindowPolicy.ParentTrack>();
+	/**
+	 * auto-child handle → 父窗 handle（LinkedHashMap 保持创建顺序；随 handle 死亡/断线清理）。
+	 * 新子窗 siblingIndex = 同父已存在数量，多子窗按创建顺序逐层错开（above 向上 / left|right 向外）。
+	 * 与跟随记录分开保存：父/子 display 暂缺时跟随记录会清空重锚，但兄弟占位顺序不能丢。
+	 */
+	private final Map<Long, Long> autoChildParents = new LinkedHashMap<Long, Long>();
+
+	/** 该 handle 是否已判为 auto-child（布局排除/物品过滤共用判定）。 */
+	public boolean isAutoChild(long handle) {
+		return autoChildHandles.contains(handle);
+	}
+
 	// give 静默失败探测：记录句柄 + 5s（100 tick）倒计时，到点背包仍无该物品 → 判探测虚高
 	private long giveVerifyHandle = -1;
 	private int giveVerifyTicks = 0;
@@ -1359,6 +1392,7 @@ public class WaylandCraft implements ClientModInitializer {
 				return;
 			}
 			keyboardCaptureMode = KeyboardCaptureMode.NONE;
+			escExit.setCaptureActive(false);
 			pointerGrabs.releaseAll();
 			minecraft.setScreen(new WindowManagerScreen(WaylandCraft.instance));
 			return;
@@ -1444,6 +1478,9 @@ public class WaylandCraft implements ClientModInitializer {
 		itemManager.reset();
 		// 清掉仅对当前连接有效的运行期状态（隐藏集合/直显覆盖按服重建）
 		localHiddenHandles.clear();
+		autoChildHandles.clear();
+		autoChildParentTracks.clear();
+		autoChildParents.clear();
 		localDisplayOverride = false;
 		dev.evvie.waylandcraft.utils.ShutdownTrace.stage(12, "键盘/指针捕获已解除，hover/焦点/物品栏缓存已清");
 		// fix/app-launcher-lifecycle：断开即本会话结束——主动终止本会话 spawn 的
@@ -1569,14 +1606,146 @@ public class WaylandCraft implements ClientModInitializer {
 		}
 	}
 	
+	/**
+	 * v1.6.4 任务1：每帧同步 output 尺寸。
+	 *  - settings.globalResolution = auto（默认）→ 目标 = MC 窗口 framebuffer 尺寸，
+	 *    与旧实现逐值等价（仅尺寸不一致才 resizeOutput/setOutputBounds）。
+	 *  - 显式档（WxH）→ 目标恒为全局 (gw,gh)（MC 窗口变化不影响）；同时非
+	 *    WindowManagerScreen 时 bounds 也跟随全局，使 maximize 与全屏/输出一致。
+	 */
 	private void updateOutputSize(boolean inWMScreen) {
-		int outputWidth = Minecraft.getInstance().getWindow().getWidth();
-		int outputHeight = Minecraft.getInstance().getWindow().getHeight();
+		int windowWidth = Minecraft.getInstance().getWindow().getWidth();
+		int windowHeight = Minecraft.getInstance().getWindow().getHeight();
+		String globalSetting = settings != null ? settings.getGlobalResolution() : WindowSizePolicy.AUTO;
+		WindowSizePolicy.Resolution target = WindowSizePolicy.resolveOutputTarget(globalSetting, windowWidth, windowHeight);
+		int outputWidth = target.width();
+		int outputHeight = target.height();
 		
 		Size size = bridge.getOutputSize();
-		if(size.width() != outputWidth || size.height() != outputHeight) {
+		boolean sizeChanged = size.width() != outputWidth || size.height() != outputHeight;
+		if(sizeChanged) {
 			bridge.resizeOutput(outputWidth, outputHeight);
 			if(!inWMScreen) bridge.setOutputBounds(outputWidth, outputHeight);
+		}
+		// 显式全局档：离开窗口管理屏或首次进入时补设 bounds（尺寸未变也不漏），
+		// 让 maximize 尺寸与全局分辨率一致；auto 档不追加调用，保持旧行为逐值不变。
+		if(!inWMScreen && !sizeChanged && WindowSizePolicy.isExplicit(globalSetting)) {
+			Size bounds = bridge.getOutputBounds();
+			if(bounds.width() != outputWidth || bounds.height() != outputHeight) {
+				bridge.setOutputBounds(outputWidth, outputHeight);
+			}
+		}
+	}
+
+	/**
+	 * v1.6.4 任务2：xdg_toplevel 子窗口自动展示 + 父窗刚性跟随。
+	 *
+	 * <p>首次识别：父 toplevel 存在且有 WindowDisplay、子窗口已 mapped、未被
+	 * 用户隐藏、此前未判过 → 建 display 并按设置 childWindowPlacement
+	 * （above|left|right|auto，默认 above 父窗正上方）摆在父窗对应位置（朝向复制
+	 * 父窗，纯函数公式见 ChildWindowPolicy.placeChild：尺寸按像素→世界方块
+	 * width*pxScale*viewScale 换算；above 沿世界 +Y 抬升不受曲面影响，left/right
+	 * 同高度并附加父窗曲面矢高安全余量），加入 autoChildHandles（同时让同帧 ITEM
+	 * 发物品过滤掉它）；父窗无显示/已关闭则不做 auto-child，回退既有发物品行为。
+	 * 已经被 /wl hide 的 auto-child 不再重建（尊重隐藏）。设置只影响新子窗，
+	 * 已存在子窗不会因改设置瞬移；同父多子窗按 siblingIndex 逐层错开。
+	 *
+	 * <p>跟随：记录每子窗上次父窗 pivot/yaw；父窗变化时把刚性 delta 施加到子
+	 * 窗 pivot/yaw（ChildWindowPolicy.followParent），只动 pivot/yaw、不改
+	 * anchorDistance；用户单独拖拽子窗后的相对偏移自然保留（= 用户覆写摆位）。
+	 * 子/父 display 暂缺（隐藏/最小化/未显示）时清跟随记录，重新出现从当前父姿态
+	 * 起跟，不瞬移。曲面兼容：只依赖 anchor 的 pivot/yaw 与世界方块尺寸，不读
+	 * 弧面渲染顶点、不关闭曲面、不改 selectCurvedCore；子窗 hover/捕获成为曲面
+	 * 核心时走既有 ArcFrame 共享管线。
+	 */
+	private void updateAutoChildWindows() {
+		// 1) 首次识别 auto-child
+		for(WLCToplevel child : mappedToplevelsThisTick()) {
+			long handle = child.getHandle();
+			if(handle == 0 || autoChildHandles.contains(handle)) continue;
+			WLCToplevel parent = child.parentHandle != 0 ? bridge.getToplevel(child.parentHandle) : null;
+			ChildWindowPolicy.Candidate candidate = new ChildWindowPolicy.Candidate(
+					handle,
+					child.parentHandle,
+					parent != null,
+					parent != null && hasDisplayFor(parent),
+					isMappedSafe(child),
+					false,
+					localHiddenHandles.contains(handle));
+			if(!ChildWindowPolicy.shouldAutoCreateChild(candidate)) continue;
+			WindowDisplay parentDisplay = parent != null ? getDisplay(parent) : null;
+			if(parentDisplay == null) continue; // 判定已要求 parentHasDisplay，防御性判空
+			WindowDisplay childDisplay = getOrCreateDisplay(child);
+			childDisplay.rotateToYawDegrees(parentDisplay.yawDegrees());
+			// 像素几何 → 世界方块：与 localX/localY/clampVertical 同口径（px * pixelScale * viewScale）。
+			// 曲面只弯水平方向且等距补偿，pivot/yaw/世界尺寸语义不变；不读取弧面顶点。
+			double parentW = parentDisplay.widthBlocks();
+			double parentH = parentDisplay.heightBlocks();
+			double childW = childDisplay.widthBlocks();
+			double childH = childDisplay.heightBlocks();
+			int siblingIndex = ChildWindowPolicy.nextSiblingIndex(autoChildParents.values(), child.parentHandle);
+			String configured = settings != null ? settings.getChildWindowPlacement() : ChildWindowPolicy.DEFAULT_PLACEMENT;
+			ChildWindowPolicy.Placement requested = ChildWindowPolicy.Placement.fromId(configured);
+			// 父窗当前生效曲面角（仅父窗是当前曲面核心时 >0，否则 0）：auto 在父窗
+			// 成弧时优先 above。left/right 侧向安全余量取 max(父窗当前生效角, 当前屏幕
+			// 曲面设置角)——即使父窗此刻非核心，之后 hover/捕获变弧也有 ≥ sagitta 净空。
+			double parentCurveCoreAngle = parentDisplay.curveAngle();
+			double configuredCurveAngle = settings != null ? settings.getScreenCurveAngle() : 0.0;
+			double sideMarginCurveAngle = Math.max(parentCurveCoreAngle, configuredCurveAngle);
+			ChildWindowPolicy.Placement resolved = ChildWindowPolicy.resolvePlacement(
+					requested, parentW, childW, parentCurveCoreAngle);
+			childDisplay.pivot = ChildWindowPolicy.placeChild(resolved, parentDisplay.pivot,
+					parentDisplay.normal(), parentDisplay.right(), parentDisplay.down(),
+					parentW, parentH, childW, childH, siblingIndex, sideMarginCurveAngle);
+			childDisplay.clampVertical();
+			autoChildHandles.add(handle);
+			autoChildParents.put(handle, child.parentHandle);
+			autoChildParentTracks.put(handle, new ChildWindowPolicy.ParentTrack(
+					child.parentHandle, parentDisplay.pivot, parentDisplay.yawDegrees()));
+			if(dev.evvie.waylandcraft.utils.WcLogging.verbose()) {
+				String placedLabel = switch(resolved) {
+					case LEFT -> "左侧";
+					case RIGHT -> "右侧";
+					default -> "上方";
+				};
+				String modeLabel = requested != null ? requested.id() : ChildWindowPolicy.DEFAULT_PLACEMENT;
+				WaylandCraftCommon.LOGGER.info("[auto-child] 子窗口 \"{}\" (0x{}) 自动展示于父窗 \"{}\" (0x{}) 的{}（摆位设置={}，生效={}，siblingIndex={}，曲面核心角={}°，侧向余量角={}°，不发 WindowItem）",
+						getWindowName(child), Long.toHexString(handle),
+						parent != null ? getWindowName(parent) : "?", Long.toHexString(child.parentHandle),
+						placedLabel, modeLabel, resolved.id(), siblingIndex, parentCurveCoreAngle, sideMarginCurveAngle);
+			}
+		}
+		// 2) 已有 auto-child 跟随父窗刚性 delta
+		for(Long boxed : new ArrayList<Long>(autoChildHandles)) {
+			long handle = boxed != null ? boxed : 0L;
+			if(handle == 0) continue;
+			WLCToplevel child = bridge.getToplevel(handle);
+			WindowDisplay childDisplay = child != null ? getDisplay(child) : null;
+			if(childDisplay == null) {
+				autoChildParentTracks.remove(handle);
+				continue;
+			}
+			WLCToplevel parent = child.parentHandle != 0 ? bridge.getToplevel(child.parentHandle) : null;
+			WindowDisplay parentDisplay = parent != null ? getDisplay(parent) : null;
+			if(parentDisplay == null) {
+				autoChildParentTracks.remove(handle);
+				continue;
+			}
+			double parentYaw = parentDisplay.yawDegrees();
+			ChildWindowPolicy.ParentTrack track = autoChildParentTracks.get(handle);
+			if(track == null || track.parentHandle() != child.parentHandle) {
+				autoChildParentTracks.put(handle, new ChildWindowPolicy.ParentTrack(
+						child.parentHandle, parentDisplay.pivot, parentYaw));
+				continue;
+			}
+			ChildWindowPolicy.FollowResult next = ChildWindowPolicy.followParent(
+					childDisplay.pivot, childDisplay.yawDegrees(),
+					track.parentPivot(), track.parentYawDeg(),
+					parentDisplay.pivot, parentYaw);
+			childDisplay.pivot = next.pivot();
+			childDisplay.rotateToYawDegrees(next.yawDeg());
+			autoChildParentTracks.put(handle, new ChildWindowPolicy.ParentTrack(
+					child.parentHandle, parentDisplay.pivot, parentYaw));
 		}
 	}
 	
@@ -1620,7 +1789,7 @@ public class WaylandCraft implements ClientModInitializer {
 	/**
 	 * 控制窗口时显示的光标。
 	 * - pointerCapture 激活（窗口绑定模式）→ **强制隐藏**虚拟光标：鼠标事件全部
-	 *   在绑定窗口内，沉浸游玩；被控应用自身渲染的光标在窗口画面里仍可见。
+	 *   在绑定窗口内，专注游玩；被控应用自身渲染的光标在窗口画面里仍可见。
 	 * - 仅 hover 未绑定 → 按 hideCursor 设置（H 键切换）决定显示窗口真实光标或隐藏。
 	 * - 非窗口状态 → 返回 null（Minecraft 默认光标）。
 	 */
@@ -2260,6 +2429,13 @@ public class WaylandCraft implements ClientModInitializer {
 			hoveredDisplay != null ? (hoveredDisplay.dist >= 0 ? "hit" : "miss") : "none",
 			hoveredSharedDisplay != null ? "yes" : "no");
 
+		// v1.6.4 任务1：ESC 连续计数状态机与当前模式同步；非 ESC 键 press/repeat 重置序列。
+		long escNowMs = System.currentTimeMillis();
+		escExit.setCaptureActive(keyboardCaptureMode != KeyboardCaptureMode.NONE);
+		if(key != GLFW.GLFW_KEY_ESCAPE) {
+			escExit.onKey(action, false, true, escNowMs);
+		}
+
 		// J 键：进入"游戏模式"（绑定键盘+鼠标，鼠标事件全部进窗口、隐藏鼠标）。
 		// 用户需求：J 默认进入绑定，**按 ESC 之前不退出**——已在绑定中时再按 J 不解除。
 		// G 纯键盘绑定（CAPTURE）下按 J **作为普通键转发给窗口**（G 模式按键全部
@@ -2282,7 +2458,7 @@ public class WaylandCraft implements ClientModInitializer {
 						return true;
 					}
 					if(keyboardCaptureMode == KeyboardCaptureMode.HARD_CAPTURE) {
-						Minecraft.getInstance().getChatListener().handleSystemMessage(Component.literal("WaylandCraft: 已在绑定模式，按 ESC 退出"), false);
+						Minecraft.getInstance().getChatListener().handleSystemMessage(Component.literal("WaylandCraft: 已在绑定模式，连续按 8 次 ESC 退出"), false);
 					}
 				}
 				return true;
@@ -2290,13 +2466,35 @@ public class WaylandCraft implements ClientModInitializer {
 			// CAPTURE（G 模式）：不拦截，继续向下走统一转发路径
 		}
 
-		// ESC：任何捕获模式下都退出绑定（键盘+鼠标全部解绑），
-		// 不再把 ESC 转发给窗口——避免"按 ESC 想退出却作用到浏览器"。
-		// 未捕获时 ESC 照常转发给 hover 的共享窗口或漏给游戏（打开游戏菜单）。
-		if(keyboardCaptureMode != KeyboardCaptureMode.NONE && key == GLFW.GLFW_KEY_ESCAPE) {
-			if(action == 0) return true;
-			disableKeyboardCapture();
-			return true;
+		// ESC（v1.6.4 任务1）：捕获中照常转发给当前窗口（VSCode 等应用继续用 ESC 取消/关菜单），
+		// 仅连续按 8 次（间隔 ≤1500ms、中间无其他键 press/repeat）才退出捕获（键盘+鼠标全部解绑）。
+		// 第 8 次触发退出后的配对 ESC release 由状态机 pending 标记消费，不漏给游戏菜单或 hover 的共享窗口。
+		// 未捕获且无 pending 时 ESC 照常转发给 hover 的共享窗口或漏给游戏（打开游戏菜单，旧语义不动）。
+		if(key == GLFW.GLFW_KEY_ESCAPE) {
+			boolean captureActive = keyboardCaptureMode != KeyboardCaptureMode.NONE;
+			EscExitSequence.Result escResult = escExit.onKey(action, true, false, escNowMs);
+			if(escResult.consumed()) {
+				if(captureActive) {
+					forwardKeyInCapture(key, scancode, action, modifiers);
+				}
+				if(escResult.exitTriggered()) {
+					if(dev.evvie.waylandcraft.utils.WcLogging.verbose()) {
+						WaylandCraftCommon.LOGGER.info("[kb] ESC 连续 {}/{} 次 → 退出键盘捕获 (action={}, shared={})",
+							EscExitSequence.REQUIRED_PRESSES, EscExitSequence.REQUIRED_PRESSES, action, sharedKeyboardCapture != null);
+					}
+					disableKeyboardCapture();
+				}
+				else if(dev.evvie.waylandcraft.utils.WcLogging.verbose()) {
+					if(captureActive) {
+						WaylandCraftCommon.LOGGER.info("[kb] ESC 转发 action={} 进度 {}/{}",
+							action, escResult.count(), EscExitSequence.REQUIRED_PRESSES);
+					}
+					else {
+						WaylandCraftCommon.LOGGER.info("[kb] 消费退出后的 ESC action={}（防泄漏到菜单/共享 hover）", action);
+					}
+				}
+				return true;
+			}
 		}
 
 		// Ctrl + 方向键：**与相邻窗口交换位置**（0=上 1=下 2=左 3=右）。
@@ -2367,6 +2565,28 @@ public class WaylandCraft implements ClientModInitializer {
 		}
 
 		return true;
+	}
+
+	/**
+	 * 捕获态单键转发（ESC 与普通键共用）：共享捕获走网络 forwardSharedKey，
+	 * 本地捕获走 bridge.pressKey/repeatKey/releaseKey（三态完整透传，先自愈焦点）。
+	 */
+	private void forwardKeyInCapture(int key, int scancode, int action, int modifiers) {
+		if(sharedKeyboardCapture != null) {
+			forwardSharedKey(sharedKeyboardCapture.getWindowHandle(), key, action, modifiers);
+			return;
+		}
+		if(bridge == null) return;
+		ensureKeyboardFocus("onKeyPress");
+		if(action == GLFW.GLFW_PRESS) {
+			bridge.pressKey(scancode);
+		}
+		else if(action == GLFW.GLFW_RELEASE) {
+			bridge.releaseKey(scancode);
+		}
+		else if(action == GLFW.GLFW_REPEAT) {
+			bridge.repeatKey(scancode);
+		}
 	}
 
 	/**
