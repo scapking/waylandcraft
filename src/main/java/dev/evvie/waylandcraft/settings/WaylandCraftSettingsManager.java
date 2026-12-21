@@ -9,6 +9,7 @@ import java.util.ArrayList;
 
 import com.google.gson.Gson;
 
+import dev.evvie.waylandcraft.EscExitSequence;
 import dev.evvie.waylandcraft.WaylandCraft;
 import dev.evvie.waylandcraft.WaylandCraftCommon;
 import dev.evvie.waylandcraft.bridge.WaylandCraftBridge;
@@ -67,6 +68,7 @@ public class WaylandCraftSettingsManager {
 		else {
 			readSettings();
 		}
+		syncEscExitPresses();
 
 		// upstream 7f1de7b: Ensure the current settings format is written to disk
 		// (i.e. when the settings change across versions)
@@ -131,12 +133,17 @@ public class WaylandCraftSettingsManager {
 				// v1.6.4 任务2：读入越界 clamp（旧档/手改 settings.json 防御）。
 				loaded.windowBrightness = dev.evvie.waylandcraft.render.WindowBrightness.clamp(loaded.windowBrightness);
 				// v1.6.4 任务1：全局分辨率规范化（auto / 逐维 clamp / 非法回退 auto）。
+				// v1.6.5：字段初始化默认改为 "1024x648"；旧档缺键 Gson 用默认 1024x648，
+				// 显式 "auto" 仍保留为跟随 MC 窗口的回退档。
 				loaded.globalResolution = dev.evvie.waylandcraft.WindowSizePolicy.normalize(loaded.globalResolution);
 				// v1.6.4 追加：子窗口摆位规范化（above|left|right|auto；非法/空白回退 above）。
 				loaded.childWindowPlacement = dev.evvie.waylandcraft.ChildWindowPolicy.normalizePlacement(loaded.childWindowPlacement);
 				// v1.6.4 追加：windowDeband 为新增 boolean 键，旧 settings.json 缺键时
 				// Gson 保留字段初始化默认 true（无需迁移；writeSettings 会补写该键）。
+				// v1.6.5：escExitPresses 旧档缺键默认 4；读入越界 clamp 到 2..20。
+				loaded.escExitPresses = EscExitSequence.clampRequiredPresses(loaded.escExitPresses);
 				wlc.settings = loaded;
+				syncEscExitPresses();
 			}
 		} catch(IOException e) {
 			e.printStackTrace();
@@ -171,9 +178,23 @@ public class WaylandCraftSettingsManager {
 		}
 	}
 
+	/** 把持久化的 escExitPresses 同步到当前 ESC 状态机（越界 clamp + 清空旧进度）。 */
+	private void syncEscExitPresses() {
+		if(wlc.escExit != null && wlc.settings != null) {
+			wlc.escExit.setRequiredPresses(wlc.settings.getEscExitPresses());
+		}
+	}
+
 	// Set an int setting and write it to file
 	public void setIntSetting(String name, int value) {
-		wlc.settings.setIntSetting(name, value);
+		if(WaylandCraftSettings.ESC_EXIT_PRESSES.equals(name)) {
+			value = EscExitSequence.clampRequiredPresses(value);
+			wlc.settings.setIntSetting(name, value);
+			syncEscExitPresses();
+		}
+		else {
+			wlc.settings.setIntSetting(name, value);
+		}
 		updateResponders(name, (Integer) value);
 		writeSettings();
 	}

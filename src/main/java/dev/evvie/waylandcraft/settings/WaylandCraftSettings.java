@@ -131,15 +131,16 @@ public class WaylandCraftSettings {
 	 * FULL_BRIGHT 与 /wl brightness）。
 	 */
 	double windowBrightness = 1.0;
-	/* ---- v1.6.4 任务1：全局输出/全屏分辨率（globalResolution）---- */
+	/* ---- v1.6.4 任务1 / v1.6.5：全局输出/全屏分辨率（globalResolution）---- */
 	/**
-	 * 全局分辨率字符串：{@code "auto"}（默认=跟随 Minecraft 窗口 framebuffer，
-	 * 逐值保持旧行为）或 {@code "WxH"}（显式档，1..10000 逐维 clamp；非法/越界
-	 * 读入回退/钳制，见 {@link dev.evvie.waylandcraft.WindowSizePolicy}）。
-	 * 显式档下 output.size/bounds 与本窗口全屏都统一到该尺寸（/wl resolution）；
-	 * 单窗口显式 {@code /wl resize} 的首选尺寸不受它限制。
+	 * 全局分辨率字符串：{@code "WxH"}（默认 {@code "1024x648"}，v1.6.5 起出厂默认；
+	 * 1..10000 逐维 clamp；非法/越界读入回退/钳制）或 {@code "auto"}（显式回退档=
+	 * 跟随 Minecraft 窗口 framebuffer，逐值保持旧行为；/wl resolution auto）。
+	 * 见 {@link dev.evvie.waylandcraft.WindowSizePolicy}。显式档下 output.size/bounds
+	 * 与本窗口全屏都统一到该尺寸（/wl resolution）；单窗口显式 {@code /wl resize}
+	 * 的首选尺寸不受它限制。
 	 */
-	String globalResolution = "auto";
+	String globalResolution = "1024x648";
 	/* ---- v1.6.4 追加：子窗口新开摆位（childWindowPlacement）---- */
 	/**
 	 * xdg_toplevel auto-child 首次摆放模式：{@code above|left|right|auto}，默认
@@ -160,6 +161,14 @@ public class WaylandCraftSettings {
 	 * Gson 保留字段初始化默认 true。
 	 */
 	boolean windowDeband = true;
+	/* ---- v1.6.5：连续 ESC 退出键盘捕获次数（escExitPresses）---- */
+	/**
+	 * 连续按 ESC 退出键盘捕获所需次数（int，默认 4，范围 2..20，越界读入/设置
+	 * 均 clamp；旧 settings.json 缺键时 Gson 保留字段初始化默认 4）。CLI 入口
+	 * {@code /wl escpress [2-20]} 与 {@code /wl settings set escExitPresses <n>}；
+	 * 生效值同步到 {@link dev.evvie.waylandcraft.EscExitSequence#requiredPresses()}。
+	 */
+	int escExitPresses = 4;
 	/**
 	 * 按服务器记忆显示档：serverKey → auto|items|display。
 	 * 用户在可信服选一次 items 后该服默认（/wl localitems 在世界内设置时写入）。
@@ -215,6 +224,7 @@ public class WaylandCraftSettings {
 	public static final String GLOBAL_RESOLUTION = "globalResolution";
 	public static final String CHILD_WINDOW_PLACEMENT = "childWindowPlacement";
 	public static final String WINDOW_DEBAND = "windowDeband";
+	public static final String ESC_EXIT_PRESSES = "escExitPresses";
 	
 	/* This is where the getters go */
 	
@@ -353,6 +363,16 @@ public class WaylandCraftSettings {
 		return windowDeband;
 	}
 
+	/** 连续 ESC 退出捕获次数（默认 4；读取时 clamp 到 2..20）。 */
+	public int getEscExitPresses() {
+		return dev.evvie.waylandcraft.EscExitSequence.clampRequiredPresses(escExitPresses);
+	}
+
+	/** 设置连续 ESC 退出捕获次数（clamp 到 2..20；持久化/同步走 settingsManager）。 */
+	public void setEscExitPresses(int value) {
+		this.escExitPresses = dev.evvie.waylandcraft.EscExitSequence.clampRequiredPresses(value);
+	}
+
 	// 以下三个容器字段由 WindowPlacementMemory 纯函数读写（编码/键派生规则见该类），
 	// 返回的是活动视图——上层修改后必须调 settingsManager.writeSettings() 落盘。
 	public java.util.Map<String, String> localItemsByServer() {
@@ -370,6 +390,10 @@ public class WaylandCraftSettings {
 	/* Methods to modifiy settings by name */
 	
 	protected void setIntSetting(String name, int value) {
+		// v1.6.5：escExitPresses 读入/写入越界统一 clamp 到 2..20。
+		if(ESC_EXIT_PRESSES.equals(name)) {
+			value = dev.evvie.waylandcraft.EscExitSequence.clampRequiredPresses(value);
+		}
 		try {
 			Field field = WaylandCraftSettings.class.getDeclaredField(name);
 			field.setInt(this, value);
@@ -437,7 +461,12 @@ public class WaylandCraftSettings {
 	protected @Nullable Integer getIntSetting(String name) {
 		try {
 			Field field = WaylandCraftSettings.class.getDeclaredField(name);
-			return field.getInt(this);
+			int value = field.getInt(this);
+			// v1.6.5：escExitPresses 读取同样 clamp 到 2..20。
+			if(ESC_EXIT_PRESSES.equals(name)) {
+				value = dev.evvie.waylandcraft.EscExitSequence.clampRequiredPresses(value);
+			}
+			return value;
 		} catch (NoSuchFieldException | IllegalArgumentException | IllegalAccessException e) {
 			WaylandCraftCommon.LOGGER.error("Invalid setting accessed: '" + name + "' as int!");
 			e.printStackTrace();

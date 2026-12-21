@@ -9,24 +9,28 @@ import org.junit.jupiter.api.Test;
 import com.google.gson.Gson;
 
 /**
- * v1.6.4 任务1：globalResolution 设置持久化/缺省 auto/规范化与 clamp 单测
+ * v1.6.4 任务1 / v1.6.5：globalResolution 设置持久化/缺省 1024x648/规范化与 clamp 单测
  * （Gson 往返，与 WaylandCraftSettingsManager.settings.json 同格式同 API）。
+ * 默认 1024x648；auto 仍为显式回退档（跟随 MC 窗口）；非法值回退 auto。
  */
 class GlobalResolutionSettingsTest {
 
 	private final Gson gson = new Gson();
 
 	@Test
-	@DisplayName("默认 auto（跟随 MC 窗口的旧行为）")
-	void defaultIsAuto() {
+	@DisplayName("默认 1024x648（v1.6.5 出厂默认全局分辨率）")
+	void defaultIs1024x648() {
 		WaylandCraftSettings s = new WaylandCraftSettings();
-		assertEquals("auto", s.getGlobalResolution());
+		assertEquals("1024x648", s.getGlobalResolution());
 	}
 
 	@Test
 	@DisplayName("settings.json 双向往返：globalResolution 键写入/读回不丢")
 	void roundTripsThroughJson() {
 		WaylandCraftSettings s = new WaylandCraftSettings();
+		String defaultJson = gson.toJson(s, WaylandCraftSettings.class);
+		assertTrue(defaultJson.contains("\"globalResolution\":\"1024x648\""), "默认值按字段名写入 settings.json: " + defaultJson);
+
 		s.setStringSetting(WaylandCraftSettings.GLOBAL_RESOLUTION, "1600x900");
 		String json = gson.toJson(s, WaylandCraftSettings.class);
 		assertTrue(json.contains("\"globalResolution\":\"1600x900\""), "新键按字段名写入 settings.json: " + json);
@@ -40,11 +44,11 @@ class GlobalResolutionSettingsTest {
 	}
 
 	@Test
-	@DisplayName("旧 settings.json 无该键：保持字段初始化默认 auto")
-	void oldSettingsWithoutKeyDefaultsToAuto() {
+	@DisplayName("旧 settings.json 无该键：保持字段初始化默认 1024x648")
+	void oldSettingsWithoutKeyDefaultsTo1024x648() {
 		WaylandCraftSettings back = gson.fromJson(
 				"{\"pixelsPerBlock\":500,\"screenCurveAngle\":45.0}", WaylandCraftSettings.class);
-		assertEquals("auto", back.getGlobalResolution());
+		assertEquals("1024x648", back.getGlobalResolution());
 	}
 
 	@Test
