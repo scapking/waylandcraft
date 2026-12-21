@@ -1224,6 +1224,21 @@ public class WaylandCraftBridge {
 	public void maximizeToplevel(WLCToplevel toplevel) {
 		toplevelMaximize(instance, toplevel.getHandle());
 	}
+
+	/**
+	 * v1.6.7：请求合成器优雅关闭 xdg_toplevel（发送 xdg_toplevel.close）。
+	 * 与 force 终止进程树不同，窗口所属应用仍可保存/拒绝关闭。
+	 * native 缺失（旧 .so）时静默跳过，不致命。
+	 */
+	public void closeToplevel(WLCToplevel toplevel) {
+		if(toplevel == null || !nativeAvailable || instance == 0) return;
+		warnIfOffClientThread("toplevelClose");
+		try {
+			toplevelClose(toplevel.getHandle());
+		} catch(Throwable t) {
+			WaylandCraftCommon.LOGGER.warn("[close] toplevelClose unavailable: {}", t.toString());
+		}
+	}
 	
 	/**
 	 * 全屏 toplevel。v1.6.4 任务1：优先下发用户显式设定的首选尺寸（/wl resize/拖拽），
@@ -1600,6 +1615,8 @@ public class WaylandCraftBridge {
 	private static native void toplevelMaximize(long instance, long topLevelHandle);
 	/** v1.6.4 任务1：width/height 为全屏首选尺寸（0,0=清除首选、跟随 output.size()）。 */
 	private static native void toplevelFullscreen(long instance, long topLevelHandle, int width, int height);
+	/** v1.6.7：发送 xdg_toplevel.close（优雅关闭请求）。 */
+	private static native void toplevelClose(long topLevelHandle);
 	
 	private static native long[] popups(long instance);
 	private static native long popupSurface(long instance, long topLevelHandle);
@@ -1776,6 +1793,14 @@ public class WaylandCraftBridge {
 	// Portal ScreenCast 捕获 (XDG Desktop Portal / GNOME Mutter 直连 helper)
 	private static native byte[] portalCaptureStart(long instance, String spec);
 	private static native byte[] portalCaptureFrame(long instance);
+	/**
+	 * v1.6.7：零堆分配帧直取。向 ptr 处容量 capacity 的直接缓冲写入
+	 * [width i32 LE][height i32 LE][rgba...]：
+	 *  - 0：无新帧；
+	 *  - >0：实际写入字节数（= 8 + w*h*4）；
+	 *  - <0：-(所需字节数)（缓冲不足，帧未消费，调用方扩容后重试）。
+	 */
+	private static native int portalCaptureFrameInto(long instance, long ptr, int capacity);
 	private static native void portalCaptureStop(long instance);
 	private static native String portalCaptureList(long instance);
 	
@@ -1816,6 +1841,31 @@ public class WaylandCraftBridge {
 	}
 	/** 获取当前帧: [width(4), height(4), rgba...] */
 	public byte[] portalCaptureFrame() { return portalCaptureFrame(this.instance); }
+
+	/** portalCaptureFrameInto 不可用时的哨兵返回值（区分于 0/正字节数/负所需字节数）。 */
+	public static final int CAPTURE_FRAME_INTO_UNAVAILABLE = Integer.MIN_VALUE;
+
+	/** 是否已探测到当前 native 库不支持 portalCaptureFrameInto（旧 .so 回退路径用）。 */
+	private boolean portalFrameIntoUnsupported = false;
+
+	/**
+	 * v1.6.7：零堆分配帧直取包装：写入 ptr 处直接缓冲，返回语义同
+	 * {@link #CAPTURE_FRAME_INTO_UNAVAILABLE} 注释；native 不可用/旧 .so 缺符号
+	 * 或调用异常时返回 {@link #CAPTURE_FRAME_INTO_UNAVAILABLE}（调用方回退旧 byte[] 路径）。
+	 */
+	public int portalCaptureFrameInto(long ptr, int capacity) {
+		if(!nativeAvailable || instance == 0 || ptr == 0L || capacity < 8 || portalFrameIntoUnsupported) {
+			return CAPTURE_FRAME_INTO_UNAVAILABLE;
+		}
+		try {
+			return portalCaptureFrameInto(this.instance, ptr, capacity);
+		} catch(Throwable t) {
+			portalFrameIntoUnsupported = true;
+			WaylandCraftCommon.LOGGER.warn("[capture] portalCaptureFrameInto unavailable, falling back to legacy frame copy: {}", t.toString());
+			return CAPTURE_FRAME_INTO_UNAVAILABLE;
+		}
+	}
+
 	/** 停止捕获 */
 	public void portalCaptureStop() { portalCaptureStop(this.instance); }
 	/**

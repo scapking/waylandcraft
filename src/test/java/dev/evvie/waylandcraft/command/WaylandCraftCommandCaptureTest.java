@@ -43,6 +43,7 @@ class WaylandCraftCommandCaptureTest {
 	@DisplayName("合法形态可执行：无参弹窗 / list / monitor / area（含负数 x,y 与边界）")
 	void validCaptureForms() {
 		assertTrue(executable("wl capture"));
+		assertTrue(executable("wl capture stop"));
 		assertTrue(executable("wl capture list"));
 		assertTrue(executable("wl capture monitor eDP-1"));
 		assertTrue(executable("wl capture monitor DP-2"));
@@ -76,6 +77,11 @@ class WaylandCraftCommandCaptureTest {
 		assertTrue(executable("wl list desktop"));
 		assertTrue(executable("wl launch firefox"));
 		assertTrue(executable("wl grab 0x1"));
+		// v1.6.7：close 无参/带 handle/force 形态
+		assertTrue(executable("wl close"));
+		assertTrue(executable("wl close 0x1"));
+		assertTrue(executable("wl close 0x1 force"));
+		assertFalse(executable("wl close 0x1 bogus"));
 	}
 
 	@Test
