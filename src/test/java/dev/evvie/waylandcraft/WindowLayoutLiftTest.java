@@ -4,6 +4,10 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 
 import org.junit.jupiter.api.Test;
 
+import dev.evvie.waylandcraft.bridge.WLCAbstractWindow.SurfaceGeometry;
+import dev.evvie.waylandcraft.bridge.WLCToplevel;
+import net.minecraft.world.phys.Vec3;
+
 /**
  * ⑨ v1.4.9/1.5.0 布局高度基准测试。
  * - layerLiftDelta（用户裁定：居中对齐最高窗，不再逐窗参考底部方块）：
@@ -15,6 +19,13 @@ import org.junit.jupiter.api.Test;
  *   修复 = 排序对齐后再切层，本测试钉死层号语义（与水平摆位分组同口径）。
  */
 class WindowLayoutLiftTest {
+
+	private static final class TestToplevel extends WLCToplevel {
+		TestToplevel(int geometryX, int geometryY, int geometryWidth, int geometryHeight) {
+			super(1L);
+			this.geometry = new SurfaceGeometry(geometryX, geometryY, geometryWidth, geometryHeight);
+		}
+	}
 	
 	// ===== 整层防插地兜底 =====
 	
@@ -71,5 +82,30 @@ class WindowLayoutLiftTest {
 		assertEquals(0, WindowLayoutManager.cubeLayerOf(1, 2));
 		assertEquals(1, WindowLayoutManager.cubeLayerOf(2, 2));
 		assertEquals(0, WindowLayoutManager.cubeLayerOf(0, 2));
+	}
+
+	// ===== v1.6.9 布局世界尺寸/中心偏移改按显示逻辑尺寸 =====
+
+	@Test
+	void worldSizeUsesDisplayLogicalDimensionsNotFramebuffer() {
+		// 模拟带 CSD 阴影的窗口：geometry 1048x673（旧实现还会用更大 framebuffer 1076x699），
+		// 逻辑目标 1024x648；布局世界尺寸必须与屏幕实际可见矩形一致。
+		WindowDisplay d = new WindowDisplay(new TestToplevel(26, 23, 1048, 673));
+		assertEquals(1048 / 500.0, WindowLayoutManager.worldWidth(d), 1e-6);
+		assertEquals(673 / 500.0, WindowLayoutManager.worldHeight(d), 1e-6);
+		d.setLogicalSize(1024, 648);
+		assertEquals(1024 / 500.0, WindowLayoutManager.worldWidth(d), 1e-6, "终端逻辑宽 1024 → 2.048 格");
+		assertEquals(648 / 500.0, WindowLayoutManager.worldHeight(d), 1e-6, "终端逻辑高 648 → 1.296 格");
+		assertEquals(d.widthBlocks(), WindowLayoutManager.worldWidth(d), 0.0);
+		assertEquals(d.heightBlocks(), WindowLayoutManager.worldHeight(d), 0.0);
+	}
+
+	@Test
+	void renderCenterOffsetIsZero() {
+		// v1.6.6 几何裁切后渲染中心就是 pivot；旧 framebuffer 差值补偿会把窗错移、破坏层对齐与 0.4 间距。
+		WindowDisplay d = new WindowDisplay(new TestToplevel(26, 23, 1024, 647));
+		assertEquals(Vec3.ZERO, WindowLayoutManager.renderCenterOffset(d));
+		d.setLogicalSize(1024, 648);
+		assertEquals(Vec3.ZERO, WindowLayoutManager.renderCenterOffset(d));
 	}
 }

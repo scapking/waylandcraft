@@ -8,20 +8,22 @@ import org.junit.jupiter.api.Test;
 
 import com.google.gson.Gson;
 
+import dev.evvie.waylandcraft.ChildWindowPolicy;
+
 /**
- * v1.6.4 追加：childWindowPlacement（子窗口新开摆位）设置持久化/缺省 overlay/
- * 规范化（大小写空白容错、非法回退 overlay）单测（Gson 往返，与
- * WaylandCraftSettingsManager.settings.json 同格式同 API，纯 JVM）。
+ * v1.6.4 追加：childWindowPlacement（子窗口新开摆位）设置持久化/缺省 above/
+ * 规范化（大小写空白容错、非法回退 above、legacy overlay 兼容保留）单测
+ * （Gson 往返，与 WaylandCraftSettingsManager.settings.json 同格式同 API，纯 JVM）。
  */
 class ChildWindowPlacementSettingsTest {
 
 	private final Gson gson = new Gson();
 
 	@Test
-	@DisplayName("v1.6.7 默认 overlay（子窗居中叠在父窗正面）")
-	void defaultIsOverlay() {
+	@DisplayName("v1.6.9 默认恢复 above（子窗在父窗正上方垂直堆叠 0.40 格）")
+	void defaultIsAbove() {
 		WaylandCraftSettings s = new WaylandCraftSettings();
-		assertEquals("overlay", s.getChildWindowPlacement());
+		assertEquals("above", s.getChildWindowPlacement());
 	}
 
 	@Test
@@ -42,15 +44,28 @@ class ChildWindowPlacementSettingsTest {
 	}
 
 	@Test
-	@DisplayName("旧 settings.json 无该键：字段初始化默认 overlay（旧 above 迁移由 Manager 负责）")
-	void oldSettingsWithoutKeyDefaultsToOverlay() {
+	@DisplayName("旧 settings.json 无该键：字段初始化默认 above")
+	void oldSettingsWithoutKeyDefaultsToAbove() {
 		WaylandCraftSettings back = gson.fromJson(
 				"{\"pixelsPerBlock\":500,\"screenCurveAngle\":45.0}", WaylandCraftSettings.class);
-		assertEquals("overlay", back.getChildWindowPlacement());
+		assertEquals("above", back.getChildWindowPlacement());
 	}
 
 	@Test
-	@DisplayName("set/get/反序列化均规范化：大小写空白容错，非法/空白/null 回退 overlay")
+	@DisplayName("v1.6.7 旧设置 overlay 仍被接受（兼容别名，摆放行为同 above）")
+	void legacyOverlayStillAccepted() {
+		WaylandCraftSettings s = new WaylandCraftSettings();
+		s.setStringSetting(WaylandCraftSettings.CHILD_WINDOW_PLACEMENT, "overlay");
+		assertEquals("overlay", s.getChildWindowPlacement());
+		WaylandCraftSettings old = gson.fromJson("{\"childWindowPlacement\":\"overlay\"}", WaylandCraftSettings.class);
+		assertEquals("overlay", old.getChildWindowPlacement());
+		// 摆放解析层统一归一为 ABOVE（垂直上方堆叠 0.40 格）
+		assertEquals(ChildWindowPolicy.Placement.ABOVE,
+				ChildWindowPolicy.resolvePlacement(ChildWindowPolicy.Placement.fromId(old.getChildWindowPlacement()), 4.0, 2.0));
+	}
+
+	@Test
+	@DisplayName("set/get/反序列化均规范化：大小写空白容错，非法/空白/null 回退 above")
 	void normalizedOnSetAndRead() {
 		WaylandCraftSettings s = new WaylandCraftSettings();
 		s.setStringSetting(WaylandCraftSettings.CHILD_WINDOW_PLACEMENT, " LEFT ");
@@ -60,19 +75,19 @@ class ChildWindowPlacementSettingsTest {
 		s.setStringSetting(WaylandCraftSettings.CHILD_WINDOW_PLACEMENT, "right");
 		assertEquals("right", s.getChildWindowPlacement());
 		s.setStringSetting(WaylandCraftSettings.CHILD_WINDOW_PLACEMENT, "garbage");
-		assertEquals("overlay", s.getChildWindowPlacement(), "非法回退 overlay");
+		assertEquals("above", s.getChildWindowPlacement(), "非法回退 above");
 		s.setStringSetting(WaylandCraftSettings.CHILD_WINDOW_PLACEMENT, "   ");
-		assertEquals("overlay", s.getChildWindowPlacement());
+		assertEquals("above", s.getChildWindowPlacement());
 		s.setStringSetting(WaylandCraftSettings.CHILD_WINDOW_PLACEMENT, null);
-		assertEquals("overlay", s.getChildWindowPlacement());
+		assertEquals("above", s.getChildWindowPlacement());
 
 		// 读入侧（Gson 直接反序列化脏值/大小写）：getter 仍规范化
 		WaylandCraftSettings dirty = gson.fromJson("{\"childWindowPlacement\":\"garbage\"}", WaylandCraftSettings.class);
-		assertEquals("overlay", dirty.getChildWindowPlacement());
+		assertEquals("above", dirty.getChildWindowPlacement());
 		WaylandCraftSettings upper = gson.fromJson("{\"childWindowPlacement\":\" RIGHT \"}", WaylandCraftSettings.class);
 		assertEquals("right", upper.getChildWindowPlacement());
 		WaylandCraftSettings missing = gson.fromJson("{\"childWindowPlacement\":null}", WaylandCraftSettings.class);
-		assertEquals("overlay", missing.getChildWindowPlacement());
+		assertEquals("above", missing.getChildWindowPlacement());
 	}
 
 	@Test

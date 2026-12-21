@@ -62,8 +62,8 @@ public class WaylandCraftSettingsManager {
 		}
 		
 		if(createSettings) {
-			// Create default settings（v1.6.7：新装即新默认 overlay，标记已迁移，
-			// 避免用户首次启动后显式选 above 在下次启动被一次性迁移改回 overlay）
+			// Create default settings（v1.6.9：新装默认 above 垂直上方堆叠 0.40 格；
+			// overlay 保留兼容别名。标记已迁移避免旧迁移逻辑再改写用户值）
 			wlc.settings = new WaylandCraftSettings();
 			wlc.settings.childWindowPlacementOverlayMigrated = true;
 		}
@@ -138,22 +138,12 @@ public class WaylandCraftSettingsManager {
 				// v1.6.5：字段初始化默认改为 "1024x648"；旧档缺键 Gson 用默认 1024x648，
 				// 显式 "auto" 仍保留为跟随 MC 窗口的回退档。
 				loaded.globalResolution = dev.evvie.waylandcraft.WindowSizePolicy.normalize(loaded.globalResolution);
-				// v1.6.4 追加：子窗口摆位规范化（overlay|above|left|right|auto；非法/空白回退 overlay）。
-				// v1.6.7 一次性迁移：旧版默认 "above"（或缺失/非法）→ 新默认 "overlay"
-				// （子窗居中叠在父窗正面）；用户显式 left/right/auto 保留。迁移标记
-				// 落盘后，用户在命令里显式选 above 不再被覆盖。
-				if(!loaded.childWindowPlacementOverlayMigrated) {
-					String raw = loaded.childWindowPlacement;
-					boolean oldDefault = raw == null || raw.trim().isEmpty()
-							|| raw.trim().equalsIgnoreCase(dev.evvie.waylandcraft.ChildWindowPolicy.PLACEMENT_ABOVE);
-					loaded.childWindowPlacement = oldDefault
-							? dev.evvie.waylandcraft.ChildWindowPolicy.PLACEMENT_OVERLAY
-							: dev.evvie.waylandcraft.ChildWindowPolicy.normalizePlacement(raw);
-					loaded.childWindowPlacementOverlayMigrated = true;
-				}
-				else {
-					loaded.childWindowPlacement = dev.evvie.waylandcraft.ChildWindowPolicy.normalizePlacement(loaded.childWindowPlacement);
-				}
+				// v1.6.4 追加：子窗口摆位规范化（overlay|above|left|right|auto；非法/空白回退 above）。
+				// v1.6.9：默认恢复 above（上方垂直堆叠 0.40 格）；旧 overlay 值保留为同义
+				// 兼容别名（摆放同 above），不再把旧 above 强行迁移成 overlay。旧迁移
+				// 标记字段保留仅用于兼容已落盘的 settings.json。
+				loaded.childWindowPlacement = dev.evvie.waylandcraft.ChildWindowPolicy.normalizePlacement(loaded.childWindowPlacement);
+				loaded.childWindowPlacementOverlayMigrated = true;
 				// v1.6.8：自动启动列表规范化（旧档缺键时 Gson 已用字段默认
 				// "chrome,zcode,visual_studio_code,terminal"；启用默认 true）。
 				loaded.autoLaunchApps = dev.evvie.waylandcraft.applaunch.AutoLaunchResolver.normalizeSetting(loaded.autoLaunchApps);

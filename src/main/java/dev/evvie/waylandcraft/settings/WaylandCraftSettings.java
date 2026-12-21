@@ -144,28 +144,31 @@ public class WaylandCraftSettings {
 	/* ---- v1.6.4 追加：子窗口新开摆位（childWindowPlacement）---- */
 	/**
 	 * xdg_toplevel auto-child 首次摆放模式：{@code overlay|above|left|right|auto}，
-	 * v1.6.7 起默认 {@code overlay}（子窗居中叠在父窗正面、沿法线略前移——用户
-	 * "A 躺在 B 的上面"）。{@code left/right}=父窗左/右侧同高（含父窗曲面矢高
-	 * 安全余量）；{@code above}=父窗正上方；{@code auto}=子窗宽 ≥ 父窗宽×0.6 取右、
-	 * 否则上（父窗为当前曲面核心时优先上；启发式，可用 /wl childlayout 或拖拽覆写）。
-	 * 非法/空白/null 读入回退 overlay，见 {@link dev.evvie.waylandcraft.ChildWindowPolicy}。
-	 * 只影响之后新开的 auto-child，已存在子窗不瞬移；拖拽可覆写相对位置。
+	 * v1.6.9 起默认 {@code above}（子窗在父窗正上方垂直堆叠、净间距 0.40 格）。
+	 * {@code overlay} 为 v1.6.7 旧默认，保留兼容且行为与 above 完全一致；
+	 * {@code left/right}=父窗左/右侧同高（净间距 0.40 格，含父窗曲面矢高安全余量）；
+	 * {@code auto}=子窗宽 ≥ 父窗宽×0.6 取右、否则上（父窗为当前曲面核心时优先上；
+	 * 启发式，可用 /wl childlayout 或拖拽覆写）。非法/空白/null 读入回退 above，
+	 * 见 {@link dev.evvie.waylandcraft.ChildWindowPolicy}。只影响之后新开的
+	 * auto-child，已存在子窗不瞬移；拖拽可覆写相对位置。
 	 */
-	String childWindowPlacement = "overlay";
+	String childWindowPlacement = "above";
 	/**
-	 * v1.6.7 一次性迁移标记：旧版默认 childWindowPlacement="above"，升级用户读到
-	 * 旧默认值时自动迁为 "overlay"（用户显式选过的 left/right/auto 保留）；迁移后
-	 * 置 true 并落盘，之后用户在命令里显式选 above 不再被迁移覆盖。
+	 * v1.6.7 一次性迁移标记（v1.6.9 保留字段以兼容旧 settings.json）：旧版曾把
+	 * 旧默认 above 迁为 overlay；v1.6.9 默认恢复 above 且 overlay 为同义兼容别名，
+	 * 读入时仅规范化字符串并置 true 落盘，不再强行改写用户值。
 	 */
 	boolean childWindowPlacementOverlayMigrated = false;
 	/* ---- v1.6.4 追加：窗口离屏合成去色带（windowDeband）---- */
 	/**
-	 * 窗口离屏合成去色带开关（boolean，默认 true）：window.fsh 在 deband=1 时对
-	 * 低对比台阶邻域（13-tap，逐通道 max-min ≤ 2.5/255）做加权平滑，并在写入
-	 * 8-bit 目标前加稳定像素抖动 ±0.5 LSB，消除 8-bit 深色渐变的同心环；文字/
-	 * 图标等高对比区保持原值。false=走原单次采样路径（无额外采样、无噪声，逐 bit
-	 * 旧行为）。见 render.WindowDeband 与 /wl deband。旧 settings.json 缺键 →
-	 * Gson 保留字段初始化默认 true。
+	 * 窗口去色带/抖动开关（boolean，默认 true）：世界窗口着色器
+	 * rendertype_window.fsh 的 DEBAND 路径对低对比台阶邻域（13-tap 屏幕空间邻域，
+	 * 逐通道 max-min ≤ 2.5/255）做加权平滑，并在邻域存在台阶（range&gt;0）时加
+	 * 屏幕像素 TPDF 白噪声抖动 ±1 LSB，消除 8-bit 深色渐变的同心环/动态色斑；
+	 * 文字/图标等高对比区保持原值。正常路径离屏 window.fsh 保持原始纹理避免双重
+	 * 处理，仅 Iris 光影包启用回退原版管线时由离屏承担去色带。false=走原单次
+	 * 采样路径（无额外采样、无噪声，逐 bit 旧行为）。见 render.WindowDeband 与
+	 * /wl deband。旧 settings.json 缺键 → Gson 保留字段初始化默认 true。
 	 */
 	boolean windowDeband = true;
 	/* ---- v1.6.5：连续 ESC 退出键盘捕获次数（escExitPresses）---- */
@@ -374,7 +377,7 @@ public class WaylandCraftSettings {
 		return dev.evvie.waylandcraft.WindowSizePolicy.normalize(globalResolution);
 	}
 
-	/** 子窗口新开摆位（规范化：above|left|right|auto；非法/空白/null 回退 above）。 */
+	/** 子窗口新开摆位（规范化：overlay|above|left|right|auto；overlay 兼容=above；非法/空白/null 回退 above）。 */
 	public String getChildWindowPlacement() {
 		return dev.evvie.waylandcraft.ChildWindowPolicy.normalizePlacement(childWindowPlacement);
 	}

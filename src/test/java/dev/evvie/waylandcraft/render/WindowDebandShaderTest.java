@@ -22,7 +22,8 @@ import com.mojang.blaze3d.buffers.Std140SizeCalculator;
  *   deband 填进 std140 原对齐空洞，块大小仍 96 与 Java WindowInfoUniform 一致；
  * - fsh 含 13-tap 邻域采样（center + 12 邻居）、低对比门槛、平滑、compat 之后
  *   clamp 后抖动；关闭分支仍为原单次 texture(Sampler0, texCoord) 路径；
- * - Java 侧 WindowFramebuffer 传入 WindowDeband.current() 且写顺序与 shader 同步。
+ * - Java 侧 WindowFramebuffer 以 WindowDeband.current() && IrisCompat.shaderPackActive()
+ *   门控离屏 deband（正常路径世界 shader 承担），写顺序与 shader 同步。
  */
 class WindowDebandShaderTest {
 
@@ -130,7 +131,7 @@ class WindowDebandShaderTest {
 		assertTrue(code.contains("textureSize(Sampler0, 0)"), "texel 尺寸须用 textureSize 动态取得");
 		assertTrue(code.contains("DEBAND_RANGE_THRESHOLD = 2.5 / 255.0"), "阈值须为 2.5/255");
 		assertTrue(code.contains("DEBAND_STRENGTH = 1.0"), "平滑强度须为 1.0");
-		assertTrue(code.contains("DEBAND_DITHER_SCALE = 1.0 / 255.0"), "抖动缩放须为 1/255（±0.5 LSB）");
+		assertTrue(code.contains("DEBAND_DITHER_SCALE = 1.0 / 255.0"), "抖动缩放须为 1/255（离屏旧 ±0.5 LSB 路径与世界 TPDF 峰值 ±1 LSB 共用幅值常量）");
 		assertTrue(code.contains("max(max(mx.r - mn.r, mx.g - mn.g), max(mx.b - mn.b, mx.a - mn.a))"),
 				"低对比门槛须为含 alpha 逐通道 max-min");
 		assertTrue(code.contains("center * 4.0") && code.contains("/ 16.0"), "加权平均须为 center*4 + 12 邻居 / 16");
@@ -169,10 +170,13 @@ class WindowDebandShaderTest {
 	}
 
 	@Test
-	@DisplayName("Java 侧接线：WindowFramebuffer 读取 WindowDeband.current() 并传入两个 UBO")
+	@DisplayName("Java 侧接线：WindowFramebuffer 仅在 Iris 光影包启用时离屏 deband（避免正常路径双重处理）")
 	void javaWiring() throws IOException {
 		String java = read(FRAMEBUFFER_JAVA);
-		assertTrue(java.contains("boolean deband = WindowDeband.current();"));
+		assertTrue(java.contains("boolean deband = WindowDeband.current() && IrisCompat.shaderPackActive();"),
+				"正常路径（无 Iris 光影包）世界着色器负责 DEBAND，离屏必须关闭 deband 避免双重处理");
+		assertFalse(java.contains("boolean deband = WindowDeband.current();"),
+				"不得无条件在离屏开启 deband");
 		assertTrue(java.contains("new WindowInfoUniform(poseStack.last().pose(), true, compat, deband)"));
 		assertTrue(java.contains("new WindowInfoUniform(poseStack.last().pose(), false, compat, deband)"));
 	}

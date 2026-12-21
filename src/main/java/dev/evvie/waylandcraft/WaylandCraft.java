@@ -1523,8 +1523,9 @@ public class WaylandCraft implements ClientModInitializer {
 
 	/**
 	 * v1.6.7 任务1：新 mapped toplevel 自动建显示并按优先级摆位/接管：
-	 * a) 父窗有显示 → auto-child overlay；b) 键盘绑定存活 → 绑定窗口正面叠放并接管绑定；
-	 * c) 无绑定有核心 → 核心窗口正面叠放并接管核心；d) 否则默认摆位并接管核心。
+	 * a) 父窗有显示 → auto-child 垂直上方堆叠（0.40 格间距）；
+	 * b) 键盘绑定存活 → 绑定窗口上方垂直堆叠并接管绑定；
+	 * c) 无绑定有核心 → 核心窗口上方垂直堆叠并接管核心；d) 否则默认摆位并接管核心。
 	 * 已在 join 时存在的句柄、隐藏窗口、模板/已显示窗口不按新窗口处理（auto-child 仍触发接管）。
 	 */
 	private void processNewMappedWindows(@Nullable Camera camera) {
@@ -1576,17 +1577,23 @@ public class WaylandCraft implements ClientModInitializer {
 				false, bound != null, core != null);
 			if(kind == WindowTakeoverPolicy.PlacementKind.BOUND_OVERLAY && bound != null) {
 				display.rotateToYawDegrees(bound.yawDegrees());
-				display.pivot = WindowTakeoverPolicy.placeOverlayOnTarget(bound.pivot, bound.normal());
+				display.updateGeometry();
+				display.pivot = WindowTakeoverPolicy.placeAboveTarget(bound.pivot, bound.heightBlocks(),
+						display.heightBlocks(), ChildWindowPolicy.PLACE_GAP);
 				display.clampVertical();
 			} else if(kind == WindowTakeoverPolicy.PlacementKind.CORE_OVERLAY && core != null) {
 				display.rotateToYawDegrees(core.yawDegrees());
-				display.pivot = WindowTakeoverPolicy.placeOverlayOnTarget(core.pivot, core.normal());
+				display.updateGeometry();
+				display.pivot = WindowTakeoverPolicy.placeAboveTarget(core.pivot, core.heightBlocks(),
+						display.heightBlocks(), ChildWindowPolicy.PLACE_GAP);
 				display.clampVertical();
 			} else if(kind == WindowTakeoverPolicy.PlacementKind.DEFAULT || (bound == null && core != null && captureActive)) {
 				// captureActive 但无存活绑定：无绑定目标时沿用核心姿态/默认摆位，但仍做 BIND 接管
 				if(core != null && captureActive) {
 					display.rotateToYawDegrees(core.yawDegrees());
-					display.pivot = WindowTakeoverPolicy.placeOverlayOnTarget(core.pivot, core.normal());
+					display.updateGeometry();
+					display.pivot = WindowTakeoverPolicy.placeAboveTarget(core.pivot, core.heightBlocks(),
+							display.heightBlocks(), ChildWindowPolicy.PLACE_GAP);
 					display.clampVertical();
 				} else {
 					placeNewLocalDisplay(display, t, camera);
@@ -2133,11 +2140,12 @@ public class WaylandCraft implements ClientModInitializer {
 	 *
 	 * <p>首次识别：父 toplevel 存在且有 WindowDisplay、子窗口已 mapped、未被
 	 * 用户隐藏、此前未判过 → 建 display 并按设置 childWindowPlacement
-	 * （above|left|right|auto，默认 above 父窗正上方）摆在父窗对应位置（朝向复制
-	 * 父窗，纯函数公式见 ChildWindowPolicy.placeChild：尺寸按像素→世界方块
-	 * width*pxScale*viewScale 换算；above 沿世界 +Y 抬升不受曲面影响，left/right
-	 * 同高度并附加父窗曲面矢高安全余量），加入 autoChildHandles（同时让同帧 ITEM
-	 * 发物品过滤掉它）；父窗无显示/已关闭则不做 auto-child，回退既有发物品行为。
+	 * （above|left|right|auto，默认 above 父窗正上方；overlay 为兼容别名同 above
+	 * 垂直堆叠 0.40 格间距）摆在父窗对应位置（朝向复制父窗，纯函数公式见
+	 * ChildWindowPolicy.placeChild：尺寸按像素→世界方块 width*pxScale*viewScale
+	 * 换算；above 沿世界 +Y 抬升不受曲面影响，left/right 同高度并附加父窗曲面
+	 * 矢高安全余量），加入 autoChildHandles（同时让同帧 ITEM 发物品过滤掉它）；
+	 * 父窗无显示/已关闭则不做 auto-child，回退既有发物品行为。
 	 * 已经被 /wl hide 的 auto-child 不再重建（尊重隐藏）。设置只影响新子窗，
 	 * 已存在子窗不会因改设置瞬移；同父多子窗按 siblingIndex 逐层错开。
 	 *
@@ -2236,7 +2244,7 @@ public class WaylandCraft implements ClientModInitializer {
 				child.parentHandle, parentDisplay.pivot, parentDisplay.yawDegrees()));
 		if(dev.evvie.waylandcraft.utils.WcLogging.verbose()) {
 			String placedLabel = switch(resolved) {
-				case OVERLAY -> "正面叠放";
+				case OVERLAY -> "上方（overlay 兼容）";
 				case LEFT -> "左侧";
 				case RIGHT -> "右侧";
 				default -> "上方";

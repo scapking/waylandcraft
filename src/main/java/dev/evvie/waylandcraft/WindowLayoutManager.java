@@ -425,43 +425,32 @@ public class WindowLayoutManager {
 		return false;
 	}
 
-	/** 窗口世界宽度（格）：按实际渲染像素（framebuffer 优先，兜底 geometry） */
+	/**
+	 * 窗口世界宽度（格）：v1.6.9 改为显示逻辑尺寸（{@link WindowDisplay#widthBlocks()}，
+	 * 逻辑目标优先，否则 geometry；不再用含 CSD 阴影的 framebuffer 物理尺寸）。
+	 * v1.6.6 裁切渲染只画 geometry（/逻辑目标）区域，v1.6.7 逻辑分辨率同样
+	 * 铺满显示矩形，故布局槽位/弦长/宽度必须与屏幕上实际可见矩形一致，否则
+	 * 终端等带 CSD 阴影的窗口会按更大 footprint 排布，表现为"高矮/大小不遵守"。
+	 */
 	public static double worldWidth(WindowDisplay d) {
-		return d.localX().length() * renderWidthPx(d);
+		return d.widthBlocks();
 	}
 
-	/** 窗口世界高度（格）：按实际渲染像素（framebuffer 优先，兜底 geometry） */
+	/** 窗口世界高度（格）：v1.6.9 改为显示逻辑尺寸（{@link WindowDisplay#heightBlocks()}），
+	 * 与几何裁切/逻辑缩放后的可见世界高度一致（不再用 framebuffer 物理高度）。 */
 	public static double worldHeight(WindowDisplay d) {
-		return d.localY().length() * renderHeightPx(d);
-	}
-
-	/** 实际渲染像素宽：framebuffer（物理像素，含 scale/子窗口）优先；未创建时兜底 geometry */
-	private static int renderWidthPx(WindowDisplay d) {
-		if(d.window.framebuffer != null && d.window.framebuffer.getWidth() > 0) return d.window.framebuffer.getWidth();
-		return d.window.geometry.width();
-	}
-
-	/** 实际渲染像素高：framebuffer（物理像素，含 scale/子窗口）优先；未创建时兜底 geometry */
-	private static int renderHeightPx(WindowDisplay d) {
-		if(d.window.framebuffer != null && d.window.framebuffer.getHeight() > 0) return d.window.framebuffer.getHeight();
-		return d.window.geometry.height();
+		return d.heightBlocks();
 	}
 
 	/**
-	 * 渲染中心相对 pivot（几何中心）的世界偏移。
-	 * render() 用 geometry 半尺寸锚定 origin、用 framebuffer 尺寸绘制：
-	 * 当 framebuffer 与 geometry 不一致（HiDPI scale、子窗口偏移）时，
-	 * 渲染中心 ≠ pivot。布局用渲染中心排布，视觉才不重叠。
+	 * 渲染中心相对 pivot 的世界偏移。v1.6.9 起恒为 {@link Vec3#ZERO}：
+	 * v1.6.6 geometry 裁切渲染以 pivot 为可见几何中心（origin = pivot − 半宽/半高，
+	 * 只画 geometry/逻辑矩形），v1.6.7 逻辑缩放也铺满同一矩形；旧版按 framebuffer
+	 * 与 geometry 差值计算的补偿（含 CSD 阴影半宽/半高与 xoff/yoff）会把窗口
+	 * 整体错移，破坏层对齐与 0.4 格间距。保留方法作为布局"渲染中心"语义锚点。
 	 */
-	private static Vec3 renderCenterOffset(WindowDisplay d) {
-		int gw = d.window.geometry.width();
-		int gh = d.window.geometry.height();
-		int bw = renderWidthPx(d);
-		int bh = renderHeightPx(d);
-		int xoff = (d.window.framebuffer != null) ? d.window.framebuffer.getXOff() : 0;
-		int yoff = (d.window.framebuffer != null) ? d.window.framebuffer.getYOff() : 0;
-		return d.localX().scale(bw / 2.0 - gw / 2.0 - xoff)
-			.add(d.localY().scale(bh / 2.0 - gh / 2.0 - yoff));
+	static Vec3 renderCenterOffset(WindowDisplay d) {
+		return Vec3.ZERO;
 	}
 
 	// ⑨ v1.4.9：旧逐窗 clampToGround（以底部方块为基准、各窗抬到不同中心线=高低参差）
@@ -492,7 +481,8 @@ public class WindowLayoutManager {
 	 * 层内最低地面计算缺口，需要时整层一起抬升（层内对齐关系保持不变）。
 	 * 层基准：上一层"实际渲染最高点"（含兜底抬升） + stackSpacing + 本层半高——
 	 * 上层窗口底部 = 下层最高区域 + stackSpacing，任何分辨率/scale/地面都永不重叠。
-	 * pivot 按 renderCenterOffset 补偿，保证渲染中心精确落在目标 Y。
+	 * v1.6.9：worldHeight 取显示逻辑高度、renderCenterOffset 恒 0（pivot 即可见
+	 * 几何中心），层间净距精确等于 layoutStackSpacing（默认 0.4 格）。
 	 */
 	private void applyLayerHeights(List<WindowDisplay> list, List<Integer> sizes, List<Double> maxHeights, double firstCenterY, double stackSpacing) {
 		Minecraft mc = Minecraft.getInstance();

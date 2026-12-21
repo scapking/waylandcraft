@@ -182,8 +182,13 @@ public class WindowFramebuffer {
 		// v1.6.4 追加：窗口去色带开关（持久化 windowDeband，默认 true）。false 时
 		// window.fsh 走原单次采样路径（无额外采样/噪声，逐 bit 旧行为）。
 		// v1.6.7：该开关同时传给 RenderUtils 选择世界窗口 DEBAND 管线（最终显示
-		// 分辨率平滑+屏幕像素白噪声抖动）；off 时离屏与世界两处都回退旧路径。
-		boolean deband = WindowDeband.current();
+		// 分辨率平滑+屏幕像素抖动）；off 时离屏与世界两处都回退旧路径。
+		// v1.6.9：避免正常路径双重 deband/dither——未启用 Iris 光影包时由世界着色器
+		// rendertype_window.fsh 在最终显示分辨率完成去色带，离屏必须保持原始纹理
+		// （deband=false），否则两处平滑/抖动叠加会放大颗粒并浪费采样；仅当 Iris
+		// 光影包真正启用（RenderUtils 回退原版 LINEAR_ENTITY 管线、无世界 DEBAND）
+		// 时，离屏窗口纹理才承担去色带（WindowDeband.current() 仍为总开关）。
+		boolean deband = WindowDeband.current() && IrisCompat.shaderPackActive();
 		GpuBufferSlice alphaUniforms = uniformStorage.writeUniform(new WindowInfoUniform(poseStack.last().pose(), true, compat, deband));
 		GpuBufferSlice opaqueUniforms = uniformStorage.writeUniform(new WindowInfoUniform(poseStack.last().pose(), false, compat, deband));
 		

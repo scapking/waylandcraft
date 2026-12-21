@@ -70,7 +70,7 @@ public class RenderUtils {
 	// v1.6.7：最终显示（世界）分辨率去色带/抖动管线（/wl deband）。
 	// 离屏 window.fsh 的 deband 在窗口纹理分辨率上完成，经 LINEAR 重采样+最终
 	// 8-bit 量化后被抹平；这里给世界窗口管线加 DEBAND 宏，由 rendertype_window.fsh
-	// 在最终屏幕像素上做低对比邻域平滑 + 屏幕像素白噪声 ±0.5 LSB 抖动。
+	// 在最终屏幕像素上做低对比邻域平滑 + 屏幕像素 TPDF ±1 LSB 抖动（仅 range>0）。
 	// 4 个新变体使用唯一 pipeline location（避免与关闭 deband 的旧管线缓存键混淆），
 	// 宏组合与既有 RGSS 变体同款（RenderPipeline 对象身份不同 + ShaderDefines 不同 →
 	// pipeline/shader 缓存键独立，已验证 GlDevice 以 RenderPipeline 实例为 key）。
