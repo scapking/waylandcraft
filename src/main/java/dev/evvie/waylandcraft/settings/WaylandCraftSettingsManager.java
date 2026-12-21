@@ -62,8 +62,10 @@ public class WaylandCraftSettingsManager {
 		}
 		
 		if(createSettings) {
-			// Create default settings
+			// Create default settings（v1.6.7：新装即新默认 overlay，标记已迁移，
+			// 避免用户首次启动后显式选 above 在下次启动被一次性迁移改回 overlay）
 			wlc.settings = new WaylandCraftSettings();
+			wlc.settings.childWindowPlacementOverlayMigrated = true;
 		}
 		else {
 			readSettings();
