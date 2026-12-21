@@ -29,7 +29,7 @@ public final class WindowSelectionLogic {
 		TREE,
 		/** 渲染候选卡片列表，等待用户选择。 */
 		LIST,
-		/** 无任何候选：渲染指引文案（/wl launch 或 /wl capture）。 */
+		/** 无任何候选：渲染指引文案（/wl launch）。 */
 		GUIDE
 	}
 

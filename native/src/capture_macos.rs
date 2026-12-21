@@ -1,14 +1,13 @@
 //! macOS 窗口/显示器捕获后端（ScreenCaptureKit，macOS 14+）。
 //!
-//! 消费形态镜像 `portal_capture`（Linux XDG portal + PipeWire）：
-//! Java 侧 start → 每 tick `take_frame(since_seq)` 拉帧 → stop。
+//! 消费形态：Java 侧 start → 每 tick `take_frame(since_seq)` 拉帧 → stop。
 //!
-//! 与 portal 的关键差异（本模块的设计红线）：
+//! 设计红线：
 //! - **stop 确定性**：置停止标志 + condvar 唤醒 + `join()` 有界回收捕获线程，
 //!   所有 ObjC 对象（SCContentFilter/SCStreamConfiguration）只由捕获线程持有、
-//!   线程退出时 drop——portal 的"pw-stream 僵尸线程"教训绝不重演。
+//!   线程退出时 drop。
 //! - **帧槽带 seq**：`FrameSlot.publish` 单调递增序号，`poll(since)` 仅在
-//!   seq 更大时返回新帧，UI 侧可跳过无变化帧（portal 无 seq，每 tick 盲拷）。
+//!   seq 更大时返回新帧，UI 侧可跳过无变化帧。
 //! - **权限如实透出**：preflight →（未授）CGRequest 拉起系统弹窗 → 二次
 //!   preflight 定论；denied 一律 `Err("permission_denied")`，不假成功。
 //! - **版本门**：SCScreenshotManager 是 macOS 14+ 类，运行时探测类与 selector

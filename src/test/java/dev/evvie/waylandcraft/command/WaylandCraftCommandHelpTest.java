@@ -17,7 +17,7 @@ import net.fabricmc.fabric.api.client.command.v2.FabricClientCommandSource;
 /**
  * v1.6.5 任务1/2/3：CLI 信息负担精简与新增入口测试（纯 Brigadier/纯函数）：
  * - 默认 /wl help 精简一屏（≤18 行、单行 ≤110、关键命令词齐全、默认 1024x648）；
- * - /wl help all 保留完整明细（>30 行，含 share grant/capture/escpress 等）；
+ * - /wl help all 保留完整明细（>30 行，含 share grant/escpress 等）；
  * - settings list 精简（无括号长说明、每行简短），settings list all 可解析；
  * - /wl escpress [2-20] 与 settings set escExitPresses 解析边界。
  */
@@ -46,7 +46,7 @@ class WaylandCraftCommandHelpTest {
 		assertTrue(lines.size() <= 18, "默认 help 必须一屏（≤18 行），实际 " + lines.size());
 		String joined = String.join("\n", lines);
 		for(String keyword : List.of("list", "place", "resize", "resolution", "brightness", "childlayout",
-				"deband", "launch", "capture", "ime", "share", "layout", "status", "help all", "escpress", "1024x648")) {
+				"deband", "launch", "ime", "share", "layout", "status", "help all", "escpress", "1024x648")) {
 			assertTrue(joined.contains(keyword), "默认 help 缺少关键词: " + keyword);
 		}
 		for(String line : lines) {
@@ -65,7 +65,7 @@ class WaylandCraftCommandHelpTest {
 		assertTrue(full.size() > 30, "help all 必须保留完整明细，实际 " + full.size());
 		assertTrue(full.size() > quick.size() * 3, "help all 明显比默认精简版更全");
 		String joined = String.join("\n", full);
-		for(String expected : List.of("/wl capture", "/wl share grant", "/wl share default", "/wl permission",
+		for(String expected : List.of("/wl share grant", "/wl share default", "/wl permission",
 				"/wl localitems", "/wl template", "/wl layout init", "/wl escpress", "/wl settings list",
 				"/wl resolution", "1024x648")) {
 			assertTrue(joined.contains(expected), "help all 缺少既有/新增条目: " + expected);

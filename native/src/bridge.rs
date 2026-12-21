@@ -1082,29 +1082,6 @@ bind_java_type! {
             fn = get_desktop_windows,
         },
 
-        static extern fn portal_capture_start {
-            sig = (instance: jlong, spec: JString) -> byte[],
-            fn = portal_capture_start,
-        },
-        static extern fn portal_capture_frame {
-            sig = (instance: jlong) -> byte[],
-            fn = portal_capture_frame,
-        },
-        // v1.6.7：零 Java 堆分配帧读取——写入 Java direct buffer 原始地址。
-        // 返回 0=无新帧、>0=写入字节数（帧已消费）、<0=容量不足（-needed，帧保留）。
-        static extern fn portal_capture_frame_into {
-            sig = (instance: jlong, ptr: jlong, capacity: jint) -> jint,
-            fn = portal_capture_frame_into,
-        },
-        static extern fn portal_capture_stop {
-            sig = (instance: jlong) -> void,
-            fn = portal_capture_stop,
-        },
-        static extern fn portal_capture_list {
-            sig = (instance: jlong) -> JString,
-            fn = portal_capture_list,
-        },
-
         // macOS ScreenCaptureKit 捕获（docs/CAPTURE_MACOS.md）；非 macos 调用
         // 抛 unsupported，注册表按条目不可 cfg（同 win_capture_* 的处理）。
         static extern fn mac_capture_list {
@@ -1131,8 +1108,8 @@ bind_java_type! {
             sig = (instance: jlong) -> void,
             fn = mac_capture_stop,
         },
-        // Windows.Graphics.Capture 窗口/桌面捕获（对称 portal_capture_* 三件套 +
-        // 目标枚举）。非 Windows 平台注册保留（bind_java_type! 表不支持按条目 cfg），
+        // Windows.Graphics.Capture 窗口捕获 + 目标枚举。
+        // 非 Windows 平台注册保留（bind_java_type! 表不支持按条目 cfg），
         // 调用一律抛 win_capture_unsupported——Java 侧只在 Windows 接线。
         // 接入清单见 docs/CAPTURE_WINDOWS.md。
         static extern fn win_capture_targets {
@@ -1213,11 +1190,6 @@ enum BridgeError {
     AudioCapture(String),
     #[error("mac capture failed: {0}")]
     MacCapture(String),
-    /// v1.5.2 issue3：portal 失败原因必须透出（旧实现把所有内部错误压成常量
-    /// "portal_capture_failed"，Java 聊天回执只剩同一句话，无从定位是哪一步）。
-    /// 消息 = "portal_capture_failed: <真实原因>"（调用方截断 200 字符）。
-    #[error("portal_capture_failed: {0}")]
-    PortalCapture(String),
     #[error("Null WLC instance handle given. Function: {0}")]
     NullInstancePtr(&'static str),
     #[error("Null wayland surface handle given. Function: {0}")]
@@ -2581,7 +2553,7 @@ fn set_verbose_logging_jni(
 ///
 /// Java 端每 N 帧调用一次，把结果写入覆盖式 `status.log`——一个文件包含
 /// 全部子系统状态（native lib / egl / wayland globals / host_bridge / ime /
-/// xwayland-satellite / audio / portal / ...），不必再切 4 个独立日志。
+/// xwayland-satellite / audio / ...），不必再切 4 个独立日志。
 ///
 /// v0.13.4 新增。mod_version 硬编码 "1.2.13"（与 gradle.properties 同步）；
 /// v0.13.9 修：之前 v0.13.5/7/8 bump version 时忘记同步这里——导致 status.log
@@ -3932,116 +3904,6 @@ fn dnd_icon<'local>(
 }
 
 // ═══════════════════════════════════════════════════════
-// Portal ScreenCast 捕获 (XDG Desktop Portal, 跨桌面通用)
-// ═══════════════════════════════════════════════════════
-
-fn portal_capture_start<'local>(
-    env: &mut Env<'local>,
-    _class: JClass<'local>,
-    _instance: jlong,
-    spec: JString<'local>,
-) -> Result<JPrimitiveArray<'local, i8>, BridgeError> {
-    let spec = spec.try_to_string(env)?;
-    // v1.6.5：嵌入式 Python3(Gio) helper 完成 portal 弹窗 / GNOME Mutter 直连
-    // （spec = portal | monitor <connector> | area <x> <y> <w> <h>），收到
-    // OK 节点后内部接入 pw-stream 并保持 helper 存活；失败原因（中文短句）
-    // 经异常消息送回 Java 聊天回执。
-    let node_id = crate::portal_capture::start_portal_capture(&spec).map_err(|e| {
-        crate::status::note_error(
-            "error",
-            &format!(
-                "[portal] capture start failed: {}",
-                crate::utils::truncate_chars(&e, 200)
-            ),
-        );
-        BridgeError::PortalCapture(crate::utils::truncate_chars(&e, 200))
-    })?;
-
-    let result = format!("ok:{}", node_id);
-    let byte_array = env.byte_array_from_slice(result.as_bytes())?;
-    Ok(byte_array)
-}
-
-/// 枚举可选显示器（GNOME Mutter DisplayConfig；失败抛错由 Java 侧展示原因）。
-/// 返回多行文本：每行 `MON <connector> <W>x<H>`。
-fn portal_capture_list<'local>(
-    env: &mut Env<'local>,
-    _class: JClass<'local>,
-    _instance: jlong,
-) -> Result<JString<'local>, BridgeError> {
-    let text = crate::portal_capture::list_portal_monitors().map_err(|e| {
-        crate::status::note_error(
-            "error",
-            &format!(
-                "[portal] capture list failed: {}",
-                crate::utils::truncate_chars(&e, 200)
-            ),
-        );
-        BridgeError::PortalCapture(crate::utils::truncate_chars(&e, 200))
-    })?;
-    Ok(env.new_string(text)?)
-}
-
-fn portal_capture_frame<'local>(
-    env: &mut Env<'local>,
-    _class: JClass<'local>,
-    _instance: jlong,
-) -> Result<JPrimitiveArray<'local, i8>, BridgeError> {
-    // v1.6.6：get_frame() consume-on-new-frame——无新帧返回 None → 空 byte[]；
-    // 帧以 Arc<FrameData> 返回，字段访问经 Deref 无需深拷贝。
-    if let Some(frame) = crate::portal_capture::get_frame() {
-        let mut data = Vec::with_capacity(8 + frame.data.len());
-        data.extend_from_slice(&frame.width.to_le_bytes());
-        data.extend_from_slice(&frame.height.to_le_bytes());
-        data.extend_from_slice(&frame.data);
-        let byte_array = env.byte_array_from_slice(&data)?;
-        return Ok(byte_array);
-    }
-
-    let empty = env.byte_array_from_slice(&[])?;
-    Ok(empty)
-}
-
-/// v1.6.7：零 Java 堆分配帧读取。
-///
-/// 调用方契约（Java）：`ptr` = 已分配 direct buffer 的 `MemoryUtil.memAddress`，
-/// `capacity` = 该 buffer 可用字节数（≤ 实际分配大小）；native 只在
-/// `[0, capacity)` 内写入，绝不越界解引用。
-///
-/// 返回：
-/// - `0`：无新帧（不消费）或 `ptr == 0` / `capacity <= 0`；
-/// - `>0`：写入的协议字节数（帧已消费），线格式
-///   `[width u32 LE][height u32 LE][rgba...]`；
-/// - `<0`：缓冲区不足（帧保留不消费，下次更大缓冲可取），
-///   `-needed`（needed 超出 i32 范围时 `i32::MIN`）。
-fn portal_capture_frame_into<'local>(
-    _env: &mut Env<'local>,
-    _class: JClass<'local>,
-    _instance: jlong,
-    ptr: jlong,
-    capacity: jint,
-) -> Result<jint, BridgeError> {
-    let dst = (ptr as usize) as *mut u8;
-    // SAFETY：由 Java 调用方保证 ptr/capacity 指向至少 capacity 字节的已分配
-    // direct buffer；frame_into_raw 对空指针/非正容量直接返回 0，且只在
-    // [0, capacity) 内写入。
-    Ok(unsafe { crate::portal_capture::frame_into_raw(dst, capacity) })
-}
-
-fn portal_capture_stop<'local>(
-    _env: &mut Env<'local>,
-    _class: JClass<'local>,
-    _instance: jlong,
-) -> Result<(), BridgeError> {
-    // P1-4：旧实现是空函数（"进程退出时线程自灭"），每次 start/stop 泄漏
-    // 一个永不退出、仍在收帧分配的 pw-stream 线程 + 一个不 Close 的 portal Session。
-    // v1.6.5：走 portal_capture::stop_portal_capture()：quit → join → 清帧槽
-    // → 杀 helper（D-Bus 连接关闭自动撤销 portal/Mutter 会话与录屏指示）。
-    crate::portal_capture::stop_portal_capture();
-    Ok(())
-}
-
-// ═══════════════════════════════════════════════════════
 // macOS ScreenCaptureKit 捕获（窗口/显示器 → 游戏内贴图）
 // 平台分派在 crate::capture_macos 内部完成：非 macOS 一律返回
 // "macos_capture_unsupported_platform"，此处不做 cfg 特判。
@@ -4098,8 +3960,7 @@ fn strings_to_jarray<'local>(
 
 /// 捕获窗口：返回 UTF-8 `"ok:{w}x{h}"`（点尺寸，实际帧见 mac_capture_frame）
 /// 或 `"err:<code>"`（permission_denied / macos14_required / window_not_found:ID / …）。
-/// 阻塞点：SCShareableContent 异步枚举最长 10s（系统权限弹窗期间）——与
-/// portal start 阻塞等待用户确认同一模式，Java 勿在渲染关键线程调用。
+/// 阻塞点：SCShareableContent 异步枚举最长 10s（系统权限弹窗期间），Java 勿在渲染关键线程调用。
 fn mac_capture_start_window<'local>(
     env: &mut Env<'local>,
     _class: JClass<'local>,
@@ -4135,7 +3996,7 @@ fn mac_capture_start_display<'local>(
 
 /// 拉帧：空 = 无新帧；`[1]` = 会话已终止（清理并 stop）；
 /// 否则 `[w u32][h u32][seq u64][ARGB8888 像素]`（LE）。
-/// ARGB 内存字节序是 B,G,R,A——与 portal 的 RGBA 不同，纹理上传需按此解释。
+/// ARGB 内存字节序是 B,G,R,A，纹理上传需按此解释。
 fn mac_capture_frame<'local>(
     env: &mut Env<'local>,
     _class: JClass<'local>,
@@ -4158,16 +4019,13 @@ fn mac_capture_stop<'local>(
 
 // Windows.Graphics.Capture 捕获（仅 Windows；见 capture_windows.rs）
 //
-// 与 portal_capture_* 的对称关系：
-//   portal_capture_start → win_capture_start_window / win_capture_start_monitor
-//     （同一 "ok:<id>" byte[] 回执；id：窗口=hwnd 十进制，显示器=负数 -1-index）
-//   portal_capture_frame → win_capture_frame
-//     （帧槽共享 + seq 去重：无新帧返回 null——portal 是每帧盲克隆，这里对齐
-//      ime_popup_frame 的零拷贝语义，RemoteWindowRenderer 按 seq 决定是否上传）
-//   portal_capture_stop  → win_capture_stop
-//     （确定性关闭：session.Close → pool.Close → join "wc-win-capture" 线程
-//      带 3s 预算 → 帧缓冲释放；返回关停报告字符串。portal 的空实现
-//      [僵尸线程直到进程退出] 是有意不参照的缺陷）
+// JNI 面：
+//   win_capture_targets → 目标枚举 JSON
+//   win_capture_start_window / win_capture_start_monitor → "ok:<id>" byte[] 回执
+//     （id：窗口=hwnd 十进制，显示器=负数 -1-index）
+//   win_capture_frame → 帧槽共享 + seq 去重：无新帧返回 null（零拷贝语义）
+//   win_capture_stop → 确定性关闭：session.Close → pool.Close → join "wc-win-capture"
+//     线程带 3s 预算 → 帧缓冲释放；返回关停报告字符串
 //
 // 实现体全部走 crate::capture_windows 的平台中立 API：非 Windows 上
 // start/list 返回 Err、take/stop 天然空转——注册表条目跨平台保留（宏不支持

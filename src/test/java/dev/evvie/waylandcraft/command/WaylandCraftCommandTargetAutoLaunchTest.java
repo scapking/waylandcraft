@@ -124,6 +124,5 @@ class WaylandCraftCommandTargetAutoLaunchTest {
 		assertTrue(full.contains("/wl core <窗>"));
 		assertTrue(full.contains("/wl autolaunch [列表"));
 		assertFalse(full.contains("-Dwaylandcraft.autolaunch"));
-		assertTrue(full.contains("右上角 X"));
 	}
 }

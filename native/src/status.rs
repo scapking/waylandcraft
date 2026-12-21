@@ -299,7 +299,7 @@ impl StatusReport {
             subsystems.push(("ime_xim", SubEntry::disabled("no XIM clients bound")));
         }
 
-        // ── audio / portal ──────────────────────────────────────
+        // ── audio ───────────────────────────────────────────────
         // per-app 捕获上线后不再只指路日志：直接报捕获模式
         // （per-app / waiting / monitor-fallback（仅手动）/ idle）+ 目标节点。
         // audio_capture_brief 用 try_lock，状态采集绝不阻塞帧循环。
@@ -322,11 +322,6 @@ impl StatusReport {
                 subsystems.push(("audio_capture", SubEntry::na(format!("{}; see waylandcraft-audio.log", d))));
             }
         }
-        subsystems.push((
-            "portal_capture",
-            SubEntry::na("see waylandcraft-launch.log"),
-        ));
-
         // ── EGL context ─────────────────────────────────────────
         subsystems.push((
             "egl_context",

@@ -52,7 +52,7 @@ class WindowSelectionLogicTest {
 	}
 
 	@Test
-	@DisplayName("无任何候选 → GUIDE 指引页（先 launch/capture），空白屏彻底消失")
+	@DisplayName("无任何候选 → GUIDE 指引页（先 launch），空白屏彻底消失")
 	void noCandidatesShowsGuide() {
 		assertEquals(Mode.GUIDE, WindowSelectionLogic.decide(false, 0, 0x1, EMPTY).mode());
 		assertEquals(Mode.GUIDE, WindowSelectionLogic.decide(true, 0, 0, EMPTY).mode(), "forceList 也救不了空列表：仍走 GUIDE");

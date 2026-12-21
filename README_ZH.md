@@ -153,7 +153,6 @@
 |------|------|
 | 列出可启动应用 | `/wl list` · `/wl list apps` |
 | 列出窗口 | `/wl list windows` |
-| 捕获桌面窗口 | `/wl capture` |
 | 启动应用 | `/wl launch <app>` |
 | 窗口变为物品 | `/wl give <handle>` |
 | 取回窗口 | `/wl take <handle>` |

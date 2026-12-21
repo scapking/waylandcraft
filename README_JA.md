@@ -153,7 +153,6 @@ Iris を自動検出し、バニラのエンティティ描画パイプライン
 |------|----------|
 | 起動可能アプリ一覧 | `/wl list` · `/wl list apps` |
 | ウィンドウ一覧 | `/wl list windows` |
-| デスクトップウィンドウをキャプチャ | `/wl capture` |
 | アプリ起動 | `/wl launch <app>` |
 | ウィンドウをアイテム化 | `/wl give <handle>` |
 | ウィンドウを取り戻す | `/wl take <handle>` |

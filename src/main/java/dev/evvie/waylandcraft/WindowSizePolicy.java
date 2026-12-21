@@ -152,7 +152,7 @@ public final class WindowSizePolicy {
 	 *   <li>其余 → null（无覆盖，按 physical geometry）。</li>
 	 * </ol>
 	 * 目标逐维 clamp 到 [1,10000]；geometry 宽/高 ≤0（无效）或目标与 physical
-	 * geometry 完全相同 → null（避免身份缩放；虚拟捕获窗由调用方排除）。
+	 * geometry 完全相同 → null（避免身份缩放）。
 	 */
 	public static @Nullable Resolution resolveLogicalDisplaySize(int preferredWidth, int preferredHeight,
 			String globalResolutionSetting, int geometryWidth, int geometryHeight) {
