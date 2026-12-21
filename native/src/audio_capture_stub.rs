@@ -1,4 +1,4 @@
-//! audio_capture 的非 Linux/Android 平台替身（同 portal_capture_stub 的门控理由）。
+//! audio_capture 的非 Linux/Android 平台替身。
 //!
 //! 全部入口早退：start 返回 Err、poll 返回 None、status/brief 如实报"本平台不支持"。
 //! 绝不假成功，也绝不启动任何线程。

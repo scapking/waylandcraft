@@ -28,7 +28,7 @@ import dev.evvie.waylandcraft.WaylandCraft;
  *
  * <p>开关语义：默认 {@code true}（用户诉求即去除色带）；{@code false} 时 shader 走
  * 原单次采样路径，无额外采样、无抖动噪声，与本功能加入前逐 bit 等价。
- * 覆盖范围：所有经 {@link RenderUtils} 提交的世界窗口正面（本地/共享/虚拟捕获，
+ * 覆盖范围：所有经 {@link RenderUtils} 提交的世界窗口正面（本地/共享窗口，
  * flat/曲面/裁切/ArcBox/手持/物品展示框/IME 候选）；离屏 {@code window.fsh}
  * 仅覆盖经 {@link WindowFramebuffer} 合成的本地窗口纹理。
  */

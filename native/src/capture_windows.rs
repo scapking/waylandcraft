@@ -1,16 +1,12 @@
-// Windows 平台窗口/桌面捕获后端（Windows.Graphics.Capture，Win10 1903+）。
+// Windows 平台窗口捕获后端（Windows.Graphics.Capture，Win10 1903+）。
 //
-// 消费形态对齐 Linux 的 portal 路径（portal_capture.rs → bridge.rs portal_capture_*
-// → PipeWireCaptureManager → RemoteWindowRenderer → SharedWindowDisplay）：
+// 消费形态：
 //   start → 独立捕获线程（"wc-win-capture"）收帧 → 写共享帧槽 →
 //   Java 渲染线程经 win_capture_frame 轮询取帧 → 游戏内纹理显示。
-// 差异（有意为之，都是 portal 的已知缺陷）：
-//   1. 帧槽带 seq 去重：无新帧时 take 返回 None → JNI 回 null → Java 保持现纹理
-//      （portal get_frame() 每次盲克隆整帧，无论有无新帧）。
+// 设计要点：
+//   1. 帧槽带 seq 去重：无新帧时 take 返回 None → JNI 回 null → Java 保持现纹理。
 //   2. stop 确定性关闭：session.Close → framePool.Close → join 捕获线程（带超时
-//      预算，模式同 audio_capture::join_timeout）→ 帧缓冲清空。portal 的
-//      stop 是 no-op（"PipeWire mainloop runs in a thread, will exit when process
-//      exits"——僵尸线程直到进程退出），本模块以此为硬验收反例。
+//      预算，模式同 audio_capture::join_timeout）→ 帧缓冲清空。
 //   3. 像素契约 ARGB8888（小端 u32/像素，内存字节序 B,G,R,A）——与 D3D11
 //      BGRA8 读回结果完全一致，零转换成本；Java 侧按 int 像素解码
 //      （同 ime_popup_frame / RemoteWindowRenderer 的 ARGB 惯例）。
@@ -38,11 +34,10 @@ use std::time::{Duration, Instant};
 // portable 核心
 // ═══════════════════════════════════════════════════════
 
-/// 捕获源。session_id 编码进 start 的 "ok:<id>" 回执（对齐 portal "ok:<node_id>"
-/// 的十进制可 Long.parseLong 约定）：
+/// 捕获源。session_id 编码进 start 的 "ok:<id>" 回执（十进制可 Long.parseLong）：
 ///   Window: hwnd 十进制（x64 HWND < 2^32 恒成立，正数）
-///   Monitor: -1 - index（负数域，与 PipeWire node id / HWND 正数天然互斥，
-///            单会话模型下 Java 可据此分辨来源类型）
+///   Monitor: -1 - index（负数域，与 HWND 正数天然互斥，单会话模型下
+///            Java 可据此分辨来源类型）
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CaptureKind {
     Window(isize),
@@ -1264,8 +1259,7 @@ mod tests {
 
     #[test]
     fn session_ids_are_disjoint_domains() {
-        // 窗口 = 正（hwnd），显示器 = 负（-1-index），互不冲突且不与
-        // portal 的 PipeWire node id（正小整数）语义混淆——Java 单会话即可。
+        // 窗口 = 正（hwnd），显示器 = 负（-1-index），互不冲突——Java 单会话即可。
         assert_eq!(CaptureKind::Window(0x1234).session_id(), 0x1234);
         assert_eq!(CaptureKind::Monitor(0).session_id(), -1);
         assert_eq!(CaptureKind::Monitor(3).session_id(), -4);

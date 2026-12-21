@@ -14,7 +14,7 @@ import net.minecraft.world.phys.Vec3;
 /**
  * v1.6.6 裁切纯函数测试：本地窗口 world 渲染按 xdg geometry 矩形裁掉 CSD 阴影边，
  * UV 子矩形换算必须与 framebuffer xoff/yoff/geometry 偏移完全一致；非法/越界
- * 返回 null 走旧整 buffer 路径。虚拟捕获窗 geometry==buffer（0 偏移）恒为
+ * 返回 null 走旧整 buffer 路径。geometry==buffer（0 偏移）恒为
  * [0,0,1,1]（裁切 no-op）。
  */
 class WindowDisplayCropTest {
@@ -70,8 +70,8 @@ class WindowDisplayCropTest {
 	}
 
 	@Test
-	@DisplayName("边界恰好贴合 buffer（起点 0 / 终点 = buf）合法；虚拟窗 geometry==buffer 恒 0,0,1,1")
-	void exactBoundsAndVirtualNoOp() {
+	@DisplayName("边界恰好贴合 buffer（起点 0 / 终点 = buf）合法；geometry==buffer 恒 0,0,1,1")
+	void exactBoundsAndFullBufferNoOp() {
 		float[] full = uv(0, 0, 200, 100, 0, 0, 200, 100);
 		assertNotNull(full);
 		assertEquals(0f, full[0], 0f);
@@ -84,13 +84,13 @@ class WindowDisplayCropTest {
 		assertEquals(1f, edge[2], 0f);
 		assertEquals(1f, edge[3], 0f);
 
-		// 虚拟捕获窗（geometry=(0,0,w,h)、buffer=(w,h)、无 xoff/yoff）→ 裁切 no-op
-		float[] virtual = uv(0, 0, 1366, 768, 0, 0, 1366, 768);
-		assertNotNull(virtual);
-		assertEquals(0f, virtual[0], 0f);
-		assertEquals(0f, virtual[1], 0f);
-		assertEquals(1f, virtual[2], 0f);
-		assertEquals(1f, virtual[3], 0f);
+		// geometry=(0,0,w,h)、buffer=(w,h)、无 xoff/yoff → 裁切 no-op
+		float[] fullBuf = uv(0, 0, 1366, 768, 0, 0, 1366, 768);
+		assertNotNull(fullBuf);
+		assertEquals(0f, fullBuf[0], 0f);
+		assertEquals(0f, fullBuf[1], 0f);
+		assertEquals(1f, fullBuf[2], 0f);
+		assertEquals(1f, fullBuf[3], 0f);
 	}
 
 	@Test

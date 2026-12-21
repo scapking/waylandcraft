@@ -159,7 +159,6 @@ Detects Iris and falls back to the vanilla entity pipeline automatically — win
 |--------|---------|
 | List launchable apps | `/wl list` · `/wl list apps` |
 | List windows | `/wl list windows` |
-| Capture a desktop window | `/wl capture` |
 | Launch an app | `/wl launch <app>` |
 | Turn window into item | `/wl give <handle>` |
 | Take window back | `/wl take <handle>` |

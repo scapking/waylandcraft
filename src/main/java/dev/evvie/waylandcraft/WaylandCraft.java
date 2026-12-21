@@ -55,8 +55,6 @@ import dev.evvie.waylandcraft.network.SharedWindowClientHandler;
 import dev.evvie.waylandcraft.network.SharedWindowInteractionPayload;
 import dev.evvie.waylandcraft.command.WaylandCraftCommand;
 import dev.evvie.waylandcraft.utils.CursorShape;
-import dev.evvie.waylandcraft.capture.PipeWireCaptureManager;
-import dev.evvie.waylandcraft.capture.VirtualCaptureWindow;
 import dev.evvie.waylandcraft.shared.RemoteWindowRenderer;
 import net.fabricmc.api.ClientModInitializer;
 import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientTickEvents;
@@ -121,7 +119,6 @@ public class WaylandCraft implements ClientModInitializer {
 	
 	public WindowItemManager itemManager = new WindowItemManager();
 	public XDGDesktopManager xdgManager;
-	public PipeWireCaptureManager captureManager = new PipeWireCaptureManager();
 	
 	// 窗口实例别名（4 位随机，如 k7xq）
 	public WindowAliasRegistry windowAliases = new WindowAliasRegistry();
@@ -214,8 +211,6 @@ public class WaylandCraft implements ClientModInitializer {
 	public PointerCapture pointerCapture = null;
 	
 	private boolean playerWasUsingWindowItem = false;
-	// v1.6.7 任务4：关闭按钮按下配对（press 消费后匹配 release 也消费）
-	private int closeButtonPressButton = -1;
 	
 	public @Nullable CursorShape cursorShape = null;
 	
@@ -389,11 +384,6 @@ public class WaylandCraft implements ClientModInitializer {
 		// v1.5.3 A3：剪贴板桥（应用 ↔ 宿主），内部 500ms 节流，此处每帧调用安全
 		tickClipboardBridge();
 
-		// 更新 Portal 桌面捕获帧
-		if(captureManager != null) {
-			captureManager.tick();
-		}
-
 		// v0.13.4：状态日志——每 30s 刷一次 status.log（覆盖式）
 		refreshStatusLogIfNeeded();
 	}
@@ -401,7 +391,7 @@ public class WaylandCraft implements ClientModInitializer {
 	/**
 	 * v0.13.4：把当前 native + Java 子系统状态写入覆盖式 status.log。
 	 * 一个文件包含全部子系统状态（native lib / egl / host_bridge /
-	 * ime_ti3 / xwayland-satellite / audio / portal）——排查问题不必再
+	 * ime_ti3 / xwayland-satellite / audio）——排查问题不必再
 	 * 切 4 个独立日志。
 	 * <p>每 {@link #STATUS_REFRESH_INTERVAL_MS} 刷一次；第一次调用时
 	 * （bridge 刚初始化后）立即刷。
@@ -453,8 +443,6 @@ public class WaylandCraft implements ClientModInitializer {
 		// 不依赖本地 bridge —— Android 手机端（native 不可用）也能查看共享窗口。
 		if(bridge != null) {
 			displays.forEach((d) -> d.render(ctx));
-			// v1.6.7 任务4：每个世界窗口右上角统一关闭按钮（含虚拟捕获窗）
-			dev.evvie.waylandcraft.render.WindowCloseButton.renderAll(ctx);
 		}
 		
 		// 渲染共享窗口（网络层数据，bridge 为 null 时也必须渲染）
@@ -514,9 +502,7 @@ public class WaylandCraft implements ClientModInitializer {
 			}
 		}
 		
-		// v1.6.6：虚拟捕获窗在首帧到达前 hasTexture=false（isValid 语义要求 alive&&纹理），
-		// 不能因此被当死窗移除——存活期间保留，等 CaptureSession 首帧/停止标死。
-		displays.removeIf((d) -> !d.isValid() && !(d.isVirtualCapture() && d.window.isAlive()));
+		displays.removeIf((d) -> !d.isValid());
 		displays.forEach((d) -> {
 			d.updateGeometry();
 			// v1.6.7：100% 遵守分辨率——按逻辑目标覆盖显示尺寸（终端等客户端
@@ -577,24 +563,15 @@ public class WaylandCraft implements ClientModInitializer {
 			WLCToplevel[] giveTargets = ChildWindowPolicy.filterItemGiveTargets(
 					java.util.Arrays.asList(mappedToplevelsThisTick()),
 					WLCToplevel::getHandle, autoChildHandles).toArray(WLCToplevel[]::new);
-			// v1.6.7：活动虚拟捕获窗句柄并入同一 give payload（服务端 10 tick 冷却下
-			// 拆成两个包会导致后发者饿死；合并后捕获物品与普通窗口物品一起幂等补发）
-			long[] virtualHandles = captureManager != null ? captureManager.aliveVirtualHandles() : new long[0];
-			long[] giveHandles = new long[giveTargets.length + virtualHandles.length];
-			for(int i = 0; i < giveTargets.length; i++) giveHandles[i] = giveTargets[i].getHandle();
-			System.arraycopy(virtualHandles, 0, giveHandles, giveTargets.length, virtualHandles.length);
-			// v1.6.7：即使当前没有任何可给物品的窗口（例如捕获停止后桌面无其它窗），
-			// 也要同步 alive_windows 让服务端回收已失效的捕获物品；有差异才发包。
-			if(serverHasMod) itemManager.syncToplevels();
-			if(giveHandles.length > 0) {
+			if(giveTargets.length > 0) {
 				if(serverHasMod) {
 					// 标准档：payload 仅在服务端真有 mod 时发送（反作弊红线：客户端零背包写入）
-					itemManager.giveHandlesIfMissing(giveHandles);
+					itemManager.giveItemsIfMissing(giveTargets);
 				}
 				else {
 					// 显式 items 档（无 mod、无反作弊的可信服）：客户端自维护物品，
 					// 服务端每次背包回同步后由本循环补回——风险与语义见 LocalModePolicy。
-					itemManager.giveHandlesLocallyIfMissing(giveHandles);
+					itemManager.giveItemsLocallyIfMissing(giveTargets);
 				}
 			}
 		}
@@ -639,18 +616,7 @@ public class WaylandCraft implements ClientModInitializer {
 		ItemStack useItem;
 		if((useItem = getPlayerUseWindowItem()) != null) {
 			WLCToplevel toplevel = getToplevel(useItem);
-			WindowDisplay display = null;
-			if(toplevel != null) {
-				display = getOrCreateDisplay(toplevel);
-			}
-			else {
-				// v1.6.7：捕获物品绑定合成虚拟句柄——右键长按才创建显示并摆位
-				VirtualCaptureWindow capture = getVirtualCapture(useItem);
-				if(capture != null) {
-					display = getOrCreateCaptureDisplay(capture);
-				}
-			}
-			
+			WindowDisplay display = toplevel != null ? getOrCreateDisplay(toplevel) : null;
 			if(display != null) {
 				if(!playerWasUsingWindowItem) {
 					display.anchorDistance = 2.0;
@@ -774,7 +740,6 @@ public class WaylandCraft implements ClientModInitializer {
 		//   未申请（浏览器）→ 绝对虚拟光标（onMouseTurn 里 sendMotionRefocus 移动窗口内光标）。
 		// G（CAPTURE）不创建 pointerCapture：鼠标仍自由转动视角，直到 hover 窗口才交互。
 		if(hardCapture && hoveredDisplay != null && hoveredDisplay.dist >= 0
-				&& !hoveredDisplay.target.isVirtualCapture()
 				&& hoveredDisplay.surface != null && hoveredDisplay.surfaceLocalRelative != null) {
 			WLCSurface surface = hoveredDisplay.surface;
 			Vec3 rel = hoveredDisplay.surfaceLocalRelative;
@@ -1334,7 +1299,7 @@ public class WaylandCraft implements ClientModInitializer {
 		return null;
 	}
 
-	/** 按句柄查找当前世界显示（真实 toplevel / 虚拟捕获窗统一口径）。 */
+	/** 按句柄查找当前世界显示。 */
 	public @Nullable WindowDisplay findDisplayByHandle(long handle) {
 		return displayForHandle(handle);
 	}
@@ -1356,7 +1321,7 @@ public class WaylandCraft implements ClientModInitializer {
 		return h != 0 && isLiveTakeoverTarget(h);
 	}
 
-	/** 接管目标是否仍存活（真实 toplevel 存在且世界中有 display；虚拟捕获窗不参与接管）。 */
+	/** 接管目标是否仍存活（真实 toplevel 存在且世界中有 display）。 */
 	private boolean isLiveTakeoverTarget(long handle) {
 		if(handle == 0 || bridge == null) return false;
 		WLCToplevel t = bridge.getToplevel(handle);
@@ -1399,7 +1364,7 @@ public class WaylandCraft implements ClientModInitializer {
 		if(bridge == null) return false;
 		if(pointerCapture == null && !createIfMissing) return false;
 		WLCSurface surface = null;
-		if(display != null && display.window != null && !display.isVirtualCapture()) {
+		if(display != null && display.window != null) {
 			WLCSurface root = display.window.getSurfaceTree();
 			if(root == null) root = display.window.getSurfaceTreeLast();
 			if(root != null && root.isAlive()) surface = root;
@@ -1553,7 +1518,6 @@ public class WaylandCraft implements ClientModInitializer {
 
 	private static String windowDisplayLabel(WLCAbstractWindow w) {
 		if(w instanceof WLCToplevel t) return getWindowName(t);
-		if(w instanceof VirtualCaptureWindow v) return v.getTitle();
 		return w != null ? w.getClass().getSimpleName() : "?";
 	}
 
@@ -1667,7 +1631,7 @@ public class WaylandCraft implements ClientModInitializer {
 	/** 任务2（/wl target bind）用：把本地键盘绑定直接切到指定显示（不锁鼠标；清除 BIND 接管栈）。 */
 	public boolean bindKeyboardToDisplay(WindowDisplay display) {
 		if(display == null || display.window == null) return false;
-		if(display.isVirtualCapture() || !(display.window instanceof WLCToplevel toplevel)) return false;
+		if(!(display.window instanceof WLCToplevel toplevel)) return false;
 		if(bridge == null) return false;
 		// 清理 BIND 接管栈（被接管窗口成为普通窗口），核心栈保持
 		List<WindowTakeoverPolicy.Entry> removedBind = takeovers.clearKind(WindowTakeoverPolicy.Kind.BIND);
@@ -1846,7 +1810,7 @@ public class WaylandCraft implements ClientModInitializer {
 		if(key.isEmpty() || WindowPlacementMemory.isMarked(settings.localModeTutorialShown(), key)) return;
 		var chat = Minecraft.getInstance().getChatListener();
 		chat.handleSystemMessage(Component.literal("§e▬ WaylandCraft 本地直显模式（服务端无 mod，无需背包物品）▬"), false);
-		chat.handleSystemMessage(Component.literal(" §e1) 启动：§f/wl launch <应用> §7（或 §f/wl capture §7捕获桌面窗口）"), false);
+		chat.handleSystemMessage(Component.literal(" §e1) 启动：§f/wl launch <应用>"), false);
 		chat.handleSystemMessage(Component.literal(" §e2) 摆位：§f窗口出现即自动进世界；§f/wl place <handle> [距离1-6] §e重摆到面前"), false);
 		chat.handleSystemMessage(Component.literal(" §7（布局开启时以布局槽位为准，place 为临时偏移会被布局重排覆盖；位置/朝向按本服务器记忆，重进自动回位）"), false);
 		chat.handleSystemMessage(Component.literal(" §e3) 交互：§7看向窗口按 §fG §7绑定键盘（ESC 退出）；按 §fB §7开窗口管理屏（TAB 切换窗口）"), false);
@@ -1893,7 +1857,7 @@ public class WaylandCraft implements ClientModInitializer {
 			// Native library unavailable (e.g. Android launcher, Windows, macOS):
 			// never pretend the compositor is running and never dereference the
 			// null bridge. The mod stays in viewer-only mode — shared windows
-			// (SharedWindowClientHandler) still render, capture commands no-op.
+			// (SharedWindowClientHandler) still render; local window features stay inert.
 			minecraft.getChatListener().handleSystemMessage(Component.literal("WaylandCraft viewer-only mode: local window capture unavailable on this platform; you can still view shared windows"), false);
 			return;
 		}
@@ -1925,15 +1889,6 @@ public class WaylandCraft implements ClientModInitializer {
 		dev.evvie.waylandcraft.utils.ShutdownTrace.stage(10, "onClientDisconnect 进入 listener="
 				+ (listener == null ? "null" : listener.getClass().getSimpleName())
 				+ " displays=" + displays.size());
-		// v1.6.7：断线先干净停止活动桌面捕获（新建捕获会话/显示/纹理/虚拟句柄
-		// 一并回收），否则会话/helper 在断线后继续挂起，重连留下坏捕获与幽灵窗口。
-		if(captureManager != null) {
-			try {
-				captureManager.stopCapture();
-			} catch(Throwable t) {
-				WaylandCraftCommon.LOGGER.warn("[capture] stopCapture on disconnect failed: {}", t.toString());
-			}
-		}
 		// ⑩ 摆位记忆落盘必须在 displays.clear() 之前（位置数据就存在 display 上）
 		saveAllLocalPlacements();
 		displays.clear();
@@ -1990,32 +1945,6 @@ public class WaylandCraft implements ClientModInitializer {
 		return WaylandCraft.instance.bridge.getToplevel(data.handle());
 	}
 
-	/**
-	 * v1.6.7：物品绑定的活动虚拟捕获窗（Portal/PipeWire 捕获；真实窗口物品/会话停止返回 null）。
-	 * 与 {@link #getToplevel(ItemStack)} 句柄空间互斥。
-	 */
-	@Nullable
-	public static VirtualCaptureWindow getVirtualCapture(ItemStack item) {
-		if(item == null) return null;
-		WaylandCraft wlc = WaylandCraft.instance;
-		if(wlc == null) return null;
-		WindowHandle data = item.get(WindowItem.WINDOW_HANDLE);
-		if(data == null) return null;
-		LocalPlayer player = Minecraft.getInstance().player;
-		if(player == null || !data.matchesPlayer(player)) return null;
-		return wlc.virtualCaptureForHandle(data.handle());
-	}
-
-	/** v1.6.7：按合成句柄解析活动虚拟捕获窗（非捕获句柄/会话已停返回 null）。 */
-	public @Nullable VirtualCaptureWindow virtualCaptureForHandle(long handle) {
-		return captureManager != null ? captureManager.virtualWindowForHandle(handle) : null;
-	}
-
-	/** v1.6.7：该句柄是否为活动虚拟捕获窗（服务端物品/关闭命令按此识别捕获句柄）。 */
-	public boolean isActiveVirtualCaptureHandle(long handle) {
-		return virtualCaptureForHandle(handle) != null;
-	}
-	
 	private void addWindowItemTooltip(ItemStack itemStack, TooltipContext ctx, TooltipFlag flag, List<Component> list) {
 		WindowHandle handle = itemStack.get(WindowItem.WINDOW_HANDLE);
 		if(handle != null) {
@@ -2037,66 +1966,11 @@ public class WaylandCraft implements ClientModInitializer {
 	private int lastDefaultWindowHeight = -1;
 
 	/**
-	 * v1.6.7：仅创建虚拟捕获 WindowDisplay（不自动摆位、不立即入布局）。
-	 * 捕获物品被玩家右键长按时由 updateWorld 物品使用路径调用，随后
-	 * doGrabMove 摆到面前、layoutManager.tick 按普通物品窗同样规则入槽。
-	 */
-	public @Nullable WindowDisplay getOrCreateCaptureDisplay(@Nullable VirtualCaptureWindow v) {
-		if(v == null || !v.isAlive()) return null;
-		WindowDisplay existing = getDisplay(v);
-		if(existing != null) return existing;
-		WindowDisplay d = new WindowDisplay(v);
-		displays.add(d);
-		WaylandCraftCommon.LOGGER.info("[capture] Created virtual capture display '{}' handle=0x{}",
-			v.getTitle(), Long.toHexString(v.getHandle()));
-		return d;
-	}
-
-	/**
-	 * v1.6.6/1.6.7：portal/PipeWire 捕获虚拟窗口注册为正式本地世界窗口
-	 * （LOCAL_DIRECT 无物品体系兜底 / 首次自动显示路径）。
-	 * 布局开启/初始化/自动加入时摆到布局中心（下一帧 layoutManager.tick 精排入槽，
-	 * 与其它窗口/物品窗同一路径，不再飘在镜头前）；否则镜头前 2.0 格锚定。
-	 */
-	public @Nullable WindowDisplay registerCaptureDisplay(VirtualCaptureWindow v, String title) {
-		if(v == null) return null;
-		WindowDisplay existing = getDisplay(v);
-		if(existing != null) return existing;
-		WindowDisplay d = getOrCreateCaptureDisplay(v);
-		if(d == null) return null;
-		boolean layoutActive = layoutManager != null && layoutManager.isEnabled() && layoutManager.isInitialized()
-				&& (settings == null || settings.getLayoutAutoJoin());
-		if(layoutActive) {
-			d.pivot = layoutManager.centerPos();
-			d.rotateToYawDegrees(settings.getLayoutInitYaw());
-			d.clampVertical();
-		}
-		else {
-			Camera camera = Minecraft.getInstance().gameRenderer.getMainCamera();
-			if(camera != null) {
-				d.anchorDistance = LocalDirectDisplay.DEFAULT_PLACE_DISTANCE;
-				d.anchorToCamera(camera);
-			}
-		}
-		WaylandCraftCommon.LOGGER.info("[capture] Registered virtual world display '{}' handle=0x{} layout={}",
-			title != null ? title : v.getTitle(), Long.toHexString(v.getHandle()), layoutActive);
-		return d;
-	}
-
-	/**
-	 * v1.6.7：统一关闭入口（命令/UI/按键共用）。
-	 * 虚拟捕获窗 → 停止捕获并清理显示/虚拟句柄/纹理（服务端下 tick 清物品）；
+	 * v1.6.7：统一关闭入口（命令共用）。
 	 * 真实 toplevel → 请求合成器发送 xdg_toplevel.close（优雅关闭）。
 	 */
 	public boolean closeWindowDisplay(@Nullable WindowDisplay d) {
 		if(d == null) return false;
-		if(d.isVirtualCapture()) {
-			if(captureManager != null) {
-				captureManager.stopCapture();
-				return true;
-			}
-			return false;
-		}
 		if(d.window instanceof WLCToplevel toplevel && bridge != null) {
 			bridge.closeToplevel(toplevel);
 			return true;
@@ -2121,15 +1995,6 @@ public class WaylandCraft implements ClientModInitializer {
 		}
 		if(target == null) return false;
 		return closeWindowDisplay(target);
-	}
-
-	/** v1.6.6：注销虚拟捕获显示（会话停止/资源回收）：移出 displays + 布局/悬停引用清理。 */
-	public void unregisterCaptureDisplay(@Nullable WindowDisplay d) {
-		if(d == null) return;
-		displays.remove(d);
-		if(layoutManager != null) layoutManager.forgetDisplay(d);
-		if(hoveredDisplay != null && hoveredDisplay.target == d) hoveredDisplay = null;
-		curvedCoreTickGen++;
 	}
 
 	private void updateDisplayRequests() {
@@ -2403,11 +2268,11 @@ public class WaylandCraft implements ClientModInitializer {
 	 * v1.6.7（用户项 3：100% 遵守分辨率）：每 tick 为显示计算逻辑目标尺寸。
 	 * 常规 toplevel：/wl resize 首选（两维 >0）优先，否则显式全局分辨率
 	 * （无 per-window 尺寸时），与 physical geometry 相同/auto/无效 → 0/0 清除；
-	 * 虚拟捕获窗及非 toplevel 一律清除（永不覆盖）。实际缩放/命中换算在
+	 * 非 toplevel 一律清除（永不覆盖）。实际缩放/命中换算在
 	 * WindowDisplay 内完成。
 	 */
 	private void applyLogicalSize(WindowDisplay d) {
-		if(d.isVirtualCapture() || !(d.window instanceof WLCToplevel toplevel)) {
+		if(!(d.window instanceof WLCToplevel toplevel)) {
 			d.setLogicalSize(0, 0);
 			return;
 		}
@@ -2429,7 +2294,6 @@ public class WaylandCraft implements ClientModInitializer {
 		if(layoutManager == null) return null;
 		long handle = layoutManager.getCoreHandle();
 		for(WindowDisplay d : displays) {
-			// v1.6.6：句柄口径统一（可命中真实 toplevel 或虚拟捕获窗）
 			if(d.window != null && d.window.getHandle() == handle) return d;
 		}
 		return null;
@@ -2700,9 +2564,9 @@ public class WaylandCraft implements ClientModInitializer {
 		if(hoveredDisplay != null && hoveredDisplay.dist >= 0) {
 			WLCSurface surface = hoveredDisplay.surface;
 			Vec3 rel = hoveredDisplay.surfaceLocalRelative;
-			// v1.6.6：虚拟捕获窗 / 无 surface 的几何命中 → 只读 hover：不注入
+			// 无 surface 的几何命中 → 只读 hover：不注入
 			// motion/refocus/focus/pointerCapture（仍已置 overridePickBlock，拦住 MC 拾取）。
-			if(hoveredDisplay.target.isVirtualCapture() || surface == null || rel == null) {
+			if(surface == null || rel == null) {
 				if(bridge != null) bridge.sendMotionOutside();
 				return;
 			}
@@ -2844,11 +2708,6 @@ public class WaylandCraft implements ClientModInitializer {
 		
 		if(pointerGrabs.isExclusiveGrabActive()) return true;
 
-		// v1.6.7 任务4：窗口右上角关闭按钮命中（普通/虚拟捕获窗；优先于窗口内容点击，
-		// press+release 配对消费，不注入应用/不落到 Minecraft）。HARD_CAPTURE 指针分支
-		// 已在更上方返回，不破坏 J 模式点击转发。
-		if(handleCloseButtonClick(button, action)) return true;
-		
 		// 共享窗口点击：转发到发送端注入真实窗口（X11 XTest；wayland 注入待接入）。
 		// 手机端 viewer-only（bridge==null）本地窗口不可交互，共享窗口是唯一交互对象。
 		if(hoveredSharedDisplay != null && canStartInteracting()) {
@@ -2864,16 +2723,11 @@ public class WaylandCraft implements ClientModInitializer {
 			return true;
 		}
 		
-		// v1.6.6：虚拟捕获窗只读——消费点击/释放，不建 implicit grab、不注入真实应用
-		if(hoveredDisplay != null && hoveredDisplay.target.isVirtualCapture()) {
-			return true;
-		}
-
 		// Handle implicit pointer grab button presses
 		if(action == 1) {
 			// Start new implicit grab when conditions are met
 			if(!pointerGrabs.isImplicitActive() && hoveredDisplay != null && hoveredDisplay.dist >= 0
-					&& hoveredDisplay.surface != null && !hoveredDisplay.target.isVirtualCapture()) {
+					&& hoveredDisplay.surface != null) {
 				// v1.4.5：按下前强制 enter（同 pointerCapture 分支的理由）——
 				// button 只在 pointer 有焦点时才发，enter 依赖上一 tick 的
 				// hover；树重建/hover 中断后的第一次点击最易整颗丢失。
@@ -2913,33 +2767,6 @@ public class WaylandCraft implements ClientModInitializer {
 		return false;
 	}
 	
-	/**
-	 * v1.6.7 任务4：关闭按钮点击处理。仅在 hoveredDisplay 命中其右上角关闭按钮时消费
-	 * 左键 press，并配对消费对应 release；普通窗走 xdg_toplevel.close，虚拟捕获窗停止捕获。
-	 */
-	private boolean handleCloseButtonClick(int button, int action) {
-		if(action == 0) {
-			if(closeButtonPressButton == button) {
-				closeButtonPressButton = -1;
-				return true;
-			}
-			return false;
-		}
-		if(action != 1 || button != 0) return false;
-		if(pointerCapture != null || sharedPointerCapture != null) return false;
-		DisplayHitResult hit = hoveredDisplay;
-		if(hit == null || hit.dist < 0 || hit.target == null) return false;
-		WindowDisplay target = hit.target;
-		if(!dev.evvie.waylandcraft.render.WindowCloseButton.hit(target, hit)) return false;
-		boolean closed = closeWindowDisplay(target);
-		closeButtonPressButton = button;
-		if(dev.evvie.waylandcraft.utils.WcLogging.verbose()) {
-			WaylandCraftCommon.LOGGER.info("[close-button] 命中窗口 {} 关闭按钮 → {}",
-				windowDisplayLabel(target.window), closed ? "已请求关闭/停止捕获" : "关闭失败（目标无效）");
-		}
-		return true;
-	}
-
 	private boolean canStartInteracting() {
 		LocalPlayer player = Minecraft.getInstance().player;
 		if(player == null) return false;
@@ -3017,10 +2844,6 @@ public class WaylandCraft implements ClientModInitializer {
 		if(useItem != null) {
 			WLCToplevel toplevel = getToplevel(useItem);
 			WindowDisplay display = toplevel != null ? getDisplay(toplevel) : null;
-			if(display == null) {
-				VirtualCaptureWindow capture = getVirtualCapture(useItem);
-				if(capture != null) display = getDisplay(capture);
-			}
 			if(display != null) {
 				display.adjustAnchorDistance(scrollY);
 				return true;
@@ -3093,8 +2916,6 @@ public class WaylandCraft implements ClientModInitializer {
 		
 		if(hoveredDisplay != null) {
 			if(hoveredDisplay.dist < 0) return true;
-			// v1.6.6：虚拟捕获窗只读——消费滚轮，不外泄到 Minecraft/其它焦点窗口
-			if(hoveredDisplay.target.isVirtualCapture()) return true;
 			
 			// v1.4.6：滚动自足（与点击同款）——axis 需要 pointer focus，hover 曾
 			// 中断（leave 已发）时直接滚会静默丢；先按当前命中位 refocus 再发。

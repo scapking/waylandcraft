@@ -213,11 +213,11 @@ public class WindowManagerScreen extends Screen {
 	}
 
 	/** 空列表指引页：明确告诉用户下一步做什么，绝不再画空白屏。
-	 *  emptyBridge=true 桥接器完全无窗口（先 launch/capture）；
+	 *  emptyBridge=true 桥接器完全无窗口（先 launch）；
 	 *  否则窗口存在但还没有可渲染内容（提示等待首帧/place 兜底）。 */
 	private void drawGuide(GuiGraphicsExtractor context, boolean emptyBridge) {
 		String l1 = "WaylandCraft 本地直显：还没有窗口";
-		String l2 = "先运行 /wl launch <应用> 或 /wl capture 捕获桌面窗口";
+		String l2 = "先运行 /wl launch <应用> 启动窗口";
 		String l3 = "之后按 B 回到这里选择窗口；/wl place <handle> 摆位到面前";
 		if(!emptyBridge) {
 			l1 = "窗口已存在，但还没有可显示的内容（等待应用首帧）";

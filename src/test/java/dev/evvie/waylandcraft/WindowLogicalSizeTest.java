@@ -13,7 +13,6 @@ import dev.evvie.waylandcraft.WindowDisplay.DisplayHitResult;
 import dev.evvie.waylandcraft.WindowSizePolicy.Resolution;
 import dev.evvie.waylandcraft.bridge.WLCAbstractWindow.SurfaceGeometry;
 import dev.evvie.waylandcraft.bridge.WLCToplevel;
-import dev.evvie.waylandcraft.capture.VirtualCaptureWindow;
 import dev.evvie.waylandcraft.render.RenderUtils;
 import dev.evvie.waylandcraft.render.WindowSurfaceGeometry;
 import dev.evvie.waylandcraft.render.WindowSurfaceGeometry.ArcFrame;
@@ -23,7 +22,7 @@ import net.minecraft.world.phys.Vec3;
 /**
  * v1.6.7（用户项 3：100% 遵守分辨率）纯函数/显示层单测：
  * - 逻辑目标尺寸策略（优先级、auto/身份/边界防御）；
- * - WindowDisplay 逻辑尺寸应用/清除/虚拟窗永不覆盖；
+ * - WindowDisplay 逻辑尺寸应用/清除；
  * - 直屏/曲面命中与显示↔geometry 像素换算一致；
  * - 曲面逻辑帧（center/宽/高/整弧 0..1）与纹理 UV 裁切重映射；
  * - 无覆盖（buffer 弧 + geometry 参数子弧裁切）旧数学不变。
@@ -130,7 +129,7 @@ class WindowLogicalSizeTest {
 	// ═══════════════════════ 2. WindowDisplay 逻辑尺寸状态 ═══════════════════════
 
 	@Test
-	@DisplayName("WindowDisplay：setLogicalSize 覆盖/清除/identity/几何变更后保持/虚拟窗不覆盖")
+	@DisplayName("WindowDisplay：setLogicalSize 覆盖/清除/identity/几何变更后保持")
 	void displayLogicalSizeLifecycle() {
 		TestToplevel toplevel = new TestToplevel(26, 23, 1024, 647);
 		WindowDisplay display = new WindowDisplay(toplevel);
@@ -187,17 +186,6 @@ class WindowLogicalSizeTest {
 		assertTrue(resized.logicalOverrideActive());
 		assertEquals(800, resized.width());
 		assertEquals(600, resized.height());
-
-		// 虚拟捕获窗永不接受覆盖
-		VirtualCaptureWindow virtual = new VirtualCaptureWindow(7, "cap", null);
-		virtual.setSize(1000, 500);
-		WindowDisplay virtualDisplay = new WindowDisplay(virtual);
-		virtualDisplay.setLogicalSize(800, 600);
-		assertFalse(virtualDisplay.logicalOverrideActive());
-		assertEquals(0, virtualDisplay.logicalWidth());
-		assertEquals(0, virtualDisplay.logicalHeight());
-		assertEquals(1000, virtualDisplay.width());
-		assertEquals(500, virtualDisplay.height());
 	}
 
 	// ═══════════════════════ 3. 显示↔geometry 换算与命中 ═══════════════════════

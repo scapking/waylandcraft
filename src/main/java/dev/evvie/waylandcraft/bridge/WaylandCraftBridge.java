@@ -1790,20 +1790,6 @@ public class WaylandCraftBridge {
 	// 获取桌面窗口列表（通过 /proc）
 	private static native String[] getDesktopWindows(long instance);
 	
-	// Portal ScreenCast 捕获 (XDG Desktop Portal / GNOME Mutter 直连 helper)
-	private static native byte[] portalCaptureStart(long instance, String spec);
-	private static native byte[] portalCaptureFrame(long instance);
-	/**
-	 * v1.6.7：零堆分配帧直取。向 ptr 处容量 capacity 的直接缓冲写入
-	 * [width i32 LE][height i32 LE][rgba...]：
-	 *  - 0：无新帧；
-	 *  - >0：实际写入字节数（= 8 + w*h*4）；
-	 *  - <0：-(所需字节数)（缓冲不足，帧未消费，调用方扩容后重试）。
-	 */
-	private static native int portalCaptureFrameInto(long instance, long ptr, int capacity);
-	private static native void portalCaptureStop(long instance);
-	private static native String portalCaptureList(long instance);
-	
 	// v1.4.7 P0 修复（用户日志：大量 "get_or_create_surface 失败:
 	// NoSuchMethod(...macCaptureList...)"）：1.4.0 跨平台捕获批在 Rust
 	// bind_java_type 注册表登记了 macCapture*/winCapture* 共 11 个方法，
@@ -1823,65 +1809,6 @@ public class WaylandCraftBridge {
 	private static native byte[] winCaptureStartMonitor(long instance, int index);
 	private static native byte[] winCaptureFrame(long instance);
 	private static native String winCaptureStop(long instance);
-	
-	/**
-	 * 启动捕获会话（spec: "portal" / "monitor <connector>" / "area <x> <y> <w> <h>"）。
-	 * 注意：可能阻塞等待 portal 弹窗——不要在游戏主线程直接调用，走
-	 * PipeWireCaptureManager.startCaptureSpec 的守护线程。
-	 * 返回 UTF-8 文本 `ok:<node>` / `err:<msg>`。
-	 */
-	public byte[] portalCaptureStart(String spec) {
-		if(!nativeAvailable || instance == 0) return null;
-		try {
-			return portalCaptureStart(this.instance, spec == null ? "portal" : spec);
-		} catch(Throwable t) {
-			String msg = t.getMessage() != null ? t.getMessage() : t.toString();
-			return ("err:" + msg).getBytes(java.nio.charset.StandardCharsets.UTF_8);
-		}
-	}
-	/** 获取当前帧: [width(4), height(4), rgba...] */
-	public byte[] portalCaptureFrame() { return portalCaptureFrame(this.instance); }
-
-	/** portalCaptureFrameInto 不可用时的哨兵返回值（区分于 0/正字节数/负所需字节数）。 */
-	public static final int CAPTURE_FRAME_INTO_UNAVAILABLE = Integer.MIN_VALUE;
-
-	/** 是否已探测到当前 native 库不支持 portalCaptureFrameInto（旧 .so 回退路径用）。 */
-	private boolean portalFrameIntoUnsupported = false;
-
-	/**
-	 * v1.6.7：零堆分配帧直取包装：写入 ptr 处直接缓冲，返回语义同
-	 * {@link #CAPTURE_FRAME_INTO_UNAVAILABLE} 注释；native 不可用/旧 .so 缺符号
-	 * 或调用异常时返回 {@link #CAPTURE_FRAME_INTO_UNAVAILABLE}（调用方回退旧 byte[] 路径）。
-	 */
-	public int portalCaptureFrameInto(long ptr, int capacity) {
-		if(!nativeAvailable || instance == 0 || ptr == 0L || capacity < 8 || portalFrameIntoUnsupported) {
-			return CAPTURE_FRAME_INTO_UNAVAILABLE;
-		}
-		try {
-			return portalCaptureFrameInto(this.instance, ptr, capacity);
-		} catch(Throwable t) {
-			portalFrameIntoUnsupported = true;
-			WaylandCraftCommon.LOGGER.warn("[capture] portalCaptureFrameInto unavailable, falling back to legacy frame copy: {}", t.toString());
-			return CAPTURE_FRAME_INTO_UNAVAILABLE;
-		}
-	}
-
-	/** 停止捕获 */
-	public void portalCaptureStop() { portalCaptureStop(this.instance); }
-	/**
-	 * 枚举可选显示器（GNOME Mutter；每行 `MON <connector> <W>x<H>`）。
-	 * 失败返回以 `err:` 开头的文本；native 不可用返回 null。
-	 */
-	public String portalCaptureList() {
-		if(!nativeAvailable || instance == 0) return "err:native 不可用或 WaylandCraft 未初始化";
-		try {
-			String text = portalCaptureList(this.instance);
-			return text == null ? "err:未发现任何可捕获的显示器" : text;
-		} catch(Throwable t) {
-			String msg = t.getMessage() != null ? t.getMessage() : t.toString();
-			return "err:" + msg;
-		}
-	}
 	
 	// 按进程音频捕获 (PipeWire: 共享窗口的声音)
 	private static native void audioCaptureStart(long instance, int pid);

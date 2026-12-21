@@ -9,7 +9,6 @@ import com.mojang.blaze3d.vertex.PoseStack;
 import dev.evvie.waylandcraft.bridge.WLCAbstractWindow;
 import dev.evvie.waylandcraft.bridge.WLCSurface;
 import dev.evvie.waylandcraft.bridge.WLCToplevel;
-import dev.evvie.waylandcraft.capture.VirtualCaptureWindow;
 import dev.evvie.waylandcraft.grabs.MoveGrab;
 import dev.evvie.waylandcraft.math.WorldPlane;
 import dev.evvie.waylandcraft.render.RenderUtils;
@@ -35,9 +34,6 @@ public class WindowDisplay {
 	
 	public final WLCAbstractWindow window;
 	
-	/** v1.6.6：虚拟捕获窗（Portal/PipeWire 捕获）——非 null 时本显示是虚拟世界窗（无 surface 树）。 */
-	private final @Nullable VirtualCaptureWindow virtual;
-	
 	// World position of window
 	public Vec3 pivot = new Vec3(0, 0, 0);
 	
@@ -55,7 +51,7 @@ public class WindowDisplay {
 	private int width;
 	private int height;
 	
-	// v1.6.7：逻辑显示目标尺寸（0=无覆盖，按 physical geometry；虚拟捕获窗恒 0）
+	// v1.6.7：逻辑显示目标尺寸（0=无覆盖，按 physical geometry）
 	private int logicalWidth;
 	private int logicalHeight;
 
@@ -76,22 +72,10 @@ public class WindowDisplay {
 	
 	public WindowDisplay(WLCAbstractWindow window) {
 		this.window = window;
-		this.virtual = window instanceof VirtualCaptureWindow v ? v : null;
 		this.updateGeometry();
 	}
 	
-	/** v1.6.6：本显示是否为虚拟捕获窗。 */
-	public boolean isVirtualCapture() {
-		return virtual != null;
-	}
-
-	/** v1.6.6：虚拟捕获窗对象（非虚拟显示返回 null）。 */
-	public @Nullable VirtualCaptureWindow virtualWindow() {
-		return virtual;
-	}
-	
 	public boolean isValid() {
-		if(virtual != null) return virtual.isAlive() && virtual.hasTexture();
 		return window.isAlive() && window.framebuffer != null && window.framebuffer.isValid();
 	}
 	
@@ -155,14 +139,7 @@ public class WindowDisplay {
 	}
 	
 	public void updateGeometry() {
-		if(virtual != null) {
-			// v1.6.7：虚拟捕获窗永不接受逻辑覆盖
-			logicalWidth = 0;
-			logicalHeight = 0;
-			width = virtual.width();
-			height = virtual.height();
-		}
-		else if(logicalOverrideActive()) {
+		if(logicalOverrideActive()) {
 			width = logicalWidth;
 			height = logicalHeight;
 		}
@@ -192,13 +169,13 @@ public class WindowDisplay {
 
 	/**
 	 * v1.6.7：设置逻辑显示目标尺寸（w/h 均 >0 生效，逐维 clamp 1..10000；
-	 * 否则 0/0 清除覆盖）。虚拟捕获窗永不覆盖；设置后立即刷新 width/height，
+	 * 否则 0/0 清除覆盖）。设置后立即刷新 width/height，
 	 * 下一帧 updateGeometry 仍保持该目标。
 	 */
 	public void setLogicalSize(int w, int h) {
 		int geometryWidth = geomW();
 		int geometryHeight = geomH();
-		if(virtual == null && w > 0 && h > 0 && geometryWidth > 0 && geometryHeight > 0) {
+		if(w > 0 && h > 0 && geometryWidth > 0 && geometryHeight > 0) {
 			int clampedWidth = WindowSizePolicy.clampDimension(w);
 			int clampedHeight = WindowSizePolicy.clampDimension(h);
 			if(clampedWidth == geometryWidth && clampedHeight == geometryHeight) {
@@ -219,11 +196,10 @@ public class WindowDisplay {
 	}
 
 	/**
-	 * v1.6.7：逻辑覆盖是否实际生效（非虚拟、目标有效且与 physical geometry
-	 * 不同——目标等于 geometry 视为无覆盖，避免身份缩放；虚拟窗恒 false）。
+	 * v1.6.7：逻辑覆盖是否实际生效（目标有效且与 physical geometry
+	 * 不同——目标等于 geometry 视为无覆盖，避免身份缩放）。
 	 */
 	boolean logicalOverrideActive() {
-		if(virtual != null) return false;
 		if(logicalWidth <= 0 || logicalHeight <= 0) return false;
 		int geometryWidth = geomW();
 		int geometryHeight = geomH();
@@ -231,28 +207,23 @@ public class WindowDisplay {
 		return logicalWidth != geometryWidth || logicalHeight != geometryHeight;
 	}
 
-	// ═══ v1.6.6 裁切/虚拟显示：buffer 访问器与纯数学辅助 ═══
-	// 普通窗：framebuffer 尺寸/偏移；虚拟捕获窗：geometry==buffer（width/height/0/0）。
+	// ═══ v1.6.6 裁切：buffer 访问器与纯数学辅助 ═══
 	private int bufWidth() {
-		if(virtual != null) return width;
 		WindowFramebuffer fb = window.framebuffer;
 		return fb != null ? fb.getWidth() : 0;
 	}
 
 	private int bufHeight() {
-		if(virtual != null) return height;
 		WindowFramebuffer fb = window.framebuffer;
 		return fb != null ? fb.getHeight() : 0;
 	}
 
 	private int bufXOff() {
-		if(virtual != null) return 0;
 		WindowFramebuffer fb = window.framebuffer;
 		return fb != null ? fb.getXOff() : 0;
 	}
 
 	private int bufYOff() {
-		if(virtual != null) return 0;
 		WindowFramebuffer fb = window.framebuffer;
 		return fb != null ? fb.getYOff() : 0;
 	}
@@ -277,7 +248,6 @@ public class WindowDisplay {
 	 * v1.6.6 裁切纯函数（可单测）：xdg geometry 矩形 → 整 buffer 归一化 UV 矩形
 	 * [u0,v0,u1,v1]（含 framebuffer xoff/yoff 偏移）。矩形非法（w/h≤0）、
 	 * 部分越出 buffer 或 buffer 无效 → null（调用方回退整 buffer 旧路径）。
-	 * 虚窗口 geometry 与 buffer 重合且偏移 0 → 0,0,1,1（裁切为 no-op）。
 	 */
 	static @Nullable float[] geometryCropUv(int geometryX, int geometryY, int geometryW, int geometryH,
 			int fbXOff, int fbYOff, int bufferWidth, int bufferHeight) {
@@ -344,10 +314,6 @@ public class WindowDisplay {
 			axisPose.popPose();
 		}
 
-		if(virtual != null) {
-			renderVirtual(ctx);
-			return;
-		}
 		if(window.framebuffer == null) return;
 		updateGeometry();
 		boolean logicalOverride = logicalOverrideActive();
@@ -435,49 +401,6 @@ public class WindowDisplay {
 	}
 
 	/**
-	 * v1.6.6：虚拟捕获窗渲染——与普通本地窗同一世界平面（pose 移到 geometry 原点，
-	 * localX/localY 含 pixelScale×viewScale），纹理为 RemoteWindowRenderer 帧
-	 * （top-down 行序 → flipV=false，本地式方向）。直屏走 renderWindowTexture，
-	 * 曲面走 renderWindowTextureCurved（几何/buffer 重合，无裁切）。
-	 */
-	private void renderVirtual(LevelRenderContext ctx) {
-		if(virtual == null || !virtual.isAlive()) return;
-		updateGeometry();
-		Identifier texture = virtual.textureLocation();
-		if(texture == null) return;
-		int w = width;
-		int h = height;
-		if(w <= 0 || h <= 0) return;
-
-		Vec3 localX = localX();
-		Vec3 localY = localY();
-		Vec3 cameraPos = ctx.levelState().cameraRenderState.pos;
-		Vec3 originRel = origin().subtract(cameraPos);
-
-		PoseStack poseStack = ctx.poseStack();
-		poseStack.pushPose();
-		poseStack.translate(originRel.x, originRel.y, originRel.z);
-
-		double curveAngle = curveAngle();
-		if(curveAngle > 0) {
-			double widthWorld = localX.scale(w).length();
-			Vec3 center = WindowSurfaceGeometry.equidistantAnchor(
-					localX.scale(w / 2.0).add(localY.scale(h / 2.0)),
-					normal(), widthWorld, curveAngle);
-			RenderUtils.renderWindowTextureCurved(texture, poseStack, ctx.submitNodeCollector(), true, false,
-					center, normal(), down(), widthWorld, localY.scale(h).length(), curveAngle);
-		}
-		else {
-			Vec3 tl = Vec3.ZERO;
-			Vec3 bl = localY.scale(h);
-			Vec3 br = bl.add(localX.scale(w));
-			Vec3 tr = tl.add(localX.scale(w));
-			RenderUtils.renderWindowTexture(texture, poseStack, ctx.submitNodeCollector(), true, false, tl, bl, br, tr);
-		}
-		poseStack.popPose();
-	}
-
-	/**
 	 * 本窗当前生效的弧参数（v1.6.2，center 为 **geometry 原点相对**坐标——与
 	 * render 的 pose 平移系一致；IME 候选贴弧与窗口内容共用）。null = 曲面角 ≤0、
 	 * 无有效 framebuffer、buffer 尺寸 ≤0：调用方必须回退平面路径（红线语义与
@@ -488,7 +411,7 @@ public class WindowDisplay {
 	 * ImeCandidateLayout 的 rect→弧参数换算都以此为唯一口径。
 	 * v1.6.7：逻辑覆盖生效时改为 **geometry 逻辑显示帧**（center=显示中心、
 	 * 宽/高=localX/localY 按逻辑尺寸缩放），渲染整弧 0..1 + 纹理 UV geometry
-	 * 裁切、命中 u/v ∈[0,1] → 逻辑显示 px；未覆盖/虚拟窗仍走上段 buffer 帧。
+	 * 裁切、命中 u/v ∈[0,1] → 逻辑显示 px；未覆盖仍走上段 buffer 帧。
 	 *
 	 * <p>v1.6.3（报障「曲面显示怪异」根治）：这里走 {@code ArcFrame.anchored}
 	 * 而非规范构造器——center 被沿 −normal（远离观看者）后移一个矢高
@@ -502,17 +425,6 @@ public class WindowDisplay {
 	public @Nullable WindowSurfaceGeometry.ArcFrame arcFrameOriginRelative() {
 		double curveAngle = curveAngle();
 		if(curveAngle <= 0) return null;
-		if(virtual != null) {
-			// 虚拟捕获窗：geometry==buffer、无偏移；尺寸取当前虚拟几何
-			int vw = virtual.width();
-			int vh = virtual.height();
-			if(vw <= 0 || vh <= 0) return null;
-			Vec3 localX = localX();
-			Vec3 localY = localY();
-			Vec3 center = localX.scale(vw / 2.0).add(localY.scale(vh / 2.0));
-			return WindowSurfaceGeometry.ArcFrame.anchored(center, normal(), down(),
-					localX.scale(vw).length(), localY.scale(vh).length(), curveAngle);
-		}
 		WindowFramebuffer fb = window.framebuffer;
 		if(fb == null || !fb.isValid()) return null;
 		if(logicalOverrideActive()) {
@@ -557,12 +469,6 @@ public class WindowDisplay {
 	 * `dir` must be normalized.
 	 */
 	public @Nullable DisplayHitResult intersect(Vec3 pos, Vec3 dir) {
-		// v1.6.6：虚拟捕获窗无 surface 树；命中前同步 geometry（size 变更后一致）
-		if(virtual != null) {
-			if(!virtual.isAlive()) return null;
-			updateGeometry();
-			if(width <= 0 || height <= 0) return null;
-		}
 		// v1.6 曲面：命中只替换「射线→平面局部坐标」一步（hitArc 的 u 还原
 		// u·width 等价平面坐标），geometryLocal→surface 行走/subpos/注入链
 		// 零改动。弧未命中（角度带/高度带外、无缓冲）回落原平面路径——保留
@@ -638,9 +544,8 @@ public class WindowDisplay {
 				0);
 	}
 
-	/** v1.6.7：逻辑显示局部坐标 → 实际 geometry 像素坐标（虚拟窗/无覆盖恒等）。 */
+	/** v1.6.7：逻辑显示局部坐标 → 实际 geometry 像素坐标（无覆盖恒等）。 */
 	private Vec3 logicalDisplayToGeometry(Vec3 displayLocal) {
-		if(virtual != null) return displayLocal;
 		return new Vec3(
 				logicalToGeometry(displayLocal.x(), width, geomW()),
 				logicalToGeometry(displayLocal.y(), height, geomH()),
@@ -671,12 +576,6 @@ public class WindowDisplay {
 	private DisplayHitResult hitResult(Vec3 hitPos, Vec3 displayLocal, double dist) {
 		if(width <= 0 || height <= 0) return null;
 		if(!WindowAimMap.within(displayLocal.x(), width) || !WindowAimMap.within(displayLocal.y(), height)) return null;
-		// v1.6.6：虚拟捕获窗没有 surface 树——直接按 geometry 矩形 [0,width]×[0,height]
-		// 判命中；surface=null / surfaceLocalRelative=null（只读交互，不注入），
-		// DisplayHitResult.isMiss() 对虚拟窗按 target.isVirtualCapture() 返回 false。
-		if(virtual != null) {
-			return new DisplayHitResult(this, null, hitPos, displayLocal, displayLocal, null, dist);
-		}
 		Vec3 geometryLocal = logicalDisplayToGeometry(displayLocal);
 		// Change from relative to geometry origin (our plane local) to surface-local coords
 		Vec3 localCoords = geometryLocal.add(geomX(), geomY(), 0);
@@ -991,8 +890,7 @@ public class WindowDisplay {
 		}
 		
 		public boolean isMiss() {
-			// v1.6.6：虚拟捕获窗本身无 surface（无树可走），geometry 界内命中不是 miss
-			return surface == null && !target.isVirtualCapture();
+			return surface == null;
 		}
 		
 		@Override
