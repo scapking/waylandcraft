@@ -25,7 +25,9 @@ const HELPER_SCRIPT: &str = include_str!("portal_helper.py");
 /// helper 的 stderr（Python traceback 等）追加写这里，便于真机诊断。
 const HELPER_ERR_LOG: &str = "/tmp/waylandcraft-portal.err";
 
-static CAPTURE_FRAMES: std::sync::Mutex<Option<Arc<Mutex<Option<FrameData>>>>> =
+// v1.6.6：帧槽存 `Arc<FrameData>`，get_frame() 采用 consume-on-new-frame
+// （锁内 `.take()`）——无新帧时返回 None，避免 Java 每渲染帧重复深拷贝/上传旧帧。
+static CAPTURE_FRAMES: std::sync::Mutex<Option<Arc<Mutex<Option<Arc<FrameData>>>>>> =
     std::sync::Mutex::new(None);
 
 /// P1-4：捕获生命周期状态。
@@ -45,7 +47,7 @@ struct CaptureEntry {
 
 static CAPTURE: Mutex<Option<CaptureEntry>> = Mutex::new(None);
 
-#[derive(Clone)]
+// v1.6.6：帧数据经 Arc 共享，取出时不再深拷贝整个 Vec。
 pub struct FrameData {
     pub data: Vec<u8>,
     pub width: u32,
@@ -374,37 +376,118 @@ pub fn stop_portal_capture() {
     }
 }
 
-/// 把 PipeWire 常见的 BGRx/BGRA/RGBA 帧统一转换为 RGBA（每像素4字节，R,G,B,A）
-fn convert_to_rgba(src: &[u8], fmt: pw::spa::param::video::VideoFormat) -> Vec<u8> {
-    // 宽松的 BGR 判断：VideoFormat 枚举里 BGRx/BGRA 都是 BGR 序
-    let bgr = matches!(
-        fmt,
-        pw::spa::param::video::VideoFormat::BGRx
-            | pw::spa::param::video::VideoFormat::BGRA
-    );
+/// 把一行/整帧 PipeWire 常见格式转换为 RGBA（每像素 4 字节，R,G,B,A）。
+///
+/// - `stride == 0` 或 `< width*4`（无效/未提供）按紧凑行布局（`width*4`）处理；
+/// - `stride >= width*4` 时按行跨距逐行拷贝，跳过每行尾部 padding；
+/// - BGRx 强制 alpha=0xFF（X 填充字节不是 alpha）；
+/// - BGRA 保留源 alpha；
+/// - RGBA 及未知格式按原字节直通（与旧实现非 BGR 分支的宽松行为一致）；
+/// - 短输入只转换完整可用的像素，绝不越界 panic。
+/// - 输出预分配上限 `width*height*4` 容量，通过 `chunks_exact_mut` 索引写入，
+///   不做逐像素 Vec `extend`。
+fn convert_frame_to_rgba(
+    src: &[u8],
+    width: u32,
+    height: u32,
+    stride: usize,
+    fmt: pw::spa::param::video::VideoFormat,
+) -> Vec<u8> {
+    use pw::spa::param::video::VideoFormat;
 
-    let mut out = Vec::with_capacity(src.len());
-    // 按 4 字节一组处理；末尾不足 4 字节的直接原样拷贝
-    let mut i = 0;
-    while i + 4 <= src.len() {
-        let b = src[i];
-        let g = src[i + 1];
-        let r = src[i + 2];
-        let a = src[i + 3];
-        if bgr {
-            out.extend_from_slice(&[r, g, b, a]);
-        } else {
-            out.extend_from_slice(&[b, g, r, a]);
-        }
-        i += 4;
+    enum Layout {
+        Bgrx,
+        Bgra,
+        PassThrough,
     }
-    out.extend_from_slice(&src[i..]);
+
+    if width == 0 || height == 0 || src.is_empty() {
+        return Vec::new();
+    }
+
+    let w = width as usize;
+    let h = height as usize;
+    let row_bytes = match w.checked_mul(4) {
+        Some(n) => n,
+        None => return Vec::new(),
+    };
+    let max_out = match row_bytes.checked_mul(h) {
+        Some(n) => n,
+        None => return Vec::new(),
+    };
+    // 0 表示紧凑排列；小于一行宽度的 stride 视为无效，回退连续布局。
+    let effective_stride = if stride >= row_bytes { stride } else { row_bytes };
+
+    // 第一遍计算实际可转换的像素数：避免短输入/异常尺寸下过度分配或越界。
+    let mut available_pixels = 0usize;
+    for row in 0..h {
+        let row_start = match row.checked_mul(effective_stride) {
+            Some(v) => v,
+            None => break,
+        };
+        if row_start >= src.len() {
+            break;
+        }
+        let row_end = row_start.saturating_add(row_bytes).min(src.len());
+        let pixels = (row_end - row_start) / 4;
+        available_pixels += pixels;
+        if pixels < w {
+            break;
+        }
+    }
+    if available_pixels == 0 {
+        return Vec::new();
+    }
+
+    let layout = match fmt {
+        VideoFormat::BGRx => Layout::Bgrx,
+        VideoFormat::BGRA => Layout::Bgra,
+        _ => Layout::PassThrough,
+    };
+
+    let mut out = Vec::with_capacity(max_out);
+    out.resize(available_pixels * 4, 0);
+    let mut out_pixels = out.chunks_exact_mut(4);
+    'rows: for row in 0..h {
+        let row_start = match row.checked_mul(effective_stride) {
+            Some(v) => v,
+            None => break,
+        };
+        if row_start >= src.len() {
+            break;
+        }
+        let row_end = row_start.saturating_add(row_bytes).min(src.len());
+        let row_src = &src[row_start..row_end];
+        for px in row_src.chunks_exact(4) {
+            let Some(dst) = out_pixels.next() else {
+                break 'rows;
+            };
+            match layout {
+                Layout::Bgrx => {
+                    dst[0] = px[2];
+                    dst[1] = px[1];
+                    dst[2] = px[0];
+                    dst[3] = 0xFF;
+                }
+                Layout::Bgra => {
+                    dst[0] = px[2];
+                    dst[1] = px[1];
+                    dst[2] = px[0];
+                    dst[3] = px[3];
+                }
+                Layout::PassThrough => dst.copy_from_slice(px),
+            }
+        }
+        if row_src.len() < row_bytes {
+            break;
+        }
+    }
     out
 }
 
 /// 连接 PipeWire 节点并读取帧
 pub fn start_pw_stream(node_id: u32) -> Result<(), String> {
-    let frame_data = Arc::new(Mutex::new(None));
+    let frame_data: Arc<Mutex<Option<Arc<FrameData>>>> = Arc::new(Mutex::new(None));
     {
         let mut guard = CAPTURE_FRAMES.lock().map_err(|e| format!("lock: {}", e))?;
         *guard = Some(frame_data.clone());
@@ -445,7 +528,7 @@ pub fn start_pw_stream(node_id: u32) -> Result<(), String> {
 
 fn pw_stream_loop(
     node_id: u32,
-    frame_data: Arc<Mutex<Option<FrameData>>>,
+    frame_data: Arc<Mutex<Option<Arc<FrameData>>>>,
     quit: Arc<AtomicBool>,
 ) -> Result<(), String> {
     pw::init();
@@ -494,6 +577,10 @@ fn pw_stream_loop(
                 if !datas.is_empty() {
                     let data = &mut datas[0];
                     let size = data.chunk().size() as usize;
+                    // PipeWire SPA chunk.stride：每行字节跨距（可能含行尾 padding；
+                    // <=0 视为未提供，由转换函数按紧凑 width*4 处理）。
+                    let raw_stride = data.chunk().stride();
+                    let stride = if raw_stride > 0 { raw_stride as usize } else { 0 };
                     if size > 0 {
                         if let Some(slice) = data.data() {
                             let w = user_data.size().width;
@@ -501,14 +588,14 @@ fn pw_stream_loop(
                             // 统一转换为 RGBA（PipeWire 可能给 BGRx/BGRA/RGBA）
                             let fmt = user_data.format();
                             let src = &slice[..size.min(slice.len())];
-                            let data = convert_to_rgba(src, fmt);
+                            let rgba = convert_frame_to_rgba(src, w, h, stride, fmt);
                             // P1-3：锁中毒（其他持有者 panic）时跳过本帧而不是连锁 panic
                             if let Ok(mut frame) = frame_ref.lock() {
-                                *frame = Some(FrameData {
-                                    data,
+                                *frame = Some(Arc::new(FrameData {
+                                    data: rgba,
                                     width: w,
                                     height: h,
-                                });
+                                }));
                             }
                         }
                     }
@@ -590,9 +677,13 @@ fn pw_stream_loop(
     Ok(())
 }
 
-pub fn get_frame() -> Option<FrameData> {
+/// v1.6.6：consume-on-new-frame——取走最新一帧（`.take()`）。
+/// 无新帧/已被取走时返回 None；返回 Arc 避免整帧 Vec 深拷贝。
+pub fn get_frame() -> Option<Arc<FrameData>> {
     let guard = CAPTURE_FRAMES.lock().ok()?;
-    guard.as_ref().and_then(|arc| arc.lock().ok()?.clone())
+    let slot = guard.as_ref()?;
+    let mut latest = slot.lock().ok()?;
+    latest.take()
 }
 
 #[cfg(test)]
@@ -699,5 +790,80 @@ mod portal_tests {
         stop_portal_capture();
         stop_portal_capture();
         assert!(CAPTURE.lock().unwrap().is_none());
+    }
+
+    // ── v1.6.6：像素格式/stride 转换纯函数回归 ──────────────────────
+
+    use pipewire::spa::param::video::VideoFormat;
+
+    #[test]
+    fn convert_bgrx_swaps_channels_and_forces_opaque_alpha() {
+        let src = [10u8, 20, 30, 0x77];
+        assert_eq!(
+            convert_frame_to_rgba(&src, 1, 1, 0, VideoFormat::BGRx),
+            vec![30, 20, 10, 0xFF]
+        );
+    }
+
+    #[test]
+    fn convert_bgra_preserves_alpha() {
+        let src = [10u8, 20, 30, 0x44];
+        assert_eq!(
+            convert_frame_to_rgba(&src, 1, 1, 0, VideoFormat::BGRA),
+            vec![30, 20, 10, 0x44]
+        );
+    }
+
+    #[test]
+    fn convert_rgba_passthrough() {
+        let src = [10u8, 20, 30, 0x44];
+        assert_eq!(
+            convert_frame_to_rgba(&src, 1, 1, 4, VideoFormat::RGBA),
+            vec![10, 20, 30, 0x44]
+        );
+    }
+
+    #[test]
+    fn convert_padded_stride_ignores_row_padding() {
+        // 宽 2 高 2：每行 8 字节有效像素 + 4 字节 padding，stride = 12。
+        let mut src = Vec::new();
+        src.extend_from_slice(&[1, 2, 3, 4, 5, 6, 7, 8]); // row 0
+        src.extend_from_slice(&[0xAA; 4]); // padding
+        src.extend_from_slice(&[9, 10, 11, 12, 13, 14, 15, 16]); // row 1
+        src.extend_from_slice(&[0xBB; 4]); // padding
+        assert_eq!(src.len(), 24);
+        let out = convert_frame_to_rgba(&src, 2, 2, 12, VideoFormat::BGRA);
+        assert_eq!(
+            out,
+            vec![
+                3, 2, 1, 4, 7, 6, 5, 8, // row 0
+                11, 10, 9, 12, 15, 14, 13, 16, // row 1
+            ]
+        );
+        assert_eq!(out.len(), 2 * 2 * 4);
+    }
+
+    #[test]
+    fn convert_invalid_small_stride_falls_back_to_contiguous() {
+        let src = [1u8, 2, 3, 4, 5, 6, 7, 8];
+        assert_eq!(
+            convert_frame_to_rgba(&src, 2, 1, 1, VideoFormat::BGRx),
+            vec![3, 2, 1, 0xFF, 7, 6, 5, 0xFF]
+        );
+    }
+
+    #[test]
+    fn convert_short_input_never_panics() {
+        // 不足一个像素 → 空输出
+        assert!(convert_frame_to_rgba(&[1, 2, 3], 4, 4, 0, VideoFormat::BGRx).is_empty());
+        // 一个完整像素 + 半截像素 → 只输出完整像素
+        assert_eq!(
+            convert_frame_to_rgba(&[1, 2, 3, 4, 5, 6], 4, 1, 0, VideoFormat::BGRx),
+            vec![3, 2, 1, 0xFF]
+        );
+        // 空输入 / 零尺寸
+        assert!(convert_frame_to_rgba(&[], 2, 2, 0, VideoFormat::RGBA).is_empty());
+        assert!(convert_frame_to_rgba(&[1, 2, 3, 4], 0, 2, 0, VideoFormat::RGBA).is_empty());
+        assert!(convert_frame_to_rgba(&[1, 2, 3, 4], 2, 0, 0, VideoFormat::RGBA).is_empty());
     }
 }

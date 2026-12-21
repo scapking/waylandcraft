@@ -8,6 +8,8 @@
 //! 语义：本平台上没有任何 portal 会话可启动——start/list 一律返回 Err，
 //! get_frame 一律 None，stop 空操作。绝不假成功。
 
+use std::sync::Arc;
+
 pub struct FrameData {
     pub data: Vec<u8>,
     pub width: u32,
@@ -28,6 +30,6 @@ pub fn start_pw_stream(_node_id: u32) -> Result<(), String> {
 
 pub fn stop_portal_capture() {}
 
-pub fn get_frame() -> Option<FrameData> {
+pub fn get_frame() -> Option<Arc<FrameData>> {
     None
 }

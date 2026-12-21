@@ -23,7 +23,7 @@ use smithay::{
             },
         },
     },
-    utils::Serial,
+    utils::{Serial, Size},
     wayland::{
         buffer::BufferHandler,
         compositor::{
@@ -128,6 +128,9 @@ pub struct WLCState {
     pub ime: ImeState,
     pub data: WLCDataState,
     pub output: WLCOutput,
+    /// v1.6.6：全局固定窗口分辨率（Java `setWindowDefaultSize` 下发）。
+    /// Some 时新 toplevel 初始 configure 采用该尺寸；None 时由客户端自选初始尺寸。
+    pub default_window_size: Option<(i32, i32)>,
 }
 
 #[derive(Default)]
@@ -198,6 +201,7 @@ impl WLCState {
             ime,
             data,
             output,
+            default_window_size: None,
             host_bridge: None, // WaylandCraft::update() 每帧同步（避免双 owner）
         }
     }
@@ -287,6 +291,13 @@ impl XdgShellHandler for WLCState {
     }
 
     fn new_toplevel(&mut self, surface: ToplevelSurface) {
+        // v1.6.6：全局固定窗口分辨率——设置后新窗口以此尺寸初始 configure；
+        // 未设置（None）保持旧行为，由客户端自行选择初始尺寸。
+        if let Some((w, h)) = self.default_window_size {
+            surface.with_pending_state(|state| {
+                state.size = Some(Size::new(w, h));
+            });
+        }
         surface.send_configure();
     }
 

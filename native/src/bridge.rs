@@ -530,6 +530,16 @@ fn normalize_fullscreen_preference(width: jint, height: jint) -> Option<(i32, i3
     }
 }
 
+/// v1.6.6 纯函数：规范化 JNI 传入的全局默认窗口尺寸——两维都 >0 才生效，
+/// 其余（(0,0)/负数/只给一维）视为清除，新窗口回到客户端自选初始尺寸。
+fn normalize_default_window_size(width: jint, height: jint) -> Option<(i32, i32)> {
+    if width > 0 && height > 0 {
+        Some((width, height))
+    } else {
+        None
+    }
+}
+
 /// 纯函数：全屏目标尺寸选择——有首选（用户显式设置）用首选，否则用 output 新尺寸。
 /// output_resize / toplevel_fullscreen 共用同一优先级，避免两处漂移。
 fn resolve_fullscreen_size(
@@ -937,6 +947,14 @@ bind_java_type! {
         static extern fn output_set_bounds {
             sig = (instance: jlong, width: jint, height: jint),
             fn = output_set_bounds,
+        },
+        // v1.6.6：全局固定窗口分辨率（新 toplevel 初始 configure 尺寸；
+        // <=0 清除）。Java 声明名为 setWindowDefaultSize（显式 name 覆盖
+        // 默认 snake_case→camelCase 会得到的 setDefaultWindowSize）。
+        static extern fn set_default_window_size {
+            sig = (instance: jlong, width: jint, height: jint),
+            name = "setWindowDefaultSize",
+            fn = set_default_window_size,
         },
         static extern fn free_surface {
             sig = (instance: jlong, surface_handle: jlong),
@@ -3198,6 +3216,21 @@ fn output_set_bounds<'local>(
     Ok(())
 }
 
+/// v1.6.6：设置/清除全局固定窗口分辨率。
+/// 只影响之后新创建的 toplevel（`XdgShellHandler::new_toplevel` 用该尺寸
+/// 初始 configure）；已存在窗口不在此处重配。
+fn set_default_window_size<'local>(
+    _env: &mut Env<'local>,
+    _class: JClass<'local>,
+    instance: jlong,
+    width: jint,
+    height: jint,
+) -> Result<(), BridgeError> {
+    let instance = jptr_to_instance!(instance, "setWindowDefaultSize")?;
+    instance.state.default_window_size = normalize_default_window_size(width, height);
+    Ok(())
+}
+
 fn check_input_region<'local>(
     _env: &mut Env<'local>,
     _class: JClass<'local>,
@@ -3931,6 +3964,8 @@ fn portal_capture_frame<'local>(
     _class: JClass<'local>,
     _instance: jlong,
 ) -> Result<JPrimitiveArray<'local, i8>, BridgeError> {
+    // v1.6.6：get_frame() consume-on-new-frame——无新帧返回 None → 空 byte[]；
+    // 帧以 Arc<FrameData> 返回，字段访问经 Deref 无需深拷贝。
     if let Some(frame) = crate::portal_capture::get_frame() {
         let mut data = Vec::with_capacity(8 + frame.data.len());
         data.extend_from_slice(&frame.width.to_le_bytes());
@@ -4460,6 +4495,23 @@ mod fullscreen_size_tests {
         // 未设首选的窗口：旧行为/全局分辨率档——跟随 output 新尺寸。
         assert_eq!(resolve_fullscreen_size(None, 1600, 900), (1600, 900));
         assert_eq!(resolve_fullscreen_size(None, 1920, 1080), (1920, 1080));
+    }
+}
+
+#[cfg(test)]
+mod default_window_size_tests {
+    use super::normalize_default_window_size;
+
+    #[test]
+    fn default_window_size_requires_both_positive_dimensions() {
+        assert_eq!(normalize_default_window_size(1024, 648), Some((1024, 648)));
+        assert_eq!(normalize_default_window_size(1920, 1080), Some((1920, 1080)));
+        // 任一分量 <=0 视为清除（新窗口回到客户端自选初始尺寸）
+        assert_eq!(normalize_default_window_size(0, 0), None);
+        assert_eq!(normalize_default_window_size(1024, 0), None);
+        assert_eq!(normalize_default_window_size(0, 648), None);
+        assert_eq!(normalize_default_window_size(-1, 648), None);
+        assert_eq!(normalize_default_window_size(1024, -1), None);
     }
 }
 
