@@ -144,6 +144,9 @@ public class WaylandCraft implements ClientModInitializer {
 	// fix/app-launcher-lifecycle：单实例应用生命周期（陈旧检测/交接诊断/收养终止）
 	public final dev.evvie.waylandcraft.appsession.AppLifecycle appLifecycle =
 			new dev.evvie.waylandcraft.appsession.AppLifecycle(this);
+	// v1.6.7 任务3：进入世界后按配置自动拉起应用（每进程只自动执行一次）
+	public final dev.evvie.waylandcraft.applaunch.AutoLaunchManager autoLaunchManager =
+			new dev.evvie.waylandcraft.applaunch.AutoLaunchManager();
 	
 	// HitResult of currently hovered WindowDisplay
 	// Only non-null, when no exclusive pointer grabs are currently active
@@ -211,6 +214,8 @@ public class WaylandCraft implements ClientModInitializer {
 	public PointerCapture pointerCapture = null;
 	
 	private boolean playerWasUsingWindowItem = false;
+	// v1.6.7 任务4：关闭按钮按下配对（press 消费后匹配 release 也消费）
+	private int closeButtonPressButton = -1;
 	
 	public @Nullable CursorShape cursorShape = null;
 	
@@ -448,6 +453,8 @@ public class WaylandCraft implements ClientModInitializer {
 		// 不依赖本地 bridge —— Android 手机端（native 不可用）也能查看共享窗口。
 		if(bridge != null) {
 			displays.forEach((d) -> d.render(ctx));
+			// v1.6.7 任务4：每个世界窗口右上角统一关闭按钮（含虚拟捕获窗）
+			dev.evvie.waylandcraft.render.WindowCloseButton.renderAll(ctx);
 		}
 		
 		// 渲染共享窗口（网络层数据，bridge 为 null 时也必须渲染）
@@ -532,6 +539,8 @@ public class WaylandCraft implements ClientModInitializer {
 		autoChildHandles.retainAll(aliveHandles);
 		autoChildParentTracks.keySet().retainAll(aliveHandles);
 		autoChildParents.keySet().retainAll(aliveHandles);
+		// v1.6.7 任务1：已消失句柄不再算"新窗口"（同句柄复用时重新按新窗口处理）
+		seenMappedHandles.retainAll(aliveHandles);
 		
 		// 处理等待窗口出现的永久模板应用
 		templateManager.tick(this);
@@ -549,6 +558,12 @@ public class WaylandCraft implements ClientModInitializer {
 		// 自动创建展示并贴随父窗；必须在下方 ITEM 模式发物品前完成，当帧新判定的
 		// auto-child 才能同时被物品过滤挡掉。
 		updateAutoChildWindows();
+
+		// v1.6.7 任务1：新 mapped toplevel 自动进世界 + 绑定/核心接管（在任何模式都生效；
+		// 已由模板管理/auto-child/已有显示处理的窗口跳过）
+		processNewMappedWindows(camera);
+		// v1.6.7 任务1：接管窗口关闭/隐藏/失效 → 弹栈并恢复旧绑定/核心
+		reconcileTakeoverWindows();
 
 		// 对所有已映射窗口幂等地尝试给物品（服务端 giveItemIfMissing 检查背包已有则不重复给）。
 		// 不用 getNewToplevels()（一次性消费）：若服务端 10 tick 冷却或时序错过，
@@ -780,11 +795,22 @@ public class WaylandCraft implements ClientModInitializer {
 		if(bridge == null) return;
 		WLCToplevel kbFocus = null;
 		String source = "none";
-		if(hoveredDisplay != null && hoveredDisplay.dist >= 0 && hoveredDisplay.target.window instanceof WLCToplevel t) {
+		// v1.6.7 任务1：绑定接管激活时焦点锁定在接管窗口，hover/最近焦点不得抢走
+		if(keyboardCaptureMode != KeyboardCaptureMode.NONE && sharedKeyboardCapture == null) {
+			long takeoverHandle = takeovers.topBindTakeoverHandle();
+			if(takeoverHandle != 0) {
+				WLCToplevel takeoverToplevel = bridge.getToplevel(takeoverHandle);
+				if(takeoverToplevel != null && getDisplay(takeoverToplevel) != null && takeoverToplevel.isAlive()) {
+					kbFocus = takeoverToplevel;
+					source = "takeover";
+				}
+			}
+		}
+		if(kbFocus == null && hoveredDisplay != null && hoveredDisplay.dist >= 0 && hoveredDisplay.target.window instanceof WLCToplevel t) {
 			kbFocus = t;
 			source = "hover";
 		}
-		else {
+		else if(kbFocus == null) {
 			kbFocus = bridge.getMostToLeastRecentFocus()
 					.filter((t) -> hasDisplayFor(t))
 					.findFirst()
@@ -842,6 +868,14 @@ public class WaylandCraft implements ClientModInitializer {
 	 * 聚焦会话，与此处按键入 focusSurface 的窗口一致。null = 无有效目标。
 	 */
 	public @Nullable WindowDisplay imeWorldTargetDisplay() {
+		// v1.6.7 任务1：绑定接管窗口优先（与 ensureKeyboardFocus 同口径）
+		if(keyboardCaptureMode != KeyboardCaptureMode.NONE && sharedKeyboardCapture == null) {
+			long takeoverHandle = takeovers.topBindTakeoverHandle();
+			if(takeoverHandle != 0) {
+				WindowDisplay takeoverDisplay = displayForHandle(takeoverHandle);
+				if(takeoverDisplay != null && takeoverDisplay.isValid()) return takeoverDisplay;
+			}
+		}
 		if(hoveredDisplay != null && hoveredDisplay.dist >= 0 && hoveredDisplay.target.window instanceof WLCToplevel t) {
 			WindowDisplay d = getDisplay(t);
 			if(d != null && d.isValid()) return d;
@@ -961,6 +995,18 @@ public class WaylandCraft implements ClientModInitializer {
 		lastHostClipboard = null;
 		// v1.6.4 任务1：序列随模式同步清零（保留第 N 次退出后的 pending release 消费标记）。
 		escExit.setCaptureActive(false);
+		// v1.6.7 任务1：退出捕获清理 BIND 接管栈（被接管窗口恢复普通窗口）；核心栈按需恢复。
+		// 放在 NONE 早退前：断线/未绑定状态下的调用也能清理残留状态。
+		if(!takeovers.isEmpty()) {
+			List<WindowTakeoverPolicy.Entry> removedBind = takeovers.clearKind(WindowTakeoverPolicy.Kind.BIND);
+			if(!removedBind.isEmpty()) {
+				WaylandCraftCommon.LOGGER.info("[takeover] 退出键盘捕获清除 {} 个 BIND 接管条目", removedBind.size());
+			}
+			WindowTakeoverPolicy.Entry topCore = takeovers.topOfKind(WindowTakeoverPolicy.Kind.CORE);
+			if(topCore != null && layoutManager != null && isLiveTakeoverTarget(topCore.handle())) {
+				layoutManager.setCoreHandle(topCore.handle());
+			}
+		}
 		if(keyboardCaptureMode == KeyboardCaptureMode.NONE) return;
 		
 		WaylandCraftCommon.LOGGER.info("[kb-debug] disableKeyboardCapture mode={} sharedCap={}",
@@ -1202,6 +1248,7 @@ public class WaylandCraft implements ClientModInitializer {
 		updateServerModCapability();
 		tickGiveVerification();
 		appLifecycle.tick();
+		autoLaunchManager.tick(this);
 		// v1.4.7 光影兼容：刷新一帧补偿系数（内部对 Iris API 探测 2s 节流，
 		// settings 为 null/未装 Iris 恒恒等，零成本）。渲染侧读 current() 无锁。
 		dev.evvie.waylandcraft.render.ShaderCompatPolicy.refresh(
@@ -1248,6 +1295,396 @@ public class WaylandCraft implements ClientModInitializer {
 	/** 该 handle 是否已判为 auto-child（布局排除/物品过滤共用判定）。 */
 	public boolean isAutoChild(long handle) {
 		return autoChildHandles.contains(handle);
+	}
+
+	// ═══ v1.6.7 任务1：新窗口自动进入世界 + 绑定/核心接管栈 ═══
+	/** 本连接已见过（不视为新窗口）的 mapped toplevel 句柄；断线清空。 */
+	private final Set<Long> seenMappedHandles = new HashSet<Long>();
+	/** 是否已在进入世界时用当前 toplevel 句柄播种 seen 集合（stdout/标题界面已有窗口不算新）。 */
+	private boolean newWindowTrackingSeeded = false;
+	/** 新窗口接管栈（BIND/CORE，支持嵌套；纯逻辑在 WindowTakeoverPolicy）。 */
+	private final WindowTakeoverPolicy takeovers = new WindowTakeoverPolicy();
+
+	/** BIND 接管窗口布局排除判定（WindowLayoutManager.participatingDisplays 调用）。 */
+	public boolean isTakeoverHandle(long handle) {
+		return takeovers.isBindTakeover(handle);
+	}
+
+	/** 当前本地键盘/鼠标绑定的显示（顶层 BIND 接管窗 → lastFocusedToplevel → hover）；无则 null。 */
+	public @Nullable WindowDisplay boundDisplayTarget() {
+		if(bridge != null) {
+			long top = takeovers.topBindTakeoverHandle();
+			if(top != 0) {
+				WindowDisplay d = displayForHandle(top);
+				if(d != null && d.window != null && d.window.isAlive()) return d;
+			}
+		}
+		if(keyboardCaptureMode != KeyboardCaptureMode.NONE && sharedKeyboardCapture == null) {
+			if(lastFocusedToplevel != null) {
+				WindowDisplay d = displayForHandle(lastFocusedToplevel.getHandle());
+				if(d != null && d.window != null && d.window.isAlive()) return d;
+			}
+			if(hoveredDisplay != null && hoveredDisplay.dist >= 0 && hoveredDisplay.target.window instanceof WLCToplevel) {
+				return hoveredDisplay.target;
+			}
+		}
+		return null;
+	}
+
+	/** 按句柄查找当前世界显示（真实 toplevel / 虚拟捕获窗统一口径）。 */
+	public @Nullable WindowDisplay findDisplayByHandle(long handle) {
+		return displayForHandle(handle);
+	}
+
+	private @Nullable WindowDisplay displayForHandle(long handle) {
+		if(handle == 0) return null;
+		for(WindowDisplay d : displays) {
+			if(d.window != null && d.window.getHandle() == handle) return d;
+		}
+		return null;
+	}
+
+	private boolean isLocalKeyboardCaptureActive() {
+		return keyboardCaptureMode != KeyboardCaptureMode.NONE && sharedKeyboardCapture == null;
+	}
+
+	private boolean isBindTakeoverActive() {
+		long h = takeovers.topBindTakeoverHandle();
+		return h != 0 && isLiveTakeoverTarget(h);
+	}
+
+	/** 接管目标是否仍存活（真实 toplevel 存在且世界中有 display；虚拟捕获窗不参与接管）。 */
+	private boolean isLiveTakeoverTarget(long handle) {
+		if(handle == 0 || bridge == null) return false;
+		WLCToplevel t = bridge.getToplevel(handle);
+		if(t == null || !t.isAlive()) return false;
+		return getDisplay(t) != null;
+	}
+
+	/** 进入世界时播种 seen：当前已存在的句柄全部视为"旧窗口"（不触发接管/自动摆位）。 */
+	private void seedNewWindowTracking() {
+		seenMappedHandles.clear();
+		if(bridge != null) {
+			WLCToplevel[] toplevels = bridge.getToplevels();
+			if(toplevels != null) {
+				for(WLCToplevel t : toplevels) {
+					if(t != null && t.getHandle() != 0) seenMappedHandles.add(t.getHandle());
+				}
+			}
+		}
+		newWindowTrackingSeeded = true;
+	}
+
+	/** 立即把键盘焦点给某 toplevel 并更新去重缓存（新窗口接管/恢复用）。 */
+	private void focusToplevelImmediately(@Nullable WLCToplevel toplevel, String reason) {
+		if(bridge == null || toplevel == null) return;
+		bridge.focusSurface(toplevel);
+		lastFocusedToplevel = toplevel;
+		lastFocusFrame = pointerFrameSeq;
+		lastFocusSendMs = System.currentTimeMillis();
+		if(dev.evvie.waylandcraft.utils.WcLogging.verbose()) {
+			WaylandCraftCommon.LOGGER.info("[takeover] focus {} ({})", getWindowName(toplevel), reason);
+		}
+	}
+
+	/**
+	 * 把 HARD_CAPTURE 的 PointerCapture 重定向到目标窗口根 surface 中心。
+	 * 目标无可用 surface 时优雅丢弃 pointerCapture（不让点击落到死 surface）。
+	 * @param createIfMissing true=当前没有 pointerCapture 也创建（显式绑定用）
+	 */
+	private boolean retargetPointerCaptureTo(@Nullable WindowDisplay display, boolean createIfMissing) {
+		if(bridge == null) return false;
+		if(pointerCapture == null && !createIfMissing) return false;
+		WLCSurface surface = null;
+		if(display != null && display.window != null && !display.isVirtualCapture()) {
+			WLCSurface root = display.window.getSurfaceTree();
+			if(root == null) root = display.window.getSurfaceTreeLast();
+			if(root != null && root.isAlive()) surface = root;
+		}
+		if(surface == null) {
+			disablePointerCapture();
+			return false;
+		}
+		double w = surface.logicalWidth();
+		if(!(w > 0)) w = surface.width();
+		double h = surface.logicalHeight();
+		if(!(h > 0)) h = surface.height();
+		double cx = w > 0 ? w / 2.0 : 0.0;
+		double cy = h > 0 ? h / 2.0 : 0.0;
+		PointerCapture pc = new PointerCapture(surface, cx, cy);
+		pc.relativeLocked = bridge.maybeLockPointer(surface);
+		pointerCapture = pc;
+		bridge.sendMotionRefocus(surface, cx, cy);
+		return true;
+	}
+
+	/** 新窗口进入绑定接管：压栈 + 立即聚焦 + HARD_CAPTURE 指针重定向。 */
+	private void pushBindTakeover(@Nullable WLCToplevel toplevel, WindowDisplay display, @Nullable WindowDisplay previousBound) {
+		if(display == null || display.window == null) return;
+		long newHandle = display.window.getHandle();
+		long prev = previousBound != null && previousBound.window != null ? previousBound.window.getHandle() : 0;
+		takeovers.push(newHandle, WindowTakeoverPolicy.Kind.BIND, prev);
+		if(toplevel != null) focusToplevelImmediately(toplevel, "new-bind-takeover");
+		if(pointerCapture != null) retargetPointerCaptureTo(display, false);
+		WaylandCraftCommon.LOGGER.info("[takeover] 新窗口 0x{} 接管键盘绑定（previous=0x{}，栈深={}）",
+			Long.toHexString(newHandle), Long.toHexString(prev), takeovers.size());
+	}
+
+	/** 无本地键盘绑定时新窗口接管核心窗口：记录旧核心 + 设为新核心。 */
+	private void pushCoreTakeover(WindowDisplay display, long previousCoreHandle) {
+		if(display == null || display.window == null) return;
+		long newHandle = display.window.getHandle();
+		takeovers.push(newHandle, WindowTakeoverPolicy.Kind.CORE, previousCoreHandle);
+		if(layoutManager != null) layoutManager.setCoreHandle(newHandle);
+		WaylandCraftCommon.LOGGER.info("[takeover] 新窗口 0x{} 接管核心窗口（previous=0x{}，栈深={}）",
+			Long.toHexString(newHandle), Long.toHexString(previousCoreHandle), takeovers.size());
+	}
+
+	/**
+	 * 恢复/释放某个接管条目（关闭/失效/Ctrl+方向键离开共用）：
+	 * BIND → 恢复上一存活绑定焦点与指针捕获（无存活回退正常 hover/最近焦点）；
+	 * CORE → 恢复上一核心句柄（无存活回 0 由布局下 tick 自动重选）。
+	 */
+	private void applyTakeoverRestore(WindowTakeoverPolicy.Entry released, long restoreHandle, String reason) {
+		if(released == null) return;
+		if(released.kind() == WindowTakeoverPolicy.Kind.BIND) {
+			if(isLocalKeyboardCaptureActive()) {
+				WindowDisplay prev = displayForHandle(restoreHandle);
+				if(prev != null && prev.window instanceof WLCToplevel prevTl && isLiveTakeoverTarget(restoreHandle)) {
+					focusToplevelImmediately(prevTl, reason + "-restore");
+					if(pointerCapture != null) retargetPointerCaptureTo(prev, false);
+					WaylandCraftCommon.LOGGER.info("[takeover] {} 释放 0x{}，绑定恢复为 0x{}（{}）",
+						reason, Long.toHexString(released.handle()), Long.toHexString(restoreHandle),
+						prev.window != null ? windowDisplayLabel(prev.window) : "?");
+				} else {
+					if(pointerCapture != null) disablePointerCapture();
+					WaylandCraftCommon.LOGGER.info("[takeover] {} 释放 0x{}，无存活前绑定（falls back to hover/recent）",
+						reason, Long.toHexString(released.handle()));
+					boolean anyFocusable = false;
+					for(WindowDisplay d : displays) {
+						if(d.window instanceof WLCToplevel) { anyFocusable = true; break; }
+					}
+					if(anyFocusable) {
+						ensureKeyboardFocus("takeover-restore");
+					} else if(bridge != null) {
+						bridge.focusSurface(null);
+					}
+				}
+			}
+		} else {
+			long prev = restoreHandle;
+			if(prev != 0 && isLiveTakeoverTarget(prev)) {
+				if(layoutManager != null) layoutManager.setCoreHandle(prev);
+				WaylandCraftCommon.LOGGER.info("[takeover] {} 释放核心 0x{}，核心恢复为 0x{}",
+					reason, Long.toHexString(released.handle()), Long.toHexString(prev));
+			} else {
+				if(layoutManager != null) layoutManager.setCoreHandle(0);
+				WaylandCraftCommon.LOGGER.info("[takeover] {} 释放核心 0x{}，无存活前核心（core=0，布局自动重选）",
+					reason, Long.toHexString(released.handle()));
+			}
+		}
+	}
+
+	/** 用户按 Ctrl+方向键让最新接管窗口"离开"：弹栈/恢复 + 解除 auto-child 跟随 + 移到布局槽位/方向偏移。 */
+	private boolean releaseTopTakeover(int dir) {
+		if(takeovers.isEmpty()) return false;
+		WindowTakeoverPolicy.ReleaseResult res = takeovers.releaseTop(this::isLiveTakeoverTarget);
+		if(res == null) return false;
+		WindowTakeoverPolicy.Entry released = res.released();
+		long releasedHandle = released.handle();
+		// 曾为 auto-child 的窗口释放后不再贴随父窗，成为普通布局/世界窗口
+		boolean wasAutoChild = autoChildHandles.remove(releasedHandle);
+		if(wasAutoChild) {
+			autoChildParents.remove(releasedHandle);
+			autoChildParentTracks.remove(releasedHandle);
+		}
+		if(released.kind() == WindowTakeoverPolicy.Kind.BIND) {
+			applyTakeoverRestore(released, res.restoreHandle(), "Ctrl+方向键");
+		} else {
+			long prev = res.restoreHandle();
+			if(prev != 0 && isLiveTakeoverTarget(prev)) {
+				if(layoutManager != null) layoutManager.setCoreHandle(prev);
+			} else if(layoutManager != null) {
+				layoutManager.setCoreHandle(0);
+			}
+			WaylandCraftCommon.LOGGER.info("[takeover] Ctrl+方向键 释放核心接管 0x{} → 核心恢复 0x{}",
+				Long.toHexString(releasedHandle), Long.toHexString(prev));
+		}
+		WindowDisplay releasedDisplay = displayForHandle(releasedHandle);
+		if(releasedDisplay != null) {
+			boolean layoutActive = layoutManager != null && layoutManager.isEnabled() && layoutManager.isInitialized();
+			if(layoutActive) {
+				// 确保即便 layoutAutoJoin=false 该窗口也进入布局（下一 tick 排到槽位）
+				if(settings == null || !settings.getLayoutAutoJoin()) layoutManager.addHandle(releasedHandle);
+			} else {
+				moveDisplayInDirection(releasedDisplay, dir);
+			}
+		}
+		return true;
+	}
+
+	/** 每帧对账：接管窗口关闭/消失/被隐藏时弹栈并恢复旧绑定/核心。 */
+	private void reconcileTakeoverWindows() {
+		if(takeovers.isEmpty()) return;
+		for(WindowTakeoverPolicy.ReleaseResult res : takeovers.reconcile(this::isLiveTakeoverTarget)) {
+			if(res.wasTop()) {
+				applyTakeoverRestore(res.released(), res.restoreHandle(), "关闭");
+			} else if(dev.evvie.waylandcraft.utils.WcLogging.verbose()) {
+				WaylandCraftCommon.LOGGER.info("[takeover] 中间接管窗口 0x{} 消失，链式修补（activeTop={}）",
+					Long.toHexString(res.released().handle()),
+					res.activeTop() != null ? "0x" + Long.toHexString(res.activeTop().handle()) : "none");
+			}
+		}
+		// HARD_CAPTURE + BIND 接管：首次创建时新窗口 surface 可能尚未就绪导致 pointerCapture
+		// 被优雅丢弃——后续 tick 在 surface 可用时补建，避免 J 模式点击一直落到 hover。
+		if(keyboardCaptureMode == KeyboardCaptureMode.HARD_CAPTURE && sharedKeyboardCapture == null && pointerCapture == null) {
+			long takeoverHandle = takeovers.topBindTakeoverHandle();
+			if(takeoverHandle != 0) {
+				WindowDisplay takeoverDisplay = displayForHandle(takeoverHandle);
+				if(takeoverDisplay != null && takeoverDisplay.isValid()) {
+					retargetPointerCaptureTo(takeoverDisplay, true);
+				}
+			}
+		}
+	}
+
+	private static String windowDisplayLabel(WLCAbstractWindow w) {
+		if(w instanceof WLCToplevel t) return getWindowName(t);
+		if(w instanceof VirtualCaptureWindow v) return v.getTitle();
+		return w != null ? w.getClass().getSimpleName() : "?";
+	}
+
+	/**
+	 * v1.6.7 任务1：新 mapped toplevel 自动建显示并按优先级摆位/接管：
+	 * a) 父窗有显示 → auto-child overlay；b) 键盘绑定存活 → 绑定窗口正面叠放并接管绑定；
+	 * c) 无绑定有核心 → 核心窗口正面叠放并接管核心；d) 否则默认摆位并接管核心。
+	 * 已在 join 时存在的句柄、隐藏窗口、模板/已显示窗口不按新窗口处理（auto-child 仍触发接管）。
+	 */
+	private void processNewMappedWindows(@Nullable Camera camera) {
+		if(bridge == null) return;
+		if(!newWindowTrackingSeeded) seedNewWindowTracking();
+		WLCToplevel[] mapped = mappedToplevelsThisTick();
+		if(mapped == null || mapped.length == 0) return;
+		for(WLCToplevel t : mapped) {
+			if(t == null) continue;
+			long handle = t.getHandle();
+			if(!WindowTakeoverPolicy.isUnseenMappedHandle(handle, seenMappedHandles)) continue;
+			seenMappedHandles.add(handle);
+			if(localHiddenHandles.contains(handle)) continue;
+			if(!isMappedSafe(t)) continue;
+
+			boolean autoChild = autoChildHandles.contains(handle);
+			WindowDisplay existing = getDisplay(t);
+			if(existing != null && !autoChild) {
+				// 模板恢复/已显示/显式 show：不是新窗口
+				continue;
+			}
+			if(autoChild) {
+				// updateAutoChildWindows 已在父窗正面摆好；绑定激活时仍要触发绑定接管
+				if(isLocalKeyboardCaptureActive()) {
+					WindowDisplay bound = boundDisplayTarget();
+					pushBindTakeover(t, existing, bound);
+				}
+				continue;
+			}
+			// 同帧新父+新子：父显示刚在 updateAutoChildWindows 后出现 → 这里补 auto-child 归类
+			if(t.parentHandle != 0 && t.parentHandle != handle) {
+				WLCToplevel parent = bridge.getToplevel(t.parentHandle);
+				WindowDisplay parentDisplay = parent != null ? getDisplay(parent) : null;
+				if(parent != null && parentDisplay != null) {
+					WindowDisplay childDisplay = createOrPlaceAutoChild(t, parent, parentDisplay);
+					if(childDisplay != null && isLocalKeyboardCaptureActive()) {
+						WindowDisplay bound = boundDisplayTarget();
+						pushBindTakeover(t, childDisplay, bound);
+					}
+					continue;
+				}
+			}
+
+			WindowDisplay display = existing != null ? existing : getOrCreateDisplay(t);
+			boolean captureActive = isLocalKeyboardCaptureActive();
+			WindowDisplay bound = captureActive ? boundDisplayTarget() : null;
+			WindowDisplay core = layoutManager != null ? findCoreDisplay() : null;
+			WindowTakeoverPolicy.PlacementKind kind = WindowTakeoverPolicy.chooseNewWindowPlacement(
+				false, bound != null, core != null);
+			if(kind == WindowTakeoverPolicy.PlacementKind.BOUND_OVERLAY && bound != null) {
+				display.rotateToYawDegrees(bound.yawDegrees());
+				display.pivot = WindowTakeoverPolicy.placeOverlayOnTarget(bound.pivot, bound.normal());
+				display.clampVertical();
+			} else if(kind == WindowTakeoverPolicy.PlacementKind.CORE_OVERLAY && core != null) {
+				display.rotateToYawDegrees(core.yawDegrees());
+				display.pivot = WindowTakeoverPolicy.placeOverlayOnTarget(core.pivot, core.normal());
+				display.clampVertical();
+			} else if(kind == WindowTakeoverPolicy.PlacementKind.DEFAULT || (bound == null && core != null && captureActive)) {
+				// captureActive 但无存活绑定：无绑定目标时沿用核心姿态/默认摆位，但仍做 BIND 接管
+				if(core != null && captureActive) {
+					display.rotateToYawDegrees(core.yawDegrees());
+					display.pivot = WindowTakeoverPolicy.placeOverlayOnTarget(core.pivot, core.normal());
+					display.clampVertical();
+				} else {
+					placeNewLocalDisplay(display, t, camera);
+				}
+			} else {
+				placeNewLocalDisplay(display, t, camera);
+			}
+
+			if(captureActive) {
+				pushBindTakeover(t, display, bound);
+			} else {
+				long previousCore = core != null && core.window != null ? core.window.getHandle() : 0;
+				pushCoreTakeover(display, previousCore);
+			}
+			if(dev.evvie.waylandcraft.utils.WcLogging.verbose()) {
+				WaylandCraftCommon.LOGGER.info("[takeover] 新窗口 \"{}\" (0x{}) 自动进入世界 kind={} bound={} core={}",
+					getWindowName(t), Long.toHexString(handle), kind,
+					bound != null ? "yes" : "no", core != null ? "yes" : "no");
+			}
+		}
+	}
+
+	/** 任务2（/wl target core）用：设为核心并清理该句柄的 CORE 接管条目。 */
+	public boolean setCoreWindowDisplay(@Nullable WindowDisplay display) {
+		if(display == null || display.window == null || layoutManager == null) return false;
+		long handle = display.window.getHandle();
+		takeovers.remove(handle, WindowTakeoverPolicy.Kind.CORE);
+		layoutManager.setCoreHandle(handle);
+		display.updateGeometry();
+		curvedCoreTickGen++;
+		// 未处于键盘捕获时同步聚焦该窗口（捕获中不打断当前绑定焦点；下帧 ensureKeyboardFocus 仍以绑定为准）
+		if(keyboardCaptureMode == KeyboardCaptureMode.NONE && sharedKeyboardCapture == null && bridge != null
+				&& display.window instanceof WLCToplevel toplevel) {
+			focusToplevelImmediately(toplevel, "target-core");
+		}
+		if(dev.evvie.waylandcraft.utils.WcLogging.verbose()) {
+			WaylandCraftCommon.LOGGER.info("[target] 核心窗口设为 0x{} ({})", Long.toHexString(handle), windowDisplayLabel(display.window));
+		}
+		return true;
+	}
+
+	/** 任务2（/wl target bind）用：把本地键盘绑定直接切到指定显示（不锁鼠标；清除 BIND 接管栈）。 */
+	public boolean bindKeyboardToDisplay(WindowDisplay display) {
+		if(display == null || display.window == null) return false;
+		if(display.isVirtualCapture() || !(display.window instanceof WLCToplevel toplevel)) return false;
+		if(bridge == null) return false;
+		// 清理 BIND 接管栈（被接管窗口成为普通窗口），核心栈保持
+		List<WindowTakeoverPolicy.Entry> removedBind = takeovers.clearKind(WindowTakeoverPolicy.Kind.BIND);
+		if(!removedBind.isEmpty() && dev.evvie.waylandcraft.utils.WcLogging.verbose()) {
+			WaylandCraftCommon.LOGGER.info("[takeover] /wl bind 清除 {} 个 BIND 接管条目", removedBind.size());
+		}
+		if(keyboardCaptureMode == KeyboardCaptureMode.NONE) {
+			KeyMapping.releaseAll();
+			keyboardCaptureMode = KeyboardCaptureMode.CAPTURE;
+			escExit.setCaptureActive(true);
+			bridge.activateKeyboard();
+			focusToplevelImmediately(toplevel, "bind-command");
+			return true;
+		}
+		// 已捕获：保持当前模式，重定向焦点与 HARD_CAPTURE 指针
+		focusToplevelImmediately(toplevel, "bind-command");
+		if(keyboardCaptureMode == KeyboardCaptureMode.HARD_CAPTURE) {
+			retargetPointerCaptureTo(display, true);
+		}
+		return true;
 	}
 
 	// give 静默失败探测：记录句柄 + 5s（100 tick）倒计时，到点背包仍无该物品 → 判探测虚高
@@ -1458,6 +1895,10 @@ public class WaylandCraft implements ClientModInitializer {
 			return;
 		}
 		minecraft.getChatListener().handleSystemMessage(Component.literal("Wayland compositor running on " + waylandSocket), false);
+		// v1.6.7 任务1：新连接开始——接管栈清空，当前已有句柄播种为“旧窗口”不触发自动接管
+		takeovers.clearAll();
+		seedNewWindowTracking();
+		autoLaunchManager.onWorldJoin();
 		// 换服立即重探能力，且不继承上一连接的运行期状态（直显覆盖/隐藏集合/回查）
 		serverModCheckCountdown = 0;
 		localDisplayOverride = false;
@@ -1520,12 +1961,17 @@ public class WaylandCraft implements ClientModInitializer {
 		autoChildHandles.clear();
 		autoChildParentTracks.clear();
 		autoChildParents.clear();
+		// v1.6.7 任务1：断线清空接管栈与新窗口跟踪（重连重新播种）
+		takeovers.clearAll();
+		seenMappedHandles.clear();
+		newWindowTrackingSeeded = false;
 		localDisplayOverride = false;
 		dev.evvie.waylandcraft.utils.ShutdownTrace.stage(12, "键盘/指针捕获已解除，hover/焦点/物品栏缓存已清");
 		// fix/app-launcher-lifecycle：断开即本会话结束——主动终止本会话 spawn 的
 		// 全部应用进程树（SIGTERM→限时→SIGKILL），从源头杜绝跨会话孤儿吞掉下次启动。
 		// 非阻塞：升级 kill 在 native 后台线程，不拖断线收尾。
 		appLifecycle.onSessionEnd();
+		autoLaunchManager.onWorldDisconnect();
 		dev.evvie.waylandcraft.utils.ShutdownTrace.stage(13, "收养应用树终止已请求（native 后台执行，SIGTERM→限时→SIGKILL）");
 	}
 	
@@ -1852,46 +2298,7 @@ public class WaylandCraft implements ClientModInitializer {
 			if(!ChildWindowPolicy.shouldAutoCreateChild(candidate)) continue;
 			WindowDisplay parentDisplay = parent != null ? getDisplay(parent) : null;
 			if(parentDisplay == null) continue; // 判定已要求 parentHasDisplay，防御性判空
-			WindowDisplay childDisplay = getOrCreateDisplay(child);
-			childDisplay.rotateToYawDegrees(parentDisplay.yawDegrees());
-			// 像素几何 → 世界方块：与 localX/localY/clampVertical 同口径（px * pixelScale * viewScale）。
-			// 曲面只弯水平方向且等距补偿，pivot/yaw/世界尺寸语义不变；不读取弧面顶点。
-			double parentW = parentDisplay.widthBlocks();
-			double parentH = parentDisplay.heightBlocks();
-			double childW = childDisplay.widthBlocks();
-			double childH = childDisplay.heightBlocks();
-			int siblingIndex = ChildWindowPolicy.nextSiblingIndex(autoChildParents.values(), child.parentHandle);
-			String configured = settings != null ? settings.getChildWindowPlacement() : ChildWindowPolicy.DEFAULT_PLACEMENT;
-			ChildWindowPolicy.Placement requested = ChildWindowPolicy.Placement.fromId(configured);
-			// 父窗当前生效曲面角（仅父窗是当前曲面核心时 >0，否则 0）：auto 在父窗
-			// 成弧时优先 above。left/right 侧向安全余量取 max(父窗当前生效角, 当前屏幕
-			// 曲面设置角)——即使父窗此刻非核心，之后 hover/捕获变弧也有 ≥ sagitta 净空。
-			double parentCurveCoreAngle = parentDisplay.curveAngle();
-			double configuredCurveAngle = settings != null ? settings.getScreenCurveAngle() : 0.0;
-			double sideMarginCurveAngle = Math.max(parentCurveCoreAngle, configuredCurveAngle);
-			ChildWindowPolicy.Placement resolved = ChildWindowPolicy.resolvePlacement(
-					requested, parentW, childW, parentCurveCoreAngle);
-			childDisplay.pivot = ChildWindowPolicy.placeChild(resolved, parentDisplay.pivot,
-					parentDisplay.normal(), parentDisplay.right(), parentDisplay.down(),
-					parentW, parentH, childW, childH, siblingIndex, sideMarginCurveAngle);
-			childDisplay.clampVertical();
-			autoChildHandles.add(handle);
-			autoChildParents.put(handle, child.parentHandle);
-			autoChildParentTracks.put(handle, new ChildWindowPolicy.ParentTrack(
-					child.parentHandle, parentDisplay.pivot, parentDisplay.yawDegrees()));
-			if(dev.evvie.waylandcraft.utils.WcLogging.verbose()) {
-				String placedLabel = switch(resolved) {
-					case OVERLAY -> "正面叠放";
-					case LEFT -> "左侧";
-					case RIGHT -> "右侧";
-					default -> "上方";
-				};
-				String modeLabel = requested != null ? requested.id() : ChildWindowPolicy.DEFAULT_PLACEMENT;
-				WaylandCraftCommon.LOGGER.info("[auto-child] 子窗口 \"{}\" (0x{}) 自动展示于父窗 \"{}\" (0x{}) 的{}（摆位设置={}，生效={}，siblingIndex={}，曲面核心角={}°，侧向余量角={}°，不发 WindowItem）",
-						getWindowName(child), Long.toHexString(handle),
-						parent != null ? getWindowName(parent) : "?", Long.toHexString(child.parentHandle),
-						placedLabel, modeLabel, resolved.id(), siblingIndex, parentCurveCoreAngle, sideMarginCurveAngle);
-			}
+			createOrPlaceAutoChild(child, parent, parentDisplay);
 		}
 		// 2) 已有 auto-child 跟随父窗刚性 delta
 		for(Long boxed : new ArrayList<Long>(autoChildHandles)) {
@@ -1925,6 +2332,54 @@ public class WaylandCraft implements ClientModInitializer {
 			autoChildParentTracks.put(handle, new ChildWindowPolicy.ParentTrack(
 					child.parentHandle, parentDisplay.pivot, parentYaw));
 		}
+	}
+
+	/** 首次识别 auto-child 的公共实现（updateAutoChildWindows 与同帧新父+新子补判共用）。 */
+	private @Nullable WindowDisplay createOrPlaceAutoChild(WLCToplevel child, @Nullable WLCToplevel parent, WindowDisplay parentDisplay) {
+		if(child == null || parentDisplay == null) return null;
+		long handle = child.getHandle();
+		if(handle == 0) return null;
+		WindowDisplay childDisplay = getOrCreateDisplay(child);
+		childDisplay.rotateToYawDegrees(parentDisplay.yawDegrees());
+		// 像素几何 → 世界方块：与 localX/localY/clampVertical 同口径（px * pixelScale * viewScale）。
+		// 曲面只弯水平方向且等距补偿，pivot/yaw/世界尺寸语义不变；不读取弧面顶点。
+		double parentW = parentDisplay.widthBlocks();
+		double parentH = parentDisplay.heightBlocks();
+		double childW = childDisplay.widthBlocks();
+		double childH = childDisplay.heightBlocks();
+		int siblingIndex = ChildWindowPolicy.nextSiblingIndex(autoChildParents.values(), child.parentHandle);
+		String configured = settings != null ? settings.getChildWindowPlacement() : ChildWindowPolicy.DEFAULT_PLACEMENT;
+		ChildWindowPolicy.Placement requested = ChildWindowPolicy.Placement.fromId(configured);
+		// 父窗当前生效曲面角（仅父窗是当前曲面核心时 >0，否则 0）：auto 在父窗
+		// 成弧时优先 above。left/right 侧向安全余量取 max(父窗当前生效角, 当前屏幕
+		// 曲面设置角)——即使父窗此刻非核心，之后 hover/捕获变弧也有 ≥ sagitta 净空。
+		double parentCurveCoreAngle = parentDisplay.curveAngle();
+		double configuredCurveAngle = settings != null ? settings.getScreenCurveAngle() : 0.0;
+		double sideMarginCurveAngle = Math.max(parentCurveCoreAngle, configuredCurveAngle);
+		ChildWindowPolicy.Placement resolved = ChildWindowPolicy.resolvePlacement(
+				requested, parentW, childW, parentCurveCoreAngle);
+		childDisplay.pivot = ChildWindowPolicy.placeChild(resolved, parentDisplay.pivot,
+				parentDisplay.normal(), parentDisplay.right(), parentDisplay.down(),
+				parentW, parentH, childW, childH, siblingIndex, sideMarginCurveAngle);
+		childDisplay.clampVertical();
+		autoChildHandles.add(handle);
+		autoChildParents.put(handle, child.parentHandle);
+		autoChildParentTracks.put(handle, new ChildWindowPolicy.ParentTrack(
+				child.parentHandle, parentDisplay.pivot, parentDisplay.yawDegrees()));
+		if(dev.evvie.waylandcraft.utils.WcLogging.verbose()) {
+			String placedLabel = switch(resolved) {
+				case OVERLAY -> "正面叠放";
+				case LEFT -> "左侧";
+				case RIGHT -> "右侧";
+				default -> "上方";
+			};
+			String modeLabel = requested != null ? requested.id() : ChildWindowPolicy.DEFAULT_PLACEMENT;
+			WaylandCraftCommon.LOGGER.info("[auto-child] 子窗口 \"{}\" (0x{}) 自动展示于父窗 \"{}\" (0x{}) 的{}（摆位设置={}，生效={}，siblingIndex={}，曲面核心角={}°，侧向余量角={}°，不发 WindowItem）",
+					getWindowName(child), Long.toHexString(handle),
+					parent != null ? getWindowName(parent) : "?", Long.toHexString(child.parentHandle),
+					placedLabel, modeLabel, resolved.id(), siblingIndex, parentCurveCoreAngle, sideMarginCurveAngle);
+		}
+		return childDisplay;
 	}
 	
 	public @Nullable WindowDisplay getDisplay(WLCAbstractWindow window) {
@@ -2268,7 +2723,8 @@ public class WaylandCraft implements ClientModInitializer {
 
 			// 只有 HARD_CAPTURE（J）hover 到窗口才锁鼠标；CAPTURE（G）是纯键盘绑定，
 			// 鼠标必须保持自由（hover 只负责选焦点窗口，不拦截视角）。
-			if(keyboardCaptureMode == KeyboardCaptureMode.HARD_CAPTURE) {
+			// v1.6.7 任务1：绑定接管激活时不得把 HARD_CAPTURE 指针重定向到 hover 窗口
+			if(keyboardCaptureMode == KeyboardCaptureMode.HARD_CAPTURE && !isBindTakeoverActive()) {
 				// 绑定中 hover 到窗口 → 立即锁定鼠标（不再要求应用申请过指针锁）
 				PointerCapture pc = new PointerCapture(surface, rel.x, rel.y);
 				pc.relativeLocked = bridge.maybeLockPointer(surface);
@@ -2279,6 +2735,7 @@ public class WaylandCraft implements ClientModInitializer {
 			// 这是绑定后键盘输入跟随窗口的关键（Rust keyboard_key 只转发给有 focus 的 surface）；
 			// 未捕获时才尊重 focusOnHover 设置。
 			if((keyboardCaptureMode != KeyboardCaptureMode.NONE || settings.getFocusOnHover())
+					&& !isBindTakeoverActive()
 					&& hoveredDisplay.target.window instanceof WLCToplevel toplevel) {
 				// B5：同一 toplevel 的连续 focusSurface 去重（与 ensureKeyboardFocus("tick")
 				// 共用 lastFocusedToplevel 缓存——绑定时两条每帧路径同帧对同一目标只发一次）。
@@ -2383,6 +2840,11 @@ public class WaylandCraft implements ClientModInitializer {
 		}
 		
 		if(pointerGrabs.isExclusiveGrabActive()) return true;
+
+		// v1.6.7 任务4：窗口右上角关闭按钮命中（普通/虚拟捕获窗；优先于窗口内容点击，
+		// press+release 配对消费，不注入应用/不落到 Minecraft）。HARD_CAPTURE 指针分支
+		// 已在更上方返回，不破坏 J 模式点击转发。
+		if(handleCloseButtonClick(button, action)) return true;
 		
 		// 共享窗口点击：转发到发送端注入真实窗口（X11 XTest；wayland 注入待接入）。
 		// 手机端 viewer-only（bridge==null）本地窗口不可交互，共享窗口是唯一交互对象。
@@ -2448,6 +2910,33 @@ public class WaylandCraft implements ClientModInitializer {
 		return false;
 	}
 	
+	/**
+	 * v1.6.7 任务4：关闭按钮点击处理。仅在 hoveredDisplay 命中其右上角关闭按钮时消费
+	 * 左键 press，并配对消费对应 release；普通窗走 xdg_toplevel.close，虚拟捕获窗停止捕获。
+	 */
+	private boolean handleCloseButtonClick(int button, int action) {
+		if(action == 0) {
+			if(closeButtonPressButton == button) {
+				closeButtonPressButton = -1;
+				return true;
+			}
+			return false;
+		}
+		if(action != 1 || button != 0) return false;
+		if(pointerCapture != null || sharedPointerCapture != null) return false;
+		DisplayHitResult hit = hoveredDisplay;
+		if(hit == null || hit.dist < 0 || hit.target == null) return false;
+		WindowDisplay target = hit.target;
+		if(!dev.evvie.waylandcraft.render.WindowCloseButton.hit(target, hit)) return false;
+		boolean closed = closeWindowDisplay(target);
+		closeButtonPressButton = button;
+		if(dev.evvie.waylandcraft.utils.WcLogging.verbose()) {
+			WaylandCraftCommon.LOGGER.info("[close-button] 命中窗口 {} 关闭按钮 → {}",
+				windowDisplayLabel(target.window), closed ? "已请求关闭/停止捕获" : "关闭失败（目标无效）");
+		}
+		return true;
+	}
+
 	private boolean canStartInteracting() {
 		LocalPlayer player = Minecraft.getInstance().player;
 		if(player == null) return false;
@@ -2733,8 +3222,13 @@ public class WaylandCraft implements ClientModInitializer {
 				default -> -1;
 			};
 			if(dir >= 0) {
-				WaylandCraftCommon.LOGGER.info("[swap] Ctrl+方向键 dir={} layoutEnabled={} layoutInit={} localDisplays={} sharedDisplays={}",
-					dir, layoutManager.isEnabled(), layoutManager.isInitialized(), displays.size(), sharedDisplays.size());
+				WaylandCraftCommon.LOGGER.info("[swap] Ctrl+方向键 dir={} layoutEnabled={} layoutInit={} localDisplays={} sharedDisplays={} takeover={}",
+					dir, layoutManager.isEnabled(), layoutManager.isInitialized(), displays.size(), sharedDisplays.size(), takeovers.size());
+				// v1.6.7 任务1：接管激活时 Ctrl+方向键让最新接管窗口“离开”（恢复旧绑定/核心），
+				// 无接管时保持既有 swapCore/moveFrontWindow 语义不变
+				if(!takeovers.isEmpty() && releaseTopTakeover(dir)) {
+					return true;
+				}
 				if(layoutManager.isEnabled() && layoutManager.isInitialized()) {
 					layoutManager.swapCore(dir);
 				} else {
@@ -3062,16 +3556,22 @@ public class WaylandCraft implements ClientModInitializer {
 		if(target == null) {
 			return;
 		}
-		
+		moveDisplayInDirection(target, dir);
+	}
+
+	/** 按玩家视角方向平移指定窗口（moveFrontWindow / 接管窗口释放共用；布局关闭时用）。 */
+	private void moveDisplayInDirection(@Nullable WindowDisplay target, int dir) {
+		if(target == null || settings == null) return;
 		double step = settings.getMoveStep();
 		if(step <= 0) step = 0.5;
-		
-		Vec3 look = new Vec3(Minecraft.getInstance().gameRenderer.getMainCamera().forwardVector());
+		Camera cam = Minecraft.getInstance().gameRenderer.getMainCamera();
+		if(cam == null) return;
+		Vec3 look = new Vec3(cam.forwardVector());
 		look = new Vec3(look.x, 0, look.z);
 		if(look.lengthSqr() < 1e-6) look = new Vec3(0, 0, 1);
 		look = look.normalize();
 		Vec3 right = look.cross(new Vec3(0, 1, 0)); // 玩家右手方向（水平）
-		
+
 		Vec3 move = switch(dir) {
 			case 0 -> new Vec3(0, step, 0);   // 上
 			case 1 -> new Vec3(0, -step, 0);  // 下
@@ -3079,7 +3579,7 @@ public class WaylandCraft implements ClientModInitializer {
 			case 3 -> right.scale(step);      // 右
 			default -> Vec3.ZERO;
 		};
-		
+
 		target.pivot = target.pivot.add(move);
 		target.clampVertical();
 	}
