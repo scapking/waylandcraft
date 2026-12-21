@@ -12,7 +12,8 @@ import dev.evvie.waylandcraft.EscExitSequence;
 import dev.evvie.waylandcraft.WaylandCraft.KeyboardCaptureMode;
 
 /**
- * v1.6.4 任务1：左下角 ESC 进度提示的纯函数单测（文本判定 + 显示区间 + 不增大）。
+ * v1.6.4 任务1 / v1.6.5：左下角 ESC 进度提示的纯函数单测
+ * （默认 n/4、自定义次数 n/N、显示区间 + 不增大提示条高度）。
  */
 class WaylandHudEscProgressTest {
 
@@ -21,6 +22,7 @@ class WaylandHudEscProgressTest {
 	void noneModeHasNoTag() {
 		assertNull(WaylandHudRenderer.captureTagText(KeyboardCaptureMode.NONE, 0));
 		assertNull(WaylandHudRenderer.captureTagText(KeyboardCaptureMode.NONE, 3));
+		assertNull(WaylandHudRenderer.captureTagText(KeyboardCaptureMode.NONE, 3, 8));
 		assertNull(WaylandHudRenderer.captureTagText(null, 3));
 	}
 
@@ -29,32 +31,57 @@ class WaylandHudEscProgressTest {
 	void idleRestoresOriginalTags() {
 		assertEquals("[键鼠捕获] ESC", WaylandHudRenderer.captureTagText(KeyboardCaptureMode.CAPTURE, 0));
 		assertEquals("[键鼠捕获] ALT+Q", WaylandHudRenderer.captureTagText(KeyboardCaptureMode.HARD_CAPTURE, 0));
-		assertEquals("[键鼠捕获] ESC", WaylandHudRenderer.captureTagText(KeyboardCaptureMode.CAPTURE, 8),
-				"8 已触发退出/越界值不显示进度，回退原文字");
+		assertEquals("[键鼠捕获] ESC", WaylandHudRenderer.captureTagText(KeyboardCaptureMode.CAPTURE, 4),
+				"4 已触发退出/越界值不显示进度，回退原文字");
 		assertEquals("[键鼠捕获] ESC", WaylandHudRenderer.captureTagText(KeyboardCaptureMode.CAPTURE, -1));
+		assertEquals("[键鼠捕获] ESC", WaylandHudRenderer.captureTagText(KeyboardCaptureMode.CAPTURE, 8, 8),
+				"自定义次数达到 N 后不显示 N/N");
 	}
 
 	@Test
-	@DisplayName("计数 1..7：两种捕获模式统一显示 [键鼠捕获] ESC n/8")
-	void progressShowsForBothCaptureModes() {
-		for(int n = 1; n <= 7; n++) {
-			String expected = "[键鼠捕获] ESC " + n + "/8";
+	@DisplayName("默认次数 4：两种捕获模式统一显示 [键鼠捕获] ESC n/4（n=1..3）")
+	void defaultFourProgressShows() {
+		assertEquals(4, EscExitSequence.DEFAULT_PRESSES);
+		for(int n = 1; n <= 3; n++) {
+			String expected = "[键鼠捕获] ESC " + n + "/4";
 			assertEquals(expected, WaylandHudRenderer.captureTagText(KeyboardCaptureMode.CAPTURE, n));
 			assertEquals(expected, WaylandHudRenderer.captureTagText(KeyboardCaptureMode.HARD_CAPTURE, n));
+			assertEquals(expected, WaylandHudRenderer.captureTagText(KeyboardCaptureMode.CAPTURE, n, 4));
 			assertTrue(WaylandHudRenderer.showsEscProgress(n));
+			assertTrue(WaylandHudRenderer.showsEscProgress(n, 4));
 		}
-		assertEquals(EscExitSequence.REQUIRED_PRESSES, 8);
 	}
 
 	@Test
-	@DisplayName("显示判定：仅 1..7 为真，0/8/负数/越界为假")
+	@DisplayName("自定义次数：total=8 → ESC n/8；total=2 → ESC 1/2；total=20 → ESC n/20")
+	void customTotalProgressShows() {
+		for(int n = 1; n <= 7; n++) {
+			assertEquals("[键鼠捕获] ESC " + n + "/8",
+					WaylandHudRenderer.captureTagText(KeyboardCaptureMode.CAPTURE, n, 8));
+			assertTrue(WaylandHudRenderer.showsEscProgress(n, 8));
+		}
+		assertEquals("[键鼠捕获] ESC 1/2", WaylandHudRenderer.captureTagText(KeyboardCaptureMode.CAPTURE, 1, 2));
+		assertEquals("[键鼠捕获] ESC 19/20", WaylandHudRenderer.captureTagText(KeyboardCaptureMode.CAPTURE, 19, 20));
+		// 越界 total clamp 到 2..20
+		assertEquals("[键鼠捕获] ESC 1/2", WaylandHudRenderer.captureTagText(KeyboardCaptureMode.CAPTURE, 1, 1));
+		assertEquals("[键鼠捕获] ESC 19/20", WaylandHudRenderer.captureTagText(KeyboardCaptureMode.CAPTURE, 19, 99));
+	}
+
+	@Test
+	@DisplayName("显示判定：仅 1..N-1 为真，0/N/负数/越界为假")
 	void showsProgressRange() {
 		assertFalse(WaylandHudRenderer.showsEscProgress(-1));
 		assertFalse(WaylandHudRenderer.showsEscProgress(0));
 		assertTrue(WaylandHudRenderer.showsEscProgress(1));
-		assertTrue(WaylandHudRenderer.showsEscProgress(7));
-		assertFalse(WaylandHudRenderer.showsEscProgress(8));
+		assertTrue(WaylandHudRenderer.showsEscProgress(3));
+		assertFalse(WaylandHudRenderer.showsEscProgress(4));
 		assertFalse(WaylandHudRenderer.showsEscProgress(99));
+
+		assertFalse(WaylandHudRenderer.showsEscProgress(-1, 8));
+		assertTrue(WaylandHudRenderer.showsEscProgress(7, 8));
+		assertFalse(WaylandHudRenderer.showsEscProgress(8, 8));
+		assertTrue(WaylandHudRenderer.showsEscProgress(1, 2));
+		assertFalse(WaylandHudRenderer.showsEscProgress(2, 2));
 	}
 
 	@Test

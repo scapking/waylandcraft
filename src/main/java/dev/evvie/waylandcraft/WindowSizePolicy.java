@@ -8,8 +8,9 @@ import org.jetbrains.annotations.Nullable;
  * <p>覆盖三件事：
  * <ol>
  *   <li><b>全局分辨率设置</b>（settings 键 {@code globalResolution}）：字符串
- *       {@code "auto"} 或 {@code "WxH"}，1..10000 逐维 clamp，非法/空值回退
- *       {@code auto}（跟随 MC 窗口，逐值保持旧行为红线）。</li>
+ *       {@code "WxH"}（v1.6.5 出厂默认 {@code "1024x648"}）或显式回退档
+ *       {@code "auto"}（跟随 MC 窗口，逐值保持旧行为红线）；1..10000 逐维 clamp，
+ *       非法/空值回退 {@code auto}。</li>
  *   <li><b>全屏首选尺寸</b>：用户显式 {@code /wl resize} 或拖拽设定的每窗尺寸
  *       （{@code WLCToplevel.preferredWidth/Height}，0=未设）。全屏优先用首选，
  *       否则跟随 output 尺寸。</li>
@@ -20,7 +21,7 @@ import org.jetbrains.annotations.Nullable;
  */
 public final class WindowSizePolicy {
 
-	/** 全局分辨率自动档：跟随 Minecraft 窗口 framebuffer 尺寸（默认/旧行为）。 */
+	/** 全局分辨率自动档：跟随 Minecraft 窗口 framebuffer 尺寸（显式回退档；出厂默认改为 1024x648）。 */
 	public static final String AUTO = "auto";
 	/** 单维下限（与 /wl resize / resolution 参数下界一致）。 */
 	public static final int MIN_DIMENSION = 1;

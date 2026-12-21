@@ -204,7 +204,7 @@ public class WaylandCraft implements ClientModInitializer {
 	
 	public KeyboardCaptureMode keyboardCaptureMode = KeyboardCaptureMode.NONE;
 	
-	/** v1.6.4 任务1：ESC 连续按 8 次退出捕获的进度/状态机（HUD 同线程读取）。 */
+	/** v1.6.4 任务1 / v1.6.5：ESC 连续按 N 次退出捕获的进度/状态机（默认 4，随 escExitPresses 同步；HUD 同线程读取）。 */
 	public final EscExitSequence escExit = new EscExitSequence();
 	
 	public PointerCapture pointerCapture = null;
@@ -929,7 +929,7 @@ public class WaylandCraft implements ClientModInitializer {
 		// v1.5.3 A3：解绑即清剪贴板基线——重新绑定后宿主内容按全新文本对待。
 		// 放在 NONE 早退之前：断线（onClientDisconnect）等未绑定状态下的调用同样生效。
 		lastHostClipboard = null;
-		// v1.6.4 任务1：序列随模式同步清零（保留第 8 次退出后的 pending release 消费标记）。
+		// v1.6.4 任务1：序列随模式同步清零（保留第 N 次退出后的 pending release 消费标记）。
 		escExit.setCaptureActive(false);
 		if(keyboardCaptureMode == KeyboardCaptureMode.NONE) return;
 		
@@ -1608,10 +1608,11 @@ public class WaylandCraft implements ClientModInitializer {
 	
 	/**
 	 * v1.6.4 任务1：每帧同步 output 尺寸。
-	 *  - settings.globalResolution = auto（默认）→ 目标 = MC 窗口 framebuffer 尺寸，
-	 *    与旧实现逐值等价（仅尺寸不一致才 resizeOutput/setOutputBounds）。
-	 *  - 显式档（WxH）→ 目标恒为全局 (gw,gh)（MC 窗口变化不影响）；同时非
-	 *    WindowManagerScreen 时 bounds 也跟随全局，使 maximize 与全屏/输出一致。
+	 *  - settings.globalResolution = auto（显式回退档）→ 目标 = MC 窗口 framebuffer
+	 *    尺寸，与旧实现逐值等价（仅尺寸不一致才 resizeOutput/setOutputBounds）。
+	 *  - 显式档（WxH，v1.6.5 出厂默认 1024x648）→ 目标恒为全局 (gw,gh)
+	 *    （MC 窗口变化不影响）；同时非 WindowManagerScreen 时 bounds 也跟随全局，
+	 *    使 maximize 与全屏/输出一致。
 	 */
 	private void updateOutputSize(boolean inWMScreen) {
 		int windowWidth = Minecraft.getInstance().getWindow().getWidth();
@@ -2458,7 +2459,7 @@ public class WaylandCraft implements ClientModInitializer {
 						return true;
 					}
 					if(keyboardCaptureMode == KeyboardCaptureMode.HARD_CAPTURE) {
-						Minecraft.getInstance().getChatListener().handleSystemMessage(Component.literal("WaylandCraft: 已在绑定模式，连续按 8 次 ESC 退出"), false);
+						Minecraft.getInstance().getChatListener().handleSystemMessage(Component.literal("WaylandCraft: 已在绑定模式，连续按 " + escExit.requiredPresses() + " 次 ESC 退出"), false);
 					}
 				}
 				return true;
@@ -2466,9 +2467,10 @@ public class WaylandCraft implements ClientModInitializer {
 			// CAPTURE（G 模式）：不拦截，继续向下走统一转发路径
 		}
 
-		// ESC（v1.6.4 任务1）：捕获中照常转发给当前窗口（VSCode 等应用继续用 ESC 取消/关菜单），
-		// 仅连续按 8 次（间隔 ≤1500ms、中间无其他键 press/repeat）才退出捕获（键盘+鼠标全部解绑）。
-		// 第 8 次触发退出后的配对 ESC release 由状态机 pending 标记消费，不漏给游戏菜单或 hover 的共享窗口。
+		// ESC（v1.6.4 任务1 / v1.6.5）：捕获中照常转发给当前窗口（VSCode 等应用继续用 ESC 取消/关菜单），
+		// 仅连续按 N 次（默认 4，可由 /wl escpress 2-20 配置；间隔 ≤1500ms、中间无其他键 press/repeat）
+		// 才退出捕获（键盘+鼠标全部解绑）。
+		// 第 N 次触发退出后的配对 ESC release 由状态机 pending 标记消费，不漏给游戏菜单或 hover 的共享窗口。
 		// 未捕获且无 pending 时 ESC 照常转发给 hover 的共享窗口或漏给游戏（打开游戏菜单，旧语义不动）。
 		if(key == GLFW.GLFW_KEY_ESCAPE) {
 			boolean captureActive = keyboardCaptureMode != KeyboardCaptureMode.NONE;
@@ -2479,15 +2481,16 @@ public class WaylandCraft implements ClientModInitializer {
 				}
 				if(escResult.exitTriggered()) {
 					if(dev.evvie.waylandcraft.utils.WcLogging.verbose()) {
+						int escTotal = escExit.requiredPresses();
 						WaylandCraftCommon.LOGGER.info("[kb] ESC 连续 {}/{} 次 → 退出键盘捕获 (action={}, shared={})",
-							EscExitSequence.REQUIRED_PRESSES, EscExitSequence.REQUIRED_PRESSES, action, sharedKeyboardCapture != null);
+							escTotal, escTotal, action, sharedKeyboardCapture != null);
 					}
 					disableKeyboardCapture();
 				}
 				else if(dev.evvie.waylandcraft.utils.WcLogging.verbose()) {
 					if(captureActive) {
 						WaylandCraftCommon.LOGGER.info("[kb] ESC 转发 action={} 进度 {}/{}",
-							action, escResult.count(), EscExitSequence.REQUIRED_PRESSES);
+							action, escResult.count(), escExit.requiredPresses());
 					}
 					else {
 						WaylandCraftCommon.LOGGER.info("[kb] 消费退出后的 ESC action={}（防泄漏到菜单/共享 hover）", action);
