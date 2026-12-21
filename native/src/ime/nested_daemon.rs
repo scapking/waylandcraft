@@ -1674,15 +1674,26 @@ mod tests {
 
     #[test]
     fn seed_writes_defaults_only_when_missing() {
-        let dir = std::env::temp_dir().join(format!(
-            "wlc-nested-seed-{}",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = fixture_root("seed-defaults-home");
+        // 宿主是否安装 fcitx5 与本测试无关：引擎源显式来自临时 fixture
+        // （pinyin.conf + host_profile=None + 空 host_data_home）。
+        let root = fixture_root("seed-defaults-roots");
+        let im = mk_engine_fixture(
+            &root,
+            &[(
+                "pinyin",
+                "[InputMethod]\nName=Pinyin\nLangCode=zh_CN\nAddon=pinyin\n",
+            )],
+        );
+        let data_home = fixture_root("seed-defaults-data");
+        let paths = SeedPaths {
+            engine_roots: vec![im],
+            host_profile: None,
+            host_data_home: data_home.clone(),
+        };
 
         // 全新目录 → 两个种子文件都写出来。
-        let notes = seed_fcitx5_home(&dir);
+        let notes = seed_fcitx5_home_v2(&dir, &paths).notes;
         assert!(notes.iter().any(|n| n.contains("已种默认 profile")), "{notes:?}");
         assert!(notes.iter().any(|n| n.contains("ActiveByDefault=True（根因修复")), "{notes:?}");
         let profile = dir.join("config/fcitx5/profile");
@@ -1693,7 +1704,7 @@ mod tests {
         // 已有用户文件 → 绝不覆盖；缺关键项如实警告。
         std::fs::write(&profile, "[User] custom").unwrap();
         std::fs::write(&config, "[Behavior]\nActiveByDefault=False\n").unwrap();
-        let notes = seed_fcitx5_home(&dir);
+        let notes = seed_fcitx5_home_v2(&dir, &paths).notes;
         assert_eq!(std::fs::read_to_string(&profile).unwrap(), "[User] custom");
         assert!(std::fs::read_to_string(&config).unwrap().contains("False"));
         assert!(
@@ -1703,14 +1714,16 @@ mod tests {
 
         // 用户自己种对了 → 静默通过（无警告）。
         std::fs::write(&config, "[Behavior]\nActiveByDefault = true\n").unwrap();
-        let notes = seed_fcitx5_home(&dir);
+        let notes = seed_fcitx5_home_v2(&dir, &paths).notes;
         assert!(!notes.iter().any(|n| n.contains("警告")), "{notes:?}");
         assert!(notes.iter().any(|n| n.contains("不动")));
 
         // 再次运行幂等：文件原样。
-        let notes = seed_fcitx5_home(&dir);
+        let notes = seed_fcitx5_home_v2(&dir, &paths).notes;
         assert!(notes.iter().any(|n| n.contains("profile 已存在")));
         let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&data_home);
     }
 
     #[test]
