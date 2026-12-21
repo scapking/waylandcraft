@@ -42,6 +42,21 @@ public final class IrisCompat {
 		return IRIS_LOADED;
 	}
 	
+	/**
+	 * v1.6.7：Iris 是否真正启用了光影包（加载 + {@code isShaderPackInUse()}）。
+	 *
+	 * <p>Iris 仅在光影包启用（ShaderRenderingPipeline 激活）时才重写自定义
+	 * RenderPipeline / shader 程序（{@code MixinCompiledShaderProgram.shouldOverrideShaders()}
+	 * 在无包时返回 false；{@code MixinRenderPipeline} 也只在
+	 * {@code Iris.isPackInUseQuick()} 时改顶点格式）。因此"已安装 Iris 但关闭
+	 * 光影"（enableShaders=false）的场景下 WaylandCraft 自定义管线可以正常工作，
+	 * 世界窗口走自定义管线才能启用最终显示分辨率 DEBAND 去色带；仅在真正启用
+	 * 光影包时回退原版 entity/GUI 管线。
+	 */
+	public static boolean shaderPackActive() {
+		return IRIS_LOADED && isShaderPackInUse();
+	}
+	
 	// ── v1.4.7 运行时探测（ShaderCompatPolicy 用）──────────────────────
 	// Iris 官方 API（net.irisshaders.iris.api.v0.IrisApi）：
 	//   isShaderPackInUse() / getCurrentShaderPackName()。

@@ -67,6 +67,39 @@ public class RenderUtils {
 			.withShaderDefine("RGSS")
 			.build();
 	
+	// v1.6.7：最终显示（世界）分辨率去色带/抖动管线（/wl deband）。
+	// 离屏 window.fsh 的 deband 在窗口纹理分辨率上完成，经 LINEAR 重采样+最终
+	// 8-bit 量化后被抹平；这里给世界窗口管线加 DEBAND 宏，由 rendertype_window.fsh
+	// 在最终屏幕像素上做低对比邻域平滑 + 屏幕像素白噪声 ±0.5 LSB 抖动。
+	// 4 个新变体使用唯一 pipeline location（避免与关闭 deband 的旧管线缓存键混淆），
+	// 宏组合与既有 RGSS 变体同款（RenderPipeline 对象身份不同 + ShaderDefines 不同 →
+	// pipeline/shader 缓存键独立，已验证 GlDevice 以 RenderPipeline 实例为 key）。
+	private static final RenderPipeline WINDOW_CUTOUT_DEBAND_PIPELINE = RenderPipeline.builder(WINDOW_PIPELINE_SNIPPET)
+			.withLocation(Identifier.fromNamespaceAndPath(WaylandCraftCommon.MOD_ID, "pipeline/window_cutout_deband"))
+			.withShaderDefine("ALPHA_CUTOUT")
+			.withShaderDefine("DEBAND")
+			.build();
+	
+	private static final RenderPipeline WINDOW_TRANSLUCENT_DEBAND_PIPELINE = RenderPipeline.builder(WINDOW_PIPELINE_SNIPPET)
+			.withLocation(Identifier.fromNamespaceAndPath(WaylandCraftCommon.MOD_ID, "pipeline/window_translucent_deband"))
+			.withShaderDefine("DEBAND")
+			.withColorTargetState(new ColorTargetState(BlendFunction.TRANSLUCENT))
+			.build();
+	
+	private static final RenderPipeline WINDOW_CUTOUT_DEBAND_ANTIALIASING_PIPELINE = RenderPipeline.builder(WINDOW_PIPELINE_SNIPPET)
+			.withLocation(Identifier.fromNamespaceAndPath(WaylandCraftCommon.MOD_ID, "pipeline/window_cutout_deband_antialias"))
+			.withShaderDefine("ALPHA_CUTOUT")
+			.withShaderDefine("DEBAND")
+			.withShaderDefine("RGSS")
+			.build();
+	
+	private static final RenderPipeline WINDOW_TRANSLUCENT_DEBAND_ANTIALIASING_PIPELINE = RenderPipeline.builder(WINDOW_PIPELINE_SNIPPET)
+			.withLocation(Identifier.fromNamespaceAndPath(WaylandCraftCommon.MOD_ID, "pipeline/window_translucent_deband_antialias"))
+			.withShaderDefine("DEBAND")
+			.withShaderDefine("RGSS")
+			.withColorTargetState(new ColorTargetState(BlendFunction.TRANSLUCENT))
+			.build();
+	
 	private static final RenderPipeline WINDOW_CUTOUT_BACKGROUND_PIPELINE = RenderPipeline.builder(WINDOW_PIPELINE_SNIPPET)
 			.withLocation(Identifier.fromNamespaceAndPath(WaylandCraftCommon.MOD_ID, "pipeline/window_cutout_background"))
 			.withShaderDefine("ALPHA_CUTOUT")
@@ -120,6 +153,54 @@ public class RenderUtils {
 			return RenderType.create("window_translucent_antialias", setup);
 		}
 	);
+	
+	// v1.6.7：最终显示分辨率 deband/dither 变体（/wl deband 开启时由
+	// selectWindowRenderType 选中；关闭时逐值回退上面 4 个旧 RenderType）。
+	public static final Function<Identifier, RenderType> WINDOW_CUTOUT_DEBAND = Util.memoize(
+		(identifier) -> {
+			RenderSetup setup = RenderSetup.builder(WINDOW_CUTOUT_DEBAND_PIPELINE)
+					.withTexture("Sampler0", identifier, WINDOW_SAMPLER)
+					.createRenderSetup();
+			return RenderType.create("window_cutout_deband", setup);
+		}
+	);
+	
+	public static final Function<Identifier, RenderType> WINDOW_TRANSLUCENT_DEBAND = Util.memoize(
+		(identifier) -> {
+			RenderSetup setup = RenderSetup.builder(WINDOW_TRANSLUCENT_DEBAND_PIPELINE)
+					.withTexture("Sampler0", identifier, WINDOW_SAMPLER)
+					.createRenderSetup();
+			return RenderType.create("window_translucent_deband", setup);
+		}
+	);
+	
+	public static final Function<Identifier, RenderType> WINDOW_CUTOUT_DEBAND_ANTIALIAS = Util.memoize(
+		(identifier) -> {
+			RenderSetup setup = RenderSetup.builder(WINDOW_CUTOUT_DEBAND_ANTIALIASING_PIPELINE)
+					.withTexture("Sampler0", identifier, WINDOW_SAMPLER)
+					.createRenderSetup();
+			return RenderType.create("window_cutout_deband_antialias", setup);
+		}
+	);
+	
+	public static final Function<Identifier, RenderType> WINDOW_TRANSLUCENT_DEBAND_ANTIALIAS = Util.memoize(
+		(identifier) -> {
+			RenderSetup setup = RenderSetup.builder(WINDOW_TRANSLUCENT_DEBAND_ANTIALIASING_PIPELINE)
+					.withTexture("Sampler0", identifier, WINDOW_SAMPLER)
+					.createRenderSetup();
+			return RenderType.create("window_translucent_deband_antialias", setup);
+		}
+	);
+	
+	/** v1.6.7：世界窗口正面 RenderType 选择（deband 开关 + RGSS 抗锯齿组合）。 */
+	private static Function<Identifier, RenderType> selectWindowRenderType(boolean cutout, boolean antialias, boolean deband) {
+		if(deband) {
+			if(antialias) return cutout ? WINDOW_CUTOUT_DEBAND_ANTIALIAS : WINDOW_TRANSLUCENT_DEBAND_ANTIALIAS;
+			return cutout ? WINDOW_CUTOUT_DEBAND : WINDOW_TRANSLUCENT_DEBAND;
+		}
+		if(antialias) return cutout ? WINDOW_CUTOUT_ANTIALIAS : WINDOW_TRANSLUCENT_ANTIALIAS;
+		return cutout ? WINDOW_CUTOUT : WINDOW_TRANSLUCENT;
+	}
 	
 	public static final Function<Identifier, RenderType> WINDOW_BACKGROUND_CUTOUT = Util.memoize(
 		(identifier) -> {
@@ -284,8 +365,11 @@ public class RenderUtils {
 			float u0, float v0, float u1, float v1) {
 		if(textureLocation == null) return;
 		
-		// Iris 光影兼容：自定义管线会被 Iris 拦截抛异常，改用原版 entity 管线
-		if(IrisCompat.isIrisLoaded()) {
+		// Iris 光影兼容：仅当光影包真正启用时 Iris 才重写自定义管线（已核对
+		// MixinCompiledShaderProgram.shouldOverrideShaders / MixinRenderPipeline：
+		// 无光影包时 Iris 不拦截）；此时改用原版 entity 管线。Iris 已加载但光影
+		// 关闭（enableShaders=false）时继续走自定义管线，保留 DEBAND 去色带能力。
+		if(IrisCompat.shaderPackActive()) {
 			Function<Identifier, RenderType> rt = cutout ? LINEAR_ENTITY_CUTOUT : LINEAR_ENTITY_TRANSLUCENT;
 			// 正面：贴图白色
 			collector.submitCustomGeometry(poseStack, rt.apply(textureLocation),
@@ -300,13 +384,10 @@ public class RenderUtils {
 			return;
 		}
 		
-		Function<Identifier, RenderType> renderType;
-		
 		// Front quad
 		// native 不可用的纯查看端（Android 手机）settings 可能为 null，退回默认（无抗锯齿）
 		boolean antialias = WaylandCraft.instance.settings != null && WaylandCraft.instance.settings.getAntialiasing();
-		if(antialias) renderType = cutout ? WINDOW_CUTOUT_ANTIALIAS : WINDOW_TRANSLUCENT_ANTIALIAS;
-		else renderType = cutout ? WINDOW_CUTOUT : WINDOW_TRANSLUCENT;
+		Function<Identifier, RenderType> renderType = selectWindowRenderType(cutout, antialias, WindowDeband.current());
 		collector.submitCustomGeometry(poseStack, renderType.apply(textureLocation), new WindowRenderInstance(tl, bl, br, tr, false, flipV, u0, v0, u1, v1));
 		
 		// Back quad — 沿法线反向退 0.01 block：
@@ -369,7 +450,7 @@ public class RenderUtils {
 		double[] segs = CURVE_STRIP_BUFFER.get();
 		int n = WindowSurfaceGeometry.quadStrip(center, normal, down, width, height, angleDeg, segs);
 
-		if(IrisCompat.isIrisLoaded()) {
+		if(IrisCompat.shaderPackActive()) {
 			Function<Identifier, RenderType> rt = cutout ? LINEAR_ENTITY_CUTOUT : LINEAR_ENTITY_TRANSLUCENT;
 			for(int i = 0; i < n; i++) {
 				int b = i * WindowSurfaceGeometry.SEG_STRIDE;
@@ -392,9 +473,7 @@ public class RenderUtils {
 
 		// 与单 quad 路径同款管线选择（settings 可能为 null 的纯查看端退回默认档）
 		boolean antialias = WaylandCraft.instance.settings != null && WaylandCraft.instance.settings.getAntialiasing();
-		Function<Identifier, RenderType> frontType = antialias
-				? (cutout ? WINDOW_CUTOUT_ANTIALIAS : WINDOW_TRANSLUCENT_ANTIALIAS)
-				: (cutout ? WINDOW_CUTOUT : WINDOW_TRANSLUCENT);
+		Function<Identifier, RenderType> frontType = selectWindowRenderType(cutout, antialias, WindowDeband.current());
 		Function<Identifier, RenderType> backType = cutout ? WINDOW_BACKGROUND_CUTOUT : WINDOW_BACKGROUND_TRANSLUCENT;
 
 		for(int i = 0; i < n; i++) {
@@ -464,7 +543,7 @@ public class RenderUtils {
 		if(n <= 0) return;
 		float du = u1 - u0;
 
-		if(IrisCompat.isIrisLoaded()) {
+		if(IrisCompat.shaderPackActive()) {
 			Function<Identifier, RenderType> rt = cutout ? LINEAR_ENTITY_CUTOUT : LINEAR_ENTITY_TRANSLUCENT;
 			for(int i = 0; i < n; i++) {
 				int b = i * WindowSurfaceGeometry.SEG_STRIDE;
@@ -486,9 +565,7 @@ public class RenderUtils {
 		}
 
 		boolean antialias = WaylandCraft.instance.settings != null && WaylandCraft.instance.settings.getAntialiasing();
-		Function<Identifier, RenderType> frontType = antialias
-				? (cutout ? WINDOW_CUTOUT_ANTIALIAS : WINDOW_TRANSLUCENT_ANTIALIAS)
-				: (cutout ? WINDOW_CUTOUT : WINDOW_TRANSLUCENT);
+		Function<Identifier, RenderType> frontType = selectWindowRenderType(cutout, antialias, WindowDeband.current());
 		Function<Identifier, RenderType> backType = cutout ? WINDOW_BACKGROUND_CUTOUT : WINDOW_BACKGROUND_TRANSLUCENT;
 
 		for(int i = 0; i < n; i++) {
@@ -538,7 +615,7 @@ public class RenderUtils {
 		int n = WindowSurfaceGeometry.stripWindow(windowArc, u0, u1, v0, v1, lift, segs);
 		if(n <= 0) return; // 退化参数窗口：不提交（调用方保证正常候选 rect 下 u1>u0）
 
-		if(IrisCompat.isIrisLoaded()) {
+		if(IrisCompat.shaderPackActive()) {
 			Function<Identifier, RenderType> rt = cutout ? LINEAR_ENTITY_CUTOUT : LINEAR_ENTITY_TRANSLUCENT;
 			for(int i = 0; i < n; i++) {
 				int b = i * WindowSurfaceGeometry.SEG_STRIDE;
@@ -559,9 +636,7 @@ public class RenderUtils {
 		}
 
 		boolean antialias = WaylandCraft.instance.settings != null && WaylandCraft.instance.settings.getAntialiasing();
-		Function<Identifier, RenderType> frontType = antialias
-				? (cutout ? WINDOW_CUTOUT_ANTIALIAS : WINDOW_TRANSLUCENT_ANTIALIAS)
-				: (cutout ? WINDOW_CUTOUT : WINDOW_TRANSLUCENT);
+		Function<Identifier, RenderType> frontType = selectWindowRenderType(cutout, antialias, WindowDeband.current());
 		Function<Identifier, RenderType> backType = cutout ? WINDOW_BACKGROUND_CUTOUT : WINDOW_BACKGROUND_TRANSLUCENT;
 
 		for(int i = 0; i < n; i++) {
@@ -632,8 +707,9 @@ public class RenderUtils {
 	 */
 	public static void renderTexture2D(GuiGraphicsExtractor context, Identifier textureLocation, int x, int y, int w, int h, boolean flipV) {
 		if(textureLocation == null) return;
-		// Iris 兼容：2D GUI 渲染改用原版 GUI_TEXTURED 管线（Iris 认识）
-		RenderPipeline pipeline = IrisCompat.isIrisLoaded() ? RenderPipelines.GUI_TEXTURED : WINDOW_BLIT;
+		// Iris 兼容：光影包真正启用时 2D GUI 改用原版 GUI_TEXTURED 管线（Iris 认识）；
+		// Iris 仅加载但未启用光影包时不重写自定义管线，继续用 WINDOW_BLIT。
+		RenderPipeline pipeline = IrisCompat.shaderPackActive() ? RenderPipelines.GUI_TEXTURED : WINDOW_BLIT;
 		if(!flipV) {
 			((IGuiGraphicsExtractor) context).invokeInnerBlit(pipeline, textureLocation, x, x + w, y, y + h, 0.0f, 1.0f, 0.0f, 1.0f, -1);
 		}
