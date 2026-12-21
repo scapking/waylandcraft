@@ -327,11 +327,41 @@ public class WaylandCraftCommand {
 						.executes(WaylandCraftCommand::setEscExitPresses)
 					)
 				)
-				// v1.6.7 任务3：游戏启动自动拉起应用（-Dwaylandcraft.autolaunch=...）；无参看配置/解析
+				// v1.6.7/v1.6.8：进入世界自动创建窗口的应用列表（持久化 settings.json，/wl 命令管理，不再用 JVM -D）
 				.then(ClientCommands.literal("autolaunch")
 					.executes(WaylandCraftCommand::showAutoLaunch)
+					.then(ClientCommands.literal("list")
+						.executes(WaylandCraftCommand::showAutoLaunch)
+					)
 					.then(ClientCommands.literal("run")
 						.executes(WaylandCraftCommand::runAutoLaunch)
+					)
+					.then(ClientCommands.literal("off")
+						.executes(WaylandCraftCommand::disableAutoLaunch)
+					)
+					.then(ClientCommands.literal("on")
+						.executes(WaylandCraftCommand::enableAutoLaunch)
+					)
+					.then(ClientCommands.literal("clear")
+						.executes(WaylandCraftCommand::clearAutoLaunch)
+					)
+					.then(ClientCommands.literal("set")
+						.then(ClientCommands.argument("apps", StringArgumentType.greedyString())
+							.executes(WaylandCraftCommand::setAutoLaunch)
+						)
+					)
+					.then(ClientCommands.literal("add")
+						.then(ClientCommands.argument("apps", StringArgumentType.greedyString())
+							.executes(WaylandCraftCommand::addAutoLaunch)
+						)
+					)
+					.then(ClientCommands.literal("remove")
+						.then(ClientCommands.argument("apps", StringArgumentType.greedyString())
+							.executes(WaylandCraftCommand::removeAutoLaunch)
+						)
+					)
+					.then(ClientCommands.argument("apps", StringArgumentType.greedyString())
+						.executes(WaylandCraftCommand::setAutoLaunch)
 					)
 				)
 				.then(ClientCommands.literal("share")
@@ -705,7 +735,7 @@ public class WaylandCraftCommand {
 			"§e画面§7  resize <窗> <宽> <高> · resolution [auto|<宽> <高>]（默认 1024x648）· screen [flat|curve [角度]]",
 			"§e画面§7  brightness [0.2-3.0] · childlayout [above|left|right|auto] · deband on|off",
 			"§e输入§7  launch <应用> · capture [stop] · ime info",
-			"§e目标§7  target <窗> bind|core · bind <窗> · core <窗> · autolaunch [run]",
+			"§e目标§7  target <窗> bind|core · bind <窗> · core <窗> · autolaunch [列表|on|off|add|remove|run]",
 			"§e共享§7  share start|stop <窗|all> · share info <窗> · share grant <窗> <玩家> [权限] [时长]",
 			"§e布局§7  layout on|off|status|cube|sphere|init · template save|apply|list",
 			"§e其他§7  status · settings list|set · escpress [2-20] · help all",
@@ -723,7 +753,7 @@ public class WaylandCraftCommand {
 			" §e/wl list apps§7     — 列出可启动应用§r",
 			" §e/wl list desktop§7  — 列出可捕获的桌面窗口§r",
 			" §e/wl launch <app>§7  — 启动应用§r",
-			" §e/wl autolaunch [run]§7 — 进入世界后按 §e-Dwaylandcraft.autolaunch=chrome,zcode,visual_studio_code,terminal§7 自动依次启动应用（无参看配置/解析；run 立即重跑；每进程自动一次）§r",
+			" §e/wl autolaunch [列表|set/add/remove/clear|on|off|run]§7 — 管理进入世界后自动创建窗口的应用列表（持久化 settings.json 的 autoLaunchApps/autoLaunchEnabled，默认 chrome,zcode,visual_studio_code,terminal 开启；如 §e/wl autolaunch zcode§7 设列表、§e/wl autolaunch add chrome terminal§7 追加、§e/wl autolaunch remove zcode§7 移除、off/on 开关、run 立即试跑）§r",
 			" §e/wl target <窗> bind|core§7 — 把窗口设为键盘/鼠标绑定（bind，G/CAPTURE 不锁鼠标；HARD_CAPTURE 重定向指针）或核心窗口（core）；<窗> 支持句柄/别名/hovered/core/bound；别名 §e/wl bind <窗>§7 / §e/wl core <窗>§r",
 			" §e/wl give <handle>§7 — 把窗口变为物品放入背包§r",
 			" §e/wl take <handle>§7 — 从背包收回窗口物品§r",
@@ -1721,6 +1751,8 @@ public class WaylandCraftCommand {
 		source.sendFeedback(Component.literal(" §eglobalResolution§7 = §e" + wlc.settings.getGlobalResolution() + "§r  §8(string auto|WxH 1–10000, 默认 1024x648；全局分辨率：auto=跟随 MC 窗口；显式档作为新窗口默认尺寸，并立即应用到未单独 resize 的既有窗口；/wl resolution [auto|<宽> <高>]；/wl resize 单窗尺寸不受它限制)§r"));
 		source.sendFeedback(Component.literal(" §echildWindowPlacement§7 = §e" + wlc.settings.getChildWindowPlacement() + "§r  §8(string overlay|above|left|right|auto, 子窗口新开摆位：overlay=居中叠在父窗正面(默认，A 躺在 B 上面)；above=父窗正上方；left/right=左/右侧同高(含曲面矢高余量)；auto=子宽≥父宽×0.6 取右否则上(父窗曲面核心优先上，启发式)；仅新子窗生效，/wl childlayout [overlay|above|left|right|auto])§r"));
 		source.sendFeedback(Component.literal(" §eescExitPresses§7 = §e" + wlc.settings.getEscExitPresses() + "§r  §8(int 2–20, 默认 4；连续按 ESC 退出键盘捕获的次数；/wl escpress [2-20] 立即生效并持久化；捕获中修改会重置进度；/wl settings set escExitPresses <n> 同键)§r"));
+		source.sendFeedback(Component.literal(" §eautoLaunchEnabled§7 = §e" + wlc.settings.getAutoLaunchEnabled() + "§r  §8(bool, 默认 true；进入世界自动创建窗口总开关；/wl autolaunch off|on)§r"));
+		source.sendFeedback(Component.literal(" §eautoLaunchApps§7 = §e" + (wlc.settings.getAutoLaunchApps().isEmpty() ? "空" : wlc.settings.getAutoLaunchApps()) + "§r  §8(string 逗号分隔 token, 默认 chrome,zcode,visual_studio_code,terminal；/wl autolaunch [set|add|remove|clear] ...)§r"));
 		// v0.14 嵌套输入法守护进程
 		source.sendFeedback(Component.literal(" §eimeNested§7 = §e" + wlc.settingsManager.getStringSetting(WaylandCraftSettings.IME_NESTED) + "§r  §8(auto|on|off, 嵌套 WAYLAND_DISPLAY 上拉起独立 fcitx5/ibus；/wl ime nested status 看裁决)§r"));
 		source.sendFeedback(Component.literal(" §eshaderCompat§7 = §e" + wlc.settingsManager.getStringSetting(WaylandCraftSettings.SHADER_COMPAT) + "§r  §8(auto|off, 光影激活时窗口纹理预补偿抗发灰压暗；当前光影: " + (dev.evvie.waylandcraft.render.IrisCompat.shaderPackName() != null ? dev.evvie.waylandcraft.render.IrisCompat.shaderPackName() : "无") + ")§r"));
@@ -1909,6 +1941,26 @@ public class WaylandCraftCommand {
 							+ (clamped != raw ? "  §8(已 clamp 到 2–20)§r" : "  §8(立即生效，已持久化)§r")));
 					return 1;
 				}
+				// v1.6.8：进入世界自动创建窗口列表/开关（与 /wl autolaunch 同一持久化入口）
+				case "autoLaunchApps", "autoLaunchEnabled" -> {
+					if("autoLaunchEnabled".equals(key)) {
+						boolean b;
+						if(value.equalsIgnoreCase("true") || value.equalsIgnoreCase("on")) b = true;
+						else if(value.equalsIgnoreCase("false") || value.equalsIgnoreCase("off")) b = false;
+						else {
+							source.sendError(Component.literal("§c✘ autoLaunchEnabled 只能是 true|false（当前: " + value + "）§r"));
+							return 0;
+						}
+						wlc.settingsManager.setBooleanSetting(WaylandCraftSettings.AUTO_LAUNCH_ENABLED, b);
+						source.sendFeedback(Component.literal("§a✔ §eautoLaunchEnabled§r = §e" + b + "§r  §8(已持久化；/wl autolaunch 查看列表)§r"));
+					} else {
+						String encoded = dev.evvie.waylandcraft.applaunch.AutoLaunchResolver.normalizeSetting(value);
+						wlc.settingsManager.setStringSetting(WaylandCraftSettings.AUTO_LAUNCH_APPS, encoded);
+						source.sendFeedback(Component.literal("§a✔ §eautoLaunchApps§r = §e"
+								+ (encoded.isEmpty() ? "空" : encoded) + "§r  §8(已持久化；/wl autolaunch 查看解析结果)§r"));
+					}
+					return 1;
+				}
 				// v1.6.4 任务1：全局分辨率（与 /wl resolution 同一持久化入口）
 				case "globalResolution" -> {
 					String raw = value == null ? "" : value.trim();
@@ -2040,7 +2092,7 @@ public class WaylandCraftCommand {
 				}
 				default -> {
 					source.sendError(Component.literal("§c✘ Unknown setting: §f" + key + "§r"));
-					source.sendFeedback(Component.literal(" §7Available: pixelsPerBlock, windowAntialiasing, focusOnHover, hideCursor, layoutEnabled, layoutAutoJoin, layoutRadius, layoutSpacing, layoutStackSpacing, moveStep, windowBrightness, globalResolution, childWindowPlacement, windowDeband, escExitPresses§r"));
+					source.sendFeedback(Component.literal(" §7Available: pixelsPerBlock, windowAntialiasing, focusOnHover, hideCursor, layoutEnabled, layoutAutoJoin, layoutRadius, layoutSpacing, layoutStackSpacing, moveStep, windowBrightness, globalResolution, childWindowPlacement, windowDeband, escExitPresses, autoLaunchApps, autoLaunchEnabled§r"));
 					return 0;
 				}
 			}
@@ -3458,7 +3510,7 @@ public class WaylandCraftCommand {
 		return 1;
 	}
 
-	// ═══ v1.6.7 任务3：/wl autolaunch [run] ═══
+	// ═══ v1.6.7/v1.6.8：/wl autolaunch 自动创建窗口列表管理 ═══
 
 	private static int showAutoLaunch(CommandContext<FabricClientCommandSource> context) {
 		FabricClientCommandSource source = context.getSource();
@@ -3490,11 +3542,120 @@ public class WaylandCraftCommand {
 			return 0;
 		}
 		if(count == 0) {
-			source.sendFeedback(Component.literal("§e[auto-launch] 没有可启动的配置应用（用 /wl autolaunch 查看配置与解析）§r"));
+			source.sendFeedback(Component.literal("§e[auto-launch] 列表为空或应用均未找到（用 /wl autolaunch 查看列表与解析）§r"));
 			return 0;
 		}
 		source.sendFeedback(Component.literal("§e[auto-launch] 已开始依次启动 §f" + count + " §e个应用（约 1.2s 间隔）§r"));
 		return 1;
+	}
+
+	/** /wl autolaunch <应用...>（或 set <应用...>）：替换列表并开启自动启动。 */
+	private static int setAutoLaunch(CommandContext<FabricClientCommandSource> context) {
+		FabricClientCommandSource source = context.getSource();
+		WaylandCraft wlc = WaylandCraft.instance;
+		if(wlc == null || wlc.settingsManager == null || wlc.settings == null) {
+			source.sendError(Component.literal("§c✘ Settings not initialized§r"));
+			return 0;
+		}
+		String input = StringArgumentType.getString(context, "apps");
+		String encoded = dev.evvie.waylandcraft.applaunch.AutoLaunchResolver.normalizeSetting(input);
+		wlc.settingsManager.setStringSetting(WaylandCraftSettings.AUTO_LAUNCH_APPS, encoded);
+		wlc.settingsManager.setBooleanSetting(WaylandCraftSettings.AUTO_LAUNCH_ENABLED, true);
+		sendAutoLaunchListFeedback(source, wlc, "§a✔ 自动创建窗口列表已设置并开启");
+		return 1;
+	}
+
+	/** /wl autolaunch add <应用...>：追加 token（去重、上限 16）并开启。 */
+	private static int addAutoLaunch(CommandContext<FabricClientCommandSource> context) {
+		FabricClientCommandSource source = context.getSource();
+		WaylandCraft wlc = WaylandCraft.instance;
+		if(wlc == null || wlc.settingsManager == null || wlc.settings == null) {
+			source.sendError(Component.literal("§c✘ Settings not initialized§r"));
+			return 0;
+		}
+		String additions = StringArgumentType.getString(context, "apps");
+		String merged = dev.evvie.waylandcraft.applaunch.AutoLaunchResolver.addTokens(
+				wlc.settings.getAutoLaunchApps(), additions);
+		wlc.settingsManager.setStringSetting(WaylandCraftSettings.AUTO_LAUNCH_APPS, merged);
+		wlc.settingsManager.setBooleanSetting(WaylandCraftSettings.AUTO_LAUNCH_ENABLED, true);
+		sendAutoLaunchListFeedback(source, wlc, "§a✔ 已追加到自动创建窗口列表并开启");
+		return 1;
+	}
+
+	/** /wl autolaunch remove <应用...>：移除 token（保留开关状态）。 */
+	private static int removeAutoLaunch(CommandContext<FabricClientCommandSource> context) {
+		FabricClientCommandSource source = context.getSource();
+		WaylandCraft wlc = WaylandCraft.instance;
+		if(wlc == null || wlc.settingsManager == null || wlc.settings == null) {
+			source.sendError(Component.literal("§c✘ Settings not initialized§r"));
+			return 0;
+		}
+		String removals = StringArgumentType.getString(context, "apps");
+		String remaining = dev.evvie.waylandcraft.applaunch.AutoLaunchResolver.removeTokens(
+				wlc.settings.getAutoLaunchApps(), removals);
+		wlc.settingsManager.setStringSetting(WaylandCraftSettings.AUTO_LAUNCH_APPS, remaining);
+		sendAutoLaunchListFeedback(source, wlc, "§a✔ 已从自动创建窗口列表移除");
+		return 1;
+	}
+
+	/** /wl autolaunch clear：清空列表（开关保持不变）。 */
+	private static int clearAutoLaunch(CommandContext<FabricClientCommandSource> context) {
+		FabricClientCommandSource source = context.getSource();
+		WaylandCraft wlc = WaylandCraft.instance;
+		if(wlc == null || wlc.settingsManager == null || wlc.settings == null) {
+			source.sendError(Component.literal("§c✘ Settings not initialized§r"));
+			return 0;
+		}
+		wlc.settingsManager.setStringSetting(WaylandCraftSettings.AUTO_LAUNCH_APPS, "");
+		sendAutoLaunchListFeedback(source, wlc, "§a✔ 自动创建窗口列表已清空");
+		return 1;
+	}
+
+	/** /wl autolaunch off：关闭进入世界自动创建窗口（保留列表）。 */
+	private static int disableAutoLaunch(CommandContext<FabricClientCommandSource> context) {
+		FabricClientCommandSource source = context.getSource();
+		WaylandCraft wlc = WaylandCraft.instance;
+		if(wlc == null || wlc.settingsManager == null || wlc.settings == null) {
+			source.sendError(Component.literal("§c✘ Settings not initialized§r"));
+			return 0;
+		}
+		wlc.settingsManager.setBooleanSetting(WaylandCraftSettings.AUTO_LAUNCH_ENABLED, false);
+		source.sendFeedback(Component.literal("§a✔ 已关闭进入世界自动创建窗口§r §7(列表保留: §e"
+				+ (wlc.settings.getAutoLaunchApps().isEmpty() ? "空" : wlc.settings.getAutoLaunchApps())
+				+ "§7；/wl autolaunch on 重新开启)§r"));
+		return 1;
+	}
+
+	/** /wl autolaunch on：开启进入世界自动创建窗口（按当前列表）。 */
+	private static int enableAutoLaunch(CommandContext<FabricClientCommandSource> context) {
+		FabricClientCommandSource source = context.getSource();
+		WaylandCraft wlc = WaylandCraft.instance;
+		if(wlc == null || wlc.settingsManager == null || wlc.settings == null) {
+			source.sendError(Component.literal("§c✘ Settings not initialized§r"));
+			return 0;
+		}
+		wlc.settingsManager.setBooleanSetting(WaylandCraftSettings.AUTO_LAUNCH_ENABLED, true);
+		sendAutoLaunchListFeedback(source, wlc, "§a✔ 已开启进入世界自动创建窗口");
+		return 1;
+	}
+
+	private static void sendAutoLaunchListFeedback(FabricClientCommandSource source, WaylandCraft wlc, String prefix) {
+		String list = wlc.settings.getAutoLaunchApps();
+		source.sendFeedback(Component.literal(prefix + "§r  §7列表: §f"
+				+ (list.isEmpty() ? "空" : list)
+				+ "§7  §8(持久化 settings.json；进入世界约 2.5s 后依次创建；/wl autolaunch run 立即测试；off 关闭)§r"));
+		// 若桌面条目已加载，顺带提示当前无法解析的 token
+		if(wlc.xdgManager != null && wlc.xdgManager.isLoadComplete() && !list.isEmpty()) {
+			List<String> missing = new ArrayList<>();
+			for(String token : dev.evvie.waylandcraft.applaunch.AutoLaunchResolver.parseTokens(list)) {
+				if(dev.evvie.waylandcraft.applaunch.AutoLaunchResolver.resolveToken(token, wlc.xdgManager.entries()) == null) {
+					missing.add(token);
+				}
+			}
+			if(!missing.isEmpty()) {
+				source.sendFeedback(Component.literal(" §e⚠ 尚未找到的条目（启动时跳过）: §f" + String.join(", ", missing) + "§r"));
+			}
+		}
 	}
 
 	private static int shareWindow(CommandContext<FabricClientCommandSource> context) {

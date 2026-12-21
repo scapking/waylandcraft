@@ -1901,7 +1901,7 @@ public class WaylandCraft implements ClientModInitializer {
 		// v1.6.7 任务1：新连接开始——接管栈清空，当前已有句柄播种为“旧窗口”不触发自动接管
 		takeovers.clearAll();
 		seedNewWindowTracking();
-		autoLaunchManager.onWorldJoin();
+		autoLaunchManager.onWorldJoin(this);
 		// 换服立即重探能力，且不继承上一连接的运行期状态（直显覆盖/隐藏集合/回查）
 		serverModCheckCountdown = 0;
 		localDisplayOverride = false;

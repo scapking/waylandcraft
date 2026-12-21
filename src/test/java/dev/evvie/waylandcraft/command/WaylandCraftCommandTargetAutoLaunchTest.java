@@ -82,13 +82,27 @@ class WaylandCraftCommandTargetAutoLaunchTest {
 	}
 
 	@Test
-	@DisplayName("autolaunch 合法/非法形态 + 既有命令无冲突")
+	@DisplayName("autolaunch 命令树：列表管理/开关/增删/试跑 + 裸参数设置列表")
 	void autolaunchTree() {
 		assertTrue(executable("wl autolaunch"));
+		assertTrue(executable("wl autolaunch list"));
 		assertTrue(executable("wl autolaunch run"));
-		assertFalse(executable("wl autolaunch bogus"));
+		assertTrue(executable("wl autolaunch off"));
+		assertTrue(executable("wl autolaunch on"));
+		assertTrue(executable("wl autolaunch clear"));
+		assertTrue(executable("wl autolaunch set chrome zcode visual_studio_code terminal"));
+		assertTrue(executable("wl autolaunch add chrome"));
+		assertTrue(executable("wl autolaunch remove zcode"));
+		// v1.6.8：裸参数直接设置列表（用户要求的 /wl autolaunch zcode 形态）
+		assertTrue(executable("wl autolaunch zcode"));
+		assertTrue(executable("wl autolaunch chrome zcode visual_studio_code terminal"));
+		assertTrue(executable("wl autolaunch vs*"));
+		// 缺参/多余参数拒收
+		assertFalse(executable("wl autolaunch set"));
+		assertFalse(executable("wl autolaunch add"));
+		assertFalse(executable("wl autolaunch remove"));
 		assertFalse(executable("wl autolaunch run extra"));
-		assertFalse(executable("wl autolaunch run run"));
+		assertFalse(executable("wl autolaunch off extra"));
 		assertTrue(executable("wl help"));
 		assertTrue(executable("wl help all"));
 		assertTrue(executable("wl launch chromium"));
@@ -108,7 +122,8 @@ class WaylandCraftCommandTargetAutoLaunchTest {
 		assertTrue(full.contains("/wl target <窗> bind|core"));
 		assertTrue(full.contains("/wl bind <窗>"));
 		assertTrue(full.contains("/wl core <窗>"));
-		assertTrue(full.contains("/wl autolaunch [run]"));
+		assertTrue(full.contains("/wl autolaunch [列表"));
+		assertFalse(full.contains("-Dwaylandcraft.autolaunch"));
 		assertTrue(full.contains("右上角 X"));
 	}
 }

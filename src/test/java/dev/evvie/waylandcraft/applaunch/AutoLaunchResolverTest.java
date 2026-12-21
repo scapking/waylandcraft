@@ -64,32 +64,36 @@ class AutoLaunchResolverTest {
 	}
 
 	@Test
-	@DisplayName("配置源优先级：系统属性 > 环境变量 > 客户端参数；空白跳过；none 非空可覆盖")
-	void rawSourcePriority() {
-		assertEquals("-Dval", AutoLaunchResolver.selectRawSource("-Dval", "env", "arg"));
-		assertEquals("env", AutoLaunchResolver.selectRawSource(null, "env", "arg"));
-		assertEquals("env", AutoLaunchResolver.selectRawSource("   ", "env", "arg"));
-		assertEquals("arg", AutoLaunchResolver.selectRawSource(null, "", "arg"));
-		assertEquals("arg", AutoLaunchResolver.selectRawSource(null, null, " arg "));
-		assertNull(AutoLaunchResolver.selectRawSource(null, null, null));
-		assertNull(AutoLaunchResolver.selectRawSource("", " \t", null));
-		// none 为有效非空配置：覆盖低层并解析为空列表（禁用自动启动）
-		String raw = AutoLaunchResolver.selectRawSource("none", "chrome", null);
-		assertEquals("none", raw);
-		assertTrue(AutoLaunchResolver.parseTokens(raw).isEmpty());
-	}
-
-	@Test
-	@DisplayName("客户端参数发现：--waylandcraft-autolaunch=<list>（数组/sun.java.command）")
-	void clientArgDiscovery() {
-		assertEquals("chrome,zcode",
-				AutoLaunchResolver.extractClientArg(new String[]{"--gameDir", "/tmp/x", "--waylandcraft-autolaunch=chrome,zcode"}));
-		assertEquals("terminal",
-				AutoLaunchResolver.extractClientArgFromCommandLine("net.fabricmc.Main --waylandcraft-autolaunch=terminal --x"));
-		assertNull(AutoLaunchResolver.extractClientArg(new String[]{"--other"}));
-		assertNull(AutoLaunchResolver.extractClientArg(new String[]{"--waylandcraft-autolaunch="}));
-		assertNull(AutoLaunchResolver.extractClientArg(null));
-		assertNull(AutoLaunchResolver.extractClientArgFromCommandLine(null));
+	@DisplayName("settings.autoLaunchApps 列表：规范化/开关语义/add/remove 纯函数")
+	void settingsListHelpers() {
+		// 默认列表就是用户要的四个（chrome/zcode/visual_studio_code/terminal）
+		String defaults = "chrome,zcode,visual_studio_code,terminal";
+		assertEquals(defaults, AutoLaunchResolver.normalizeSetting(" Chrome, ZCODE ; visual_studio_code  terminal "));
+		// 开关关闭 → 生效 token 为空；开启 → 按列表解析
+		assertTrue(AutoLaunchResolver.configuredTokens(defaults, false).isEmpty());
+		assertEquals(List.of("chrome", "zcode", "visual_studio_code", "terminal"),
+				AutoLaunchResolver.configuredTokens(defaults, true));
+		// add：保留原顺序、去重、忽略 none/off、上限 16
+		assertEquals("chrome,zcode,terminal",
+				AutoLaunchResolver.addTokens("chrome,zcode", "ZCODE terminal none"));
+		StringBuilder sb = new StringBuilder();
+		for(int i = 0; i < 20; i++) {
+			if(i > 0) sb.append(',');
+			sb.append("app").append(i);
+		}
+		assertEquals(16, AutoLaunchResolver.parseTokens(AutoLaunchResolver.addTokens("", sb.toString())).size());
+		// remove：精确 token 匹配（大小写不敏感）、保留顺序
+		assertEquals("chrome,terminal",
+				AutoLaunchResolver.removeTokens("chrome,zcode,visual_studio_code,terminal", "ZCODE visual_studio_code"));
+		assertEquals("chrome,zcode", AutoLaunchResolver.removeTokens("chrome,zcode", "not_there"));
+		assertEquals("", AutoLaunchResolver.removeTokens("chrome", "chrome"));
+		// encode：小写/去重/忽略 none/off/空
+		assertEquals("chrome,zcode", AutoLaunchResolver.encodeTokens(List.of("Chrome", " ZCODE ", "chrome", "off", "")));
+		assertEquals("", AutoLaunchResolver.encodeTokens(null));
+		// 规范化/清空
+		assertEquals("", AutoLaunchResolver.normalizeSetting("none, off"));
+		assertEquals("", AutoLaunchResolver.normalizeSetting(null));
+		assertEquals("terminal", AutoLaunchResolver.normalizeSetting("  TERMINAL  "));
 	}
 
 	@Test

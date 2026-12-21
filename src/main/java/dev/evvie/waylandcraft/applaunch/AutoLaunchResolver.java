@@ -4,7 +4,6 @@ import java.util.ArrayList;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
-import java.util.Optional;
 import java.util.regex.Pattern;
 
 import org.jetbrains.annotations.Nullable;
@@ -12,10 +11,11 @@ import org.jetbrains.annotations.Nullable;
 import dev.evvie.waylandcraft.desktop.DesktopEntry;
 
 /**
- * v1.6.7 任务3：游戏启动自动拉起应用——配置解析 + 桌面条目解析纯函数（可单测）。
+ * v1.6.7/v1.6.8：游戏启动自动拉起应用——配置列表解析 + 桌面条目解析纯函数（可单测）。
  *
- * <p>配置源优先级：JVM 系统属性 {@code waylandcraft.autolaunch} > 环境变量
- * {@code WAYLANDCRAFT_AUTOLAUNCH} > 客户端参数 {@code --waylandcraft-autolaunch=<list>}。
+ * <p>配置由游戏内 {@code /wl autolaunch ...} 命令维护，持久化在 settings.json 的
+ * {@code autoLaunchApps}（逗号分隔 token 串）与 {@code autoLaunchEnabled}（开关），
+ * 不再依赖 JVM 系统属性/环境变量/启动参数。
  * 列表按逗号/空格/分号分隔，trim、去重、上限 16 项，忽略空项与 {@code none}/{@code off}。
  *
  * <p>解析规则（针对本机实际桌面条目）：
@@ -31,9 +31,6 @@ import dev.evvie.waylandcraft.desktop.DesktopEntry;
  */
 public final class AutoLaunchResolver {
 
-	public static final String PROPERTY = "waylandcraft.autolaunch";
-	public static final String ENV = "WAYLANDCRAFT_AUTOLAUNCH";
-	public static final String ARG_PREFIX = "--waylandcraft-autolaunch=";
 	public static final int MAX_TOKENS = 16;
 
 	/** 单 token 解析结果（entry=null 表示未找到）。 */
@@ -41,20 +38,7 @@ public final class AutoLaunchResolver {
 
 	private AutoLaunchResolver() {}
 
-	// ═══ 配置来源 / token 解析 ═══
-
-	/**
-	 * 纯函数：按优先级选原始配置串（非空系统属性 > 非空环境变量 > 非空客户端参数）。
-	 * 空白/null 视为未设置；{@code none}/{@code off} 是非空串，会按优先级覆盖低层配置
-	 * 并在 parseTokens 中被忽略（从而禁用自动启动）。
-	 */
-	public static @Nullable String selectRawSource(@Nullable String systemProperty,
-			@Nullable String envValue, @Nullable String clientArg) {
-		if(systemProperty != null && !systemProperty.trim().isEmpty()) return systemProperty.trim();
-		if(envValue != null && !envValue.trim().isEmpty()) return envValue.trim();
-		if(clientArg != null && !clientArg.trim().isEmpty()) return clientArg.trim();
-		return null;
-	}
+	// ═══ 配置列表（settings.autoLaunchApps）与 token 解析 ═══
 
 	/**
 	 * 纯函数：解析逗号/空格/分号分隔的 token 列表；trim、转小写、去重、上限 16，
@@ -72,60 +56,47 @@ public final class AutoLaunchResolver {
 		return new ArrayList<>(tokens);
 	}
 
-	/** 纯函数：从参数序列中取 --waylandcraft-autolaunch=<list> 的值（无则 null）。 */
-	public static @Nullable String extractClientArg(@Nullable String[] args) {
-		if(args == null) return null;
-		for(String arg : args) {
-			if(arg == null) continue;
-			String t = arg.trim();
-			if(t.startsWith(ARG_PREFIX)) {
-				String value = t.substring(ARG_PREFIX.length()).trim();
-				if(!value.isEmpty()) return value;
-			}
+	/** 纯函数：token 列表 → 持久化字符串（逗号分隔、小写去重、截断 16 项）。 */
+	public static String encodeTokens(@Nullable List<String> tokens) {
+		if(tokens == null || tokens.isEmpty()) return "";
+		LinkedHashSet<String> dedup = new LinkedHashSet<>();
+		for(String t : tokens) {
+			if(t == null) continue;
+			String norm = t.trim().toLowerCase(Locale.ROOT);
+			if(norm.isEmpty() || norm.equals("none") || norm.equals("off")) continue;
+			dedup.add(norm);
+			if(dedup.size() >= MAX_TOKENS) break;
 		}
-		return null;
+		return String.join(",", dedup);
 	}
 
-	/** 纯函数：从 sun.java.command 这类整行命令中取客户端参数（无则 null）。 */
-	public static @Nullable String extractClientArgFromCommandLine(@Nullable String commandLine) {
-		if(commandLine == null || commandLine.isBlank()) return null;
-		return extractClientArg(commandLine.trim().split("\\s+"));
+	/** 纯函数：规范化 settings.autoLaunchApps 字符串（去空白/去重/小写/上限 16）。 */
+	public static String normalizeSetting(@Nullable String raw) {
+		return encodeTokens(parseTokens(raw));
 	}
 
-	/** 运行时：读取优先级最高的配置原始串（不可判定/异常安全，返回 null）。 */
-	public static @Nullable String readRawConfig() {
-		String prop = null;
-		try {
-			prop = System.getProperty(PROPERTY);
-		} catch(Throwable ignored) {}
-		String env = null;
-		try {
-			env = System.getenv(ENV);
-		} catch(Throwable ignored) {}
-		String arg = discoverClientArg();
-		return selectRawSource(prop, env, arg);
+	/** 纯函数：生效 token 列表——关闭时恒空；开启时解析 settings 列表。 */
+	public static List<String> configuredTokens(@Nullable String appsSetting, boolean enabled) {
+		if(!enabled) return List.of();
+		return parseTokens(appsSetting);
 	}
 
-	private static @Nullable String discoverClientArg() {
-		try {
-			Optional<String[]> procArgs = ProcessHandle.current().info().arguments();
-			if(procArgs.isPresent()) {
-				String found = extractClientArg(procArgs.get());
-				if(found != null) return found;
-			}
-		} catch(Throwable ignored) {
-			// JDK/平台不支持 arguments()：退回 sun.java.command
+	/** 纯函数：追加 token（保留原顺序、去重、上限 16）；返回规范化 settings 字符串。 */
+	public static String addTokens(@Nullable String appsSetting, @Nullable String additions) {
+		List<String> merged = new ArrayList<>(parseTokens(appsSetting));
+		merged.addAll(parseTokens(additions));
+		return encodeTokens(merged);
+	}
+
+	/** 纯函数：移除 token（按小写 token 精确匹配；返回规范化 settings 字符串）。 */
+	public static String removeTokens(@Nullable String appsSetting, @Nullable String removals) {
+		List<String> remove = parseTokens(removals);
+		if(remove.isEmpty()) return normalizeSetting(appsSetting);
+		List<String> remaining = new ArrayList<>();
+		for(String t : parseTokens(appsSetting)) {
+			if(!remove.contains(t)) remaining.add(t);
 		}
-		try {
-			String found = extractClientArgFromCommandLine(System.getProperty("sun.java.command"));
-			if(found != null) return found;
-		} catch(Throwable ignored) {}
-		return null;
-	}
-
-	/** 运行时：当前生效 token 列表。 */
-	public static List<String> configuredTokens() {
-		return parseTokens(readRawConfig());
+		return encodeTokens(remaining);
 	}
 
 	// ═══ 桌面条目解析 ═══

@@ -176,6 +176,18 @@ public class WaylandCraftSettings {
 	 * 生效值同步到 {@link dev.evvie.waylandcraft.EscExitSequence#requiredPresses()}。
 	 */
 	int escExitPresses = 4;
+	/* ---- v1.6.8：进入世界自动创建窗口的应用列表（/wl autolaunch 命令维护）---- */
+	/**
+	 * 进入世界自动启动的应用 token 列表（逗号分隔，支持别名/通配，默认
+	 * {@code chrome,zcode,visual_studio_code,terminal}；旧 settings.json 缺键时
+	 * Gson 保留字段初始化默认值 → 升级后默认开启这四个示例应用）。
+	 * 由游戏内 {@code /wl autolaunch [set|add|remove|clear] ...} 修改并持久化，
+	 * 不再使用 JVM -D/环境变量/启动参数。解析见
+	 * {@link dev.evvie.waylandcraft.applaunch.AutoLaunchResolver}。
+	 */
+	String autoLaunchApps = "chrome,zcode,visual_studio_code,terminal";
+	/** 进入世界自动启动总开关（默认 true；{@code /wl autolaunch off|on} 修改并持久化）。 */
+	boolean autoLaunchEnabled = true;
 	/**
 	 * 按服务器记忆显示档：serverKey → auto|items|display。
 	 * 用户在可信服选一次 items 后该服默认（/wl localitems 在世界内设置时写入）。
@@ -232,6 +244,8 @@ public class WaylandCraftSettings {
 	public static final String CHILD_WINDOW_PLACEMENT = "childWindowPlacement";
 	public static final String WINDOW_DEBAND = "windowDeband";
 	public static final String ESC_EXIT_PRESSES = "escExitPresses";
+	public static final String AUTO_LAUNCH_APPS = "autoLaunchApps";
+	public static final String AUTO_LAUNCH_ENABLED = "autoLaunchEnabled";
 	
 	/* This is where the getters go */
 	
@@ -380,6 +394,16 @@ public class WaylandCraftSettings {
 		this.escExitPresses = dev.evvie.waylandcraft.EscExitSequence.clampRequiredPresses(value);
 	}
 
+	/** 进入世界自动启动的应用列表原始/规范化串（settings.json 键 autoLaunchApps）。 */
+	public String getAutoLaunchApps() {
+		return dev.evvie.waylandcraft.applaunch.AutoLaunchResolver.normalizeSetting(autoLaunchApps);
+	}
+
+	/** 进入世界自动启动开关（settings.json 键 autoLaunchEnabled）。 */
+	public boolean getAutoLaunchEnabled() {
+		return autoLaunchEnabled;
+	}
+
 	// 以下三个容器字段由 WindowPlacementMemory 纯函数读写（编码/键派生规则见该类），
 	// 返回的是活动视图——上层修改后必须调 settingsManager.writeSettings() 落盘。
 	public java.util.Map<String, String> localItemsByServer() {
@@ -454,6 +478,10 @@ public class WaylandCraftSettings {
 		// v1.6.4 追加：子窗口摆位规范化（above|left|right|auto；非法/空白回退 above）。
 		if(CHILD_WINDOW_PLACEMENT.equals(name)) {
 			value = dev.evvie.waylandcraft.ChildWindowPolicy.normalizePlacement(value);
+		}
+		// v1.6.8：自动启动列表规范化（小写去重/上限 16/逗号分隔）。
+		if(AUTO_LAUNCH_APPS.equals(name)) {
+			value = dev.evvie.waylandcraft.applaunch.AutoLaunchResolver.normalizeSetting(value);
 		}
 		try {
 			Field field = WaylandCraftSettings.class.getDeclaredField(name);

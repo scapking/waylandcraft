@@ -18,12 +18,15 @@ import net.minecraft.client.Minecraft;
 import net.minecraft.network.chat.Component;
 
 /**
- * v1.6.7 任务3：进入世界后按配置自动依次启动应用（每个客户端进程只自动执行一次）。
+ * v1.6.7/v1.6.8：进入世界后按 settings.autoLaunchApps 列表自动依次启动应用。
  *
- * <p>触发条件：客户端在世界中（player/level 存在）、bridge 非 null（非 viewer-only）、
- * xdgManager 桌面条目加载完成；首次进入世界后延迟约 2.5s 开始，依次每隔约 1.2s
- * 启动一个解析成功的应用（复用 /wl launch 路径：陈旧实例清理 + execApp +
- * armLaunchWatch + 聊天反馈 {@code §e[auto-launch] ...}）。断线重连不重复自动启动。
+ * <p>列表与开关由游戏内 {@code /wl autolaunch ...} 命令维护并持久化（不再读
+ * JVM 系统属性/环境变量/启动参数）。触发条件：客户端在世界中（player/level
+ * 存在）、bridge 非 null（非 viewer-only）、xdgManager 桌面条目加载完成；首次
+ * 进入世界后延迟约 2.5s 开始，依次每隔约 1.2s 启动一个解析成功的应用（复用
+ * /wl launch 路径：陈旧实例清理 + execApp + armLaunchWatch + 聊天反馈
+ * {@code §e[auto-launch] ...}）。同一配置在断线重连后不重复自动启动；若用户
+ * 在游戏内通过 /wl autolaunch 修改了列表或开关，下次进入世界会按新配置重新触发。
  * 缺失应用仅在首次解析时日志/聊天提示一次。
  */
 public final class AutoLaunchManager {
@@ -36,17 +39,26 @@ public final class AutoLaunchManager {
 	private record LaunchItem(DesktopEntry entry, String token) {}
 
 	private Phase phase = Phase.IDLE;
-	/** 本进程已实际处理过自动启动（开始过序列/确认无配置），重连不再自动触发。 */
+	/** 本进程已按最近一次配置处理过自动启动（同一配置重连不重复触发）。 */
 	private boolean completed = false;
+	/** 最近一次已处理/已启动的配置签名（enabled + 列表）；用于检测游戏内修改。 */
+	private String lastConfigSignature = "";
 	private long enteredWorldAtMs = -1;
 	private long nextLaunchAtMs = 0;
 	private final List<LaunchItem> pending = new ArrayList<>();
 	private int nextIndex = 0;
 	private String lastSummary = "未触发";
 
-	/** 进入世界（WaylandCraft.onClientJoin）：未完成过则重新计时；已完成不重跑。 */
-	public void onWorldJoin() {
-		if(completed) return;
+	private static String configSignature(@Nullable WaylandCraft wlc) {
+		if(wlc == null || wlc.settings == null) return "true|";
+		return wlc.settings.getAutoLaunchEnabled() + "|" + wlc.settings.getAutoLaunchApps();
+	}
+
+	/** 进入世界（WaylandCraft.onClientJoin）：未处理过或配置已变则重新计时；同一配置不重跑。 */
+	public void onWorldJoin(@Nullable WaylandCraft wlc) {
+		String sig = configSignature(wlc);
+		if(completed && sig.equals(lastConfigSignature)) return;
+		completed = false;
 		phase = Phase.IDLE;
 		enteredWorldAtMs = -1;
 		pending.clear();
@@ -108,7 +120,22 @@ public final class AutoLaunchManager {
 	}
 
 	private int beginSequence(WaylandCraft wlc, boolean manual) {
-		List<String> tokens = AutoLaunchResolver.configuredTokens();
+		boolean enabled = wlc.settings == null || wlc.settings.getAutoLaunchEnabled();
+		String appsSetting = wlc.settings != null ? wlc.settings.getAutoLaunchApps() : "";
+		// 手动 /wl autolaunch run 即使总开关 off 也按当前列表试跑；自动触发尊重开关。
+		List<String> tokens = manual
+				? AutoLaunchResolver.parseTokens(appsSetting)
+				: AutoLaunchResolver.configuredTokens(appsSetting, enabled);
+		completed = true;
+		lastConfigSignature = configSignature(wlc);
+		if(!manual && !enabled) {
+			phase = Phase.DONE;
+			lastSummary = "autoLaunchEnabled=false";
+			if(WcLoggingVerbose()) {
+				WaylandCraftCommon.LOGGER.info("[auto-launch] 自动启动已关闭（autoLaunchEnabled=false），跳过");
+			}
+			return 0;
+		}
 		List<DesktopEntry> entries = wlc.xdgManager != null ? wlc.xdgManager.entries() : List.of();
 		List<Resolution> resolutions = AutoLaunchResolver.resolveAll(tokens, entries);
 		pending.clear();
@@ -218,21 +245,23 @@ public final class AutoLaunchManager {
 		}
 	}
 
-	/** /wl autolaunch 状态行（配置源/token/解析结果/当前阶段）。 */
+	/** /wl autolaunch 状态行（开关/settings 列表/解析结果/当前阶段/用法）。 */
 	public List<String> statusLines(@Nullable WaylandCraft wlc) {
 		List<String> lines = new ArrayList<>();
-		String raw = AutoLaunchResolver.readRawConfig();
+		boolean enabled = wlc == null || wlc.settings == null || wlc.settings.getAutoLaunchEnabled();
+		String raw = wlc != null && wlc.settings != null ? wlc.settings.getAutoLaunchApps() : "";
 		List<String> tokens = AutoLaunchResolver.parseTokens(raw);
 		boolean loaded = wlc != null && wlc.xdgManager != null && wlc.xdgManager.isLoadComplete();
 		List<DesktopEntry> entries = loaded ? wlc.xdgManager.entries() : List.of();
-		lines.add("§e[auto-launch] §7配置源: §f" + (raw == null || raw.isBlank() ? "未设置" : raw)
-				+ "§r §8(优先级 -D" + AutoLaunchResolver.PROPERTY + " > env " + AutoLaunchResolver.ENV
-				+ " > " + AutoLaunchResolver.ARG_PREFIX + "=<list>)§r");
-		lines.add(" §eTokens§7 (" + tokens.size() + "): §f" + (tokens.isEmpty() ? "无" : String.join(", ", tokens)));
+		lines.add("§e[auto-launch] §7进入世界自动创建窗口: "
+				+ (enabled ? "§a开启§7" : "§c已关闭§7")
+				+ " §8(持久化 settings.json: autoLaunchEnabled / autoLaunchApps)§r");
+		lines.add(" §e列表§7 (" + tokens.size() + "/" + AutoLaunchResolver.MAX_TOKENS + "): §f"
+				+ (tokens.isEmpty() ? "空" : String.join(", ", tokens)));
 		if(!loaded) {
 			lines.add(" §7桌面条目尚未加载完成，解析结果暂不可用§r");
 		} else if(tokens.isEmpty()) {
-			lines.add(" §7未配置自动启动应用（示例：chrome,zcode,visual_studio_code,terminal）§r");
+			lines.add(" §7列表为空——用 §e/wl autolaunch chrome zcode visual_studio_code terminal§7 设置§r");
 		} else {
 			for(Resolution r : AutoLaunchResolver.resolveAll(tokens, entries)) {
 				DesktopEntry e = r.entry();
@@ -245,12 +274,13 @@ public final class AutoLaunchManager {
 			}
 		}
 		String phaseLabel = switch(phase) {
-			case IDLE -> completed ? "已完成（不重跑）" : "尚未触发（进入世界后延迟 2.5s 检查）";
+			case IDLE -> completed ? "已完成（同配置不重跑）" : "尚未触发（进入世界后延迟 2.5s 检查）";
 			case WAITING_READY -> "等待延迟到期";
 			case LAUNCHING -> "启动中 (" + nextIndex + "/" + pending.size() + ")";
-			case DONE -> "已完成";
+			case DONE -> completed ? "已完成" : "未启动";
 		};
 		lines.add(" §7状态: §f" + phaseLabel + "§r §8(" + lastSummary + ")§r");
+		lines.add(" §7用法: §e/wl autolaunch <应用...>§7 设置列表并开启（空格/逗号分隔）· §e/wl autolaunch add/remove <应用...>§7 · §e/wl autolaunch off|on|clear|run§r");
 		return lines;
 	}
 
