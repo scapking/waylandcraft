@@ -133,4 +133,25 @@ class WindowSizePolicyTest {
 		assertEquals(1, clamped.width());
 		assertEquals(10000, clamped.height());
 	}
+
+	@Test
+	@DisplayName("v1.6.6：usesGlobalDefaultSize 只对未显式 resize（首选任一维 ≤0）的窗口为真")
+	void usesGlobalDefaultSizeOnlyForUnresizedWindows() {
+		assertTrue(WindowSizePolicy.usesGlobalDefaultSize(0, 0), "从未 /wl resize");
+		assertTrue(WindowSizePolicy.usesGlobalDefaultSize(0, 648), "缺一维首选视为未设");
+		assertTrue(WindowSizePolicy.usesGlobalDefaultSize(1024, 0));
+		assertTrue(WindowSizePolicy.usesGlobalDefaultSize(-1, -1));
+		assertFalse(WindowSizePolicy.usesGlobalDefaultSize(1024, 648), "显式 /wl resize 过 → 不受全局覆盖");
+		assertFalse(WindowSizePolicy.usesGlobalDefaultSize(1, 1));
+	}
+
+	@Test
+	@DisplayName("v1.6.6：resolveDefaultWindowSize 显式档返回 clamp 后尺寸；auto/非法返回 null（0,0 清除）")
+	void resolveDefaultWindowSizeParsesExplicitOnly() {
+		assertEquals(new Resolution(1024, 648), WindowSizePolicy.resolveDefaultWindowSize("1024x648"));
+		assertEquals(new Resolution(1, 10000), WindowSizePolicy.resolveDefaultWindowSize("0x99999"));
+		assertNull(WindowSizePolicy.resolveDefaultWindowSize("auto"));
+		assertNull(WindowSizePolicy.resolveDefaultWindowSize("bogus"));
+		assertNull(WindowSizePolicy.resolveDefaultWindowSize(null));
+	}
 }

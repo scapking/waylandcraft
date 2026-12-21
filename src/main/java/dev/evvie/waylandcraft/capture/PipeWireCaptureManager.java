@@ -11,9 +11,8 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import dev.evvie.waylandcraft.WaylandCraft;
-import dev.evvie.waylandcraft.render.SharedWindowDisplay;
+import dev.evvie.waylandcraft.WindowDisplay;
 import dev.evvie.waylandcraft.shared.RemoteWindowRenderer;
-import net.minecraft.client.Camera;
 import net.minecraft.client.Minecraft;
 
 /**
@@ -31,8 +30,9 @@ import net.minecraft.client.Minecraft;
  * 用 {@link #startCaptureSpec(String, Consumer, Consumer)}；带代际/取消逻辑，
  * 弹窗期间 stop 或重复 start 时过期结果丢弃并回收刚建的原生会话。
  *
- * 捕获到的帧通过 {@link RemoteWindowRenderer} 上传为纹理，
- * 并用 {@link SharedWindowDisplay} 渲染到游戏世界中。
+ * 捕获到的帧通过 {@link RemoteWindowRenderer} 上传为纹理，并以
+ * {@link VirtualCaptureWindow} + {@link WindowDisplay} 作为正式本地世界窗口
+ * 渲染/参与布局（v1.6.6：不再用浮在镜头前的 SharedWindowDisplay）。
  */
 public class PipeWireCaptureManager {
 	
@@ -368,62 +368,69 @@ public class PipeWireCaptureManager {
 		
 		private volatile boolean running = true;
 		
-		/** 虚拟显示句柄（用 nodeId 作为唯一 handle） */
+		/** 虚拟显示句柄（用 nodeId 合成，避开真实窗口句柄） */
 		private final long displayHandle;
 		
-		private SharedWindowDisplay display = null;
+		private VirtualCaptureWindow virtualWindow = null;
+		private WindowDisplay display = null;
 		private RemoteWindowRenderer renderer = null;
+		/** 上次已同步的帧尺寸（仅尺寸变化才更新虚拟窗 geometry） */
+		private int lastWidth = -1;
+		private int lastHeight = -1;
 		
 		CaptureSession(long nodeId) {
 			this.nodeId = nodeId;
-			// 用 nodeId 做句柄；为避免与真实窗口句柄冲突，取反一个固定偏移
-			this.displayHandle = nodeId ^ 0x7000000000000000L;
+			// 用 nodeId 合成句柄；与真实窗口句柄空间隔离（VirtualCaptureWindow 同式）
+			this.displayHandle = VirtualCaptureWindow.syntheticHandle(nodeId);
 		}
 		
 		/**
-		 * 注册一个虚拟 toplevel，把捕获窗口显示到游戏世界。
+		 * 注册虚拟捕获窗口，把它作为正式本地世界窗口显示到游戏世界
+		 * （布局开启且自动加入时进入布局槽位；否则锚定到镜头前 2 格）。
 		 * 
 		 * @param title 窗口标题
 		 */
 		public void registerToplevel(String title) {
 			WaylandCraft wlc = WaylandCraft.instance;
 			if(wlc == null) return;
+			if(!running) return; // 会话已停止：不再注册孤儿显示
+			if(display != null) return; // 幂等：同一会话不重复注册
 			
 			renderer = wlc.remoteWindowRenderer;
-			display = new SharedWindowDisplay(displayHandle, title, "Portal Capture", renderer);
-			
-			// 定位到玩家面前
-			Camera camera = Minecraft.getInstance().gameRenderer.getMainCamera();
-			if(camera != null) {
-				display.anchorToCamera(camera);
-			}
-			
-			wlc.sharedDisplays.add(display);
+			virtualWindow = new VirtualCaptureWindow(nodeId, title, renderer);
+			display = wlc.registerCaptureDisplay(virtualWindow, title);
 			LOGGER.info("Registered portal capture display: '{}'", title);
 		}
 		
 		/**
-		 * 拉取最新一帧并更新纹理（需在渲染线程调用）
+		 * 拉取最新一帧并更新纹理（需在渲染线程调用）。
+		 * v1.6.6：native 为 consume-on-read —— 无新帧时返回空数组（length<8），
+		 * 直接返回、不重复上传同一帧；新帧整体传给 offset=8 的重载，避免
+		 * System.arraycopy 与逐像素转换。
 		 */
 		public void tick() {
 			if(!running) return;
 			WaylandCraft wlc = WaylandCraft.instance;
-			if(wlc == null || wlc.bridge == null || renderer == null || display == null) return;
+			if(wlc == null || wlc.bridge == null || renderer == null || display == null || virtualWindow == null) return;
 			
 			byte[] frame = wlc.bridge.portalCaptureFrame();
-			if(frame == null || frame.length < 8) return;
+			if(frame == null || frame.length < 8) return; // 无新帧（consume-on-read）
 			
 			ByteBuffer buf = ByteBuffer.wrap(frame).order(ByteOrder.LITTLE_ENDIAN);
 			int width = buf.getInt();
 			int height = buf.getInt();
 			if(width <= 0 || height <= 0 || width > 16384 || height > 16384) return;
+			long pixelBytes = (long) width * (long) height * 4L;
+			if(pixelBytes <= 0L || frame.length - 8 < pixelBytes) return;
 			
-			byte[] rgba = new byte[frame.length - 8];
-			System.arraycopy(frame, 8, rgba, 0, rgba.length);
-			
-			// 更新纹理并同步显示尺寸
-			renderer.updateTextureRGBA(displayHandle, width, height, rgba);
-			display.updateSize(width, height);
+			renderer.updateTextureRGBA(displayHandle, width, height, frame, 8);
+			// 仅尺寸变化时更新虚拟窗 geometry / 显示几何（避免每帧无谓更新）
+			if(width != lastWidth || height != lastHeight) {
+				lastWidth = width;
+				lastHeight = height;
+				virtualWindow.setSize(width, height);
+				display.updateGeometry();
+			}
 		}
 		
 		/**
@@ -434,15 +441,18 @@ public class PipeWireCaptureManager {
 			running = false;
 			
 			WaylandCraft wlc = WaylandCraft.instance;
+			if(renderer != null) {
+				renderer.destroyTexture(displayHandle);
+			}
+			if(virtualWindow != null) {
+				virtualWindow.markDead();
+			}
 			if(wlc != null) {
 				if(wlc.bridge != null) {
 					wlc.bridge.portalCaptureStop();
 				}
-				if(renderer != null) {
-					renderer.destroyTexture(displayHandle);
-				}
 				if(display != null) {
-					wlc.sharedDisplays.remove(display);
+					wlc.unregisterCaptureDisplay(display);
 				}
 			}
 			LOGGER.info("Portal capture stopped");

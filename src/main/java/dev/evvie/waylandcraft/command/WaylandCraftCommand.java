@@ -22,6 +22,7 @@ import dev.evvie.waylandcraft.WindowTemplateManager;
 import dev.evvie.waylandcraft.bridge.WaylandCraftBridge;
 import dev.evvie.waylandcraft.bridge.WLCToplevel;
 import dev.evvie.waylandcraft.capture.PipeWireCaptureManager;
+import dev.evvie.waylandcraft.capture.VirtualCaptureWindow;
 import dev.evvie.waylandcraft.desktop.DesktopEntry;
 import dev.evvie.waylandcraft.grabs.WindowGrab;
 import dev.evvie.waylandcraft.gui.WindowManagerScreen;
@@ -696,7 +697,7 @@ public class WaylandCraftCommand {
 			" §e/wl unpin <handle>§7— 解除钉住§r",
 			" §e/wl close <handle> [force]§7— 终止应用进程树（force=旧 pkill 兜底）§r",
 			" §e/wl resize <handle> <w> <h>§7 — 调整窗口分辨率（并作为该窗口全屏首选尺寸；不受全局分辨率限制）§r",
-			" §e/wl resolution [auto|<宽> <高>]§7 — 全局输出/全屏分辨率（默认 1024x648；auto=跟随 MC 窗口；显式 1–10000 持久化；未 resize 的窗口全屏跟随它，/wl resize 设过尺寸的窗口全屏用自身首选尺寸）§r",
+			" §e/wl resolution [auto|<宽> <高>]§7 — 全局分辨率（默认 1024x648；auto=跟随 MC 窗口；显式 1–10000 持久化：作为新窗口默认尺寸，并立即应用到未单独 /wl resize 的既有窗口；/wl resize 设过尺寸的窗口全屏用自身首选尺寸、不受此限制）§r",
 			" §e/wl settings list|list all|set <key> <value>§7 — 查看（list 精简/list all 详细）/修改设置§r",
 			" §e/wl escpress [2-20]§7 — 连续按 ESC 退出键盘捕获的次数（默认 4，范围 2–20，立即生效并持久化；无参显示当前）§r",
 			" §e/wl screen flat§7      — 直屏（默认，曲面角 0°）§r",
@@ -1631,7 +1632,7 @@ public class WaylandCraftCommand {
 		source.sendFeedback(Component.literal(" §escreenCurveAngle§7 = §e" + wlc.settingsManager.getDoubleSetting(WaylandCraftSettings.SCREEN_CURVE_ANGLE) + "°§r  §8(double 0–120, 曲面角：0=直屏(默认)，>0 边缘向观看者包绕(IMAX 内凹)，任意角度可用；弧面自动等距补偿（后移矢高），边缘不再放大；120° 为几何硬上限；纯客户端视图状态，/wl screen flat|curve|angle|status)§r"));
 		source.sendFeedback(Component.literal(" §ewindowBrightness§7 = §e" + WindowBrightness.format(wlc.settings.getWindowBrightness()) + "§r  §8(double 0.2–3.0, 全部窗口默认亮度：<1 变暗 / 1 原样 / >1 提亮(过曝为预期)；本地+观众侧共享窗口即时生效；不受 MC 昼夜/亮度/光影影响；/wl brightness [值|reset])§r"));
 		source.sendFeedback(Component.literal(" §ewindowDeband§7 = §e" + wlc.settingsManager.getBooleanSetting(WaylandCraftSettings.WINDOW_DEBAND) + "§r  §8(bool, 默认 true；离屏合成去色带：低对比台阶邻域平滑+±0.5 LSB 静态抖动消 8-bit 深色渐变同心环；文字/图标高对比区零改动；false=逐 bit 旧行为；/wl deband [on|off])§r"));
-		source.sendFeedback(Component.literal(" §eglobalResolution§7 = §e" + wlc.settings.getGlobalResolution() + "§r  §8(string auto|WxH 1–10000, 默认 1024x648；全局输出/全屏分辨率：auto=跟随 MC 窗口；显式档 output 与未 resize 窗口全屏统一为该尺寸；/wl resolution [auto|<宽> <高>]；/wl resize 单窗尺寸不受它限制)§r"));
+		source.sendFeedback(Component.literal(" §eglobalResolution§7 = §e" + wlc.settings.getGlobalResolution() + "§r  §8(string auto|WxH 1–10000, 默认 1024x648；全局分辨率：auto=跟随 MC 窗口；显式档作为新窗口默认尺寸，并立即应用到未单独 resize 的既有窗口；/wl resolution [auto|<宽> <高>]；/wl resize 单窗尺寸不受它限制)§r"));
 		source.sendFeedback(Component.literal(" §echildWindowPlacement§7 = §e" + wlc.settings.getChildWindowPlacement() + "§r  §8(string above|left|right|auto, 子窗口新开摆位：above=父窗正上方(默认)；left/right=左/右侧同高(含曲面矢高余量)；auto=子宽≥父宽×0.6 取右否则上(父窗曲面核心优先上，启发式)；仅新子窗生效，/wl childlayout [above|left|right|auto])§r"));
 		source.sendFeedback(Component.literal(" §eescExitPresses§7 = §e" + wlc.settings.getEscExitPresses() + "§r  §8(int 2–20, 默认 4；连续按 ESC 退出键盘捕获的次数；/wl escpress [2-20] 立即生效并持久化；捕获中修改会重置进度；/wl settings set escExitPresses <n> 同键)§r"));
 		// v0.14 嵌套输入法守护进程
@@ -1833,7 +1834,7 @@ public class WaylandCraftCommand {
 					}
 					String norm = isAuto ? WindowSizePolicy.AUTO : WindowSizePolicy.format(r.width(), r.height());
 					wlc.settingsManager.setStringSetting(WaylandCraftSettings.GLOBAL_RESOLUTION, norm);
-					source.sendFeedback(Component.literal("§a✔ §eglobalResolution§r = §e" + norm + "§r  §8(下一帧生效；/wl resize 单窗尺寸不受此限制)§r"));
+					source.sendFeedback(Component.literal("§a✔ §eglobalResolution§r = §e" + norm + "§r  §8(新窗口默认尺寸 + 未 resize 既有窗口下一帧生效；/wl resize 单窗尺寸不受此限制)§r"));
 					return 1;
 				}
 				// v1.6.4 追加：窗口离屏合成去色带开关（与 /wl deband 同一持久化入口；
@@ -2528,9 +2529,9 @@ public class WaylandCraftCommand {
 		WindowSizePolicy.Resolution explicit = WindowSizePolicy.parse(setting);
 		String desc = explicit == null
 				? "auto（跟随 Minecraft 窗口大小）"
-				: explicit.width() + "x" + explicit.height() + "（全局输出与未单独 resize 窗口的全屏尺寸）";
+				: explicit.width() + "x" + explicit.height() + "（新窗口默认尺寸；未单独 resize 的既有窗口立即应用；/wl resize 设过尺寸的窗口全屏用自身首选尺寸）";
 		source.sendFeedback(Component.literal(" §e全局分辨率§7 = §e" + setting + "§r §7— " + desc + "；默认 §e1024x648§r"));
-		source.sendFeedback(Component.literal(" §7用法：§e/wl resolution <宽> <高>§7 设固定（1–10000）；§e/wl resolution auto§7 回跟随 MC 窗口；单窗口尺寸用 §e/wl resize <handle> <宽> <高>§7（不受全局限制）§r"));
+		source.sendFeedback(Component.literal(" §7用法：§e/wl resolution <宽> <高>§7 设固定（1–10000；新窗口默认尺寸 + 未 resize 既有窗口立即生效）；§e/wl resolution auto§7 回跟随 MC 窗口；单窗口尺寸用 §e/wl resize <handle> <宽> <高>§7（不受全局限制）§r"));
 		return 1;
 	}
 
@@ -2543,11 +2544,11 @@ public class WaylandCraftCommand {
 			return 0;
 		}
 		wlc.settingsManager.setStringSetting(WaylandCraftSettings.GLOBAL_RESOLUTION, WindowSizePolicy.AUTO);
-		source.sendFeedback(Component.literal("§a✔ §e全局分辨率§r = §eauto§r（跟随 MC 窗口；已持久化，下一帧生效；/wl resolution <宽> <高> 可设回固定）"));
+		source.sendFeedback(Component.literal("§a✔ §e全局分辨率§r = §eauto§r（跟随 MC 窗口；已持久化，下一帧生效；不强制已有窗口；/wl resolution <宽> <高> 可设回固定）"));
 		return 1;
 	}
 
-	/** /wl resolution <width> <height> — 设置全局输出/全屏分辨率（1..10000）。 */
+	/** /wl resolution <width> <height> — 设置全局分辨率（1..10000）。 */
 	private static int setGlobalResolution(CommandContext<FabricClientCommandSource> context) {
 		FabricClientCommandSource source = context.getSource();
 		int width = IntegerArgumentType.getInteger(context, "width");
@@ -2559,7 +2560,17 @@ public class WaylandCraftCommand {
 		}
 		String norm = WindowSizePolicy.format(width, height);
 		wlc.settingsManager.setStringSetting(WaylandCraftSettings.GLOBAL_RESOLUTION, norm);
-		source.sendFeedback(Component.literal("§a✔ §e全局分辨率§r = §e" + norm + "§r  §8(已持久化，下一帧生效；未单独 /wl resize 的窗口全屏用此尺寸；/wl resize 的单窗尺寸不受此限制)§r"));
+		// v1.6.6：显式全局分辨率立即应用到"未单独 /wl resize"的既有窗口（非交互
+		// resize，不写 preferredWidth/Height）；已显式 resize 过的窗口保持自身尺寸。
+		WindowSizePolicy.Resolution target = WindowSizePolicy.resolveDefaultWindowSize(norm);
+		if(target != null && wlc.bridge != null) {
+			for(WLCToplevel t : wlc.bridge.getToplevels()) {
+				if(WindowSizePolicy.usesGlobalDefaultSize(t.preferredWidth, t.preferredHeight)) {
+					wlc.bridge.resizeToplevel(t, target.width(), target.height());
+				}
+			}
+		}
+		source.sendFeedback(Component.literal("§a✔ §e全局分辨率§r = §e" + norm + "§r  §8(已持久化；新窗口默认使用该尺寸，未单独 /wl resize 的既有窗口立即生效；/wl resize 的单窗尺寸不受此限制)§r"));
 		return 1;
 	}
 
@@ -3066,6 +3077,9 @@ public class WaylandCraftCommand {
 		if(core != null && core.window instanceof WLCToplevel coreTl) {
 			coreName = getWindowDisplayName(coreTl);
 		}
+		else if(core != null && core.window instanceof VirtualCaptureWindow coreVirtual) {
+			coreName = coreVirtual.getTitle();
+		}
 		source.sendFeedback(Component.literal(" 核心窗口: §e" + coreName + "§r  §8(Ctrl+方向键: 切换核心窗口，任意窗口都可成为核心)§r"));
 		source.sendFeedback(Component.literal("§6▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬"));
 		return 1;
@@ -3084,10 +3098,20 @@ public class WaylandCraftCommand {
 		source.sendFeedback(Component.literal("§6▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬"));
 		int count = 0;
 		for(WindowDisplay d : wlc.layoutManager.participatingDisplays()) {
-			if(!(d.window instanceof WLCToplevel t)) continue;
+			long handle = d.window.getHandle();
+			String name;
+			if(d.window instanceof WLCToplevel t) {
+				name = getWindowDisplayName(t);
+			}
+			else if(d.window instanceof VirtualCaptureWindow v) {
+				name = v.getTitle();
+			}
+			else {
+				continue;
+			}
 			count++;
-			boolean core = t.getHandle() == wlc.layoutManager.getCoreHandle();
-			source.sendFeedback(Component.literal((core ? " §a➤ " : " §7- ") + "§f" + getWindowDisplayName(t) + "§r §e" + shortHex(t.getHandle()) + "§r" + (core ? " §8[核心]§r" : "")));
+			boolean core = handle == wlc.layoutManager.getCoreHandle();
+			source.sendFeedback(Component.literal((core ? " §a➤ " : " §7- ") + "§f" + name + "§r §e" + shortHex(handle) + "§r" + (core ? " §8[核心]§r" : "")));
 		}
 		if(count == 0) {
 			source.sendFeedback(Component.literal(" §7无参与窗口§r"));

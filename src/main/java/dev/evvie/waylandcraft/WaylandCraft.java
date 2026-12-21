@@ -56,6 +56,7 @@ import dev.evvie.waylandcraft.network.SharedWindowInteractionPayload;
 import dev.evvie.waylandcraft.command.WaylandCraftCommand;
 import dev.evvie.waylandcraft.utils.CursorShape;
 import dev.evvie.waylandcraft.capture.PipeWireCaptureManager;
+import dev.evvie.waylandcraft.capture.VirtualCaptureWindow;
 import dev.evvie.waylandcraft.shared.RemoteWindowRenderer;
 import net.fabricmc.api.ClientModInitializer;
 import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientTickEvents;
@@ -506,7 +507,9 @@ public class WaylandCraft implements ClientModInitializer {
 			}
 		}
 		
-		displays.removeIf((d) -> !d.isValid());
+		// v1.6.6：虚拟捕获窗在首帧到达前 hasTexture=false（isValid 语义要求 alive&&纹理），
+		// 不能因此被当死窗移除——存活期间保留，等 CaptureSession 首帧/停止标死。
+		displays.removeIf((d) -> !d.isValid() && !(d.isVirtualCapture() && d.window.isAlive()));
 		displays.forEach((d) -> d.updateGeometry());
 		
 		// 窗口分辨率变化后重新执行垂直钳制（底部不低于地面 0.4 格）
@@ -727,7 +730,9 @@ public class WaylandCraft implements ClientModInitializer {
 		//   应用已申请锁 → relativeLocked，用相对移动；
 		//   未申请（浏览器）→ 绝对虚拟光标（onMouseTurn 里 sendMotionRefocus 移动窗口内光标）。
 		// G（CAPTURE）不创建 pointerCapture：鼠标仍自由转动视角，直到 hover 窗口才交互。
-		if(hardCapture && hoveredDisplay != null && hoveredDisplay.dist >= 0) {
+		if(hardCapture && hoveredDisplay != null && hoveredDisplay.dist >= 0
+				&& !hoveredDisplay.target.isVirtualCapture()
+				&& hoveredDisplay.surface != null && hoveredDisplay.surfaceLocalRelative != null) {
 			WLCSurface surface = hoveredDisplay.surface;
 			Vec3 rel = hoveredDisplay.surfaceLocalRelative;
 			PointerCapture pc = new PointerCapture(surface, rel.x, rel.y);
@@ -1518,6 +1523,49 @@ public class WaylandCraft implements ClientModInitializer {
 		}
 	}
 	
+	// v1.6.6：每帧同步新窗口默认尺寸的缓存（哨兵 -1 保证首帧即使 (0,0) 也下发一次）
+	private int lastDefaultWindowWidth = -1;
+	private int lastDefaultWindowHeight = -1;
+
+	/**
+	 * v1.6.6：portal/PipeWire 捕获虚拟窗口注册为正式本地世界窗口。
+	 * 布局开启/初始化/自动加入时摆到布局中心（下一帧 layoutManager.tick 精排入槽，
+	 * 与其它窗口/物品窗同一路径，不再飘在镜头前）；否则镜头前 2.0 格锚定。
+	 */
+	public @Nullable WindowDisplay registerCaptureDisplay(VirtualCaptureWindow v, String title) {
+		if(v == null) return null;
+		WindowDisplay existing = getDisplay(v);
+		if(existing != null) return existing;
+		WindowDisplay d = new WindowDisplay(v);
+		displays.add(d);
+		boolean layoutActive = layoutManager != null && layoutManager.isEnabled() && layoutManager.isInitialized()
+				&& (settings == null || settings.getLayoutAutoJoin());
+		if(layoutActive) {
+			d.pivot = layoutManager.centerPos();
+			d.rotateToYawDegrees(settings.getLayoutInitYaw());
+			d.clampVertical();
+		}
+		else {
+			Camera camera = Minecraft.getInstance().gameRenderer.getMainCamera();
+			if(camera != null) {
+				d.anchorDistance = LocalDirectDisplay.DEFAULT_PLACE_DISTANCE;
+				d.anchorToCamera(camera);
+			}
+		}
+		WaylandCraftCommon.LOGGER.info("[capture] Registered virtual world display '{}' handle=0x{} layout={}",
+			title != null ? title : v.getTitle(), Long.toHexString(v.getHandle()), layoutActive);
+		return d;
+	}
+
+	/** v1.6.6：注销虚拟捕获显示（会话停止/资源回收）：移出 displays + 布局/悬停引用清理。 */
+	public void unregisterCaptureDisplay(@Nullable WindowDisplay d) {
+		if(d == null) return;
+		displays.remove(d);
+		if(layoutManager != null) layoutManager.forgetDisplay(d);
+		if(hoveredDisplay != null && hoveredDisplay.target == d) hoveredDisplay = null;
+		curvedCoreTickGen++;
+	}
+
 	private void updateDisplayRequests() {
 		// Hide all windows that were minimized and unset minimize requested state
 		// 钉住的窗口（pinnedToplevel）不受 minimize 影响，保持在世界中显示
@@ -1621,6 +1669,7 @@ public class WaylandCraft implements ClientModInitializer {
 		WindowSizePolicy.Resolution target = WindowSizePolicy.resolveOutputTarget(globalSetting, windowWidth, windowHeight);
 		int outputWidth = target.width();
 		int outputHeight = target.height();
+		boolean explicit = WindowSizePolicy.isExplicit(globalSetting);
 		
 		Size size = bridge.getOutputSize();
 		boolean sizeChanged = size.width() != outputWidth || size.height() != outputHeight;
@@ -1628,9 +1677,19 @@ public class WaylandCraft implements ClientModInitializer {
 			bridge.resizeOutput(outputWidth, outputHeight);
 			if(!inWMScreen) bridge.setOutputBounds(outputWidth, outputHeight);
 		}
+		// v1.6.6：显式全局分辨率作为新窗口默认尺寸下发（native set_default_window_size）；
+		// auto 档发 (0,0) 清除、回到跟随 output 的旧行为。缓存值变化才发（首帧哨兵 -1
+		// 保证 (0,0) 也会下发一次）。
+		int defaultWidth = explicit ? outputWidth : 0;
+		int defaultHeight = explicit ? outputHeight : 0;
+		if(lastDefaultWindowWidth != defaultWidth || lastDefaultWindowHeight != defaultHeight) {
+			lastDefaultWindowWidth = defaultWidth;
+			lastDefaultWindowHeight = defaultHeight;
+			bridge.setDefaultWindowSize(defaultWidth, defaultHeight);
+		}
 		// 显式全局档：离开窗口管理屏或首次进入时补设 bounds（尺寸未变也不漏），
 		// 让 maximize 尺寸与全局分辨率一致；auto 档不追加调用，保持旧行为逐值不变。
-		if(!inWMScreen && !sizeChanged && WindowSizePolicy.isExplicit(globalSetting)) {
+		if(!inWMScreen && !sizeChanged && explicit) {
 			Size bounds = bridge.getOutputBounds();
 			if(bounds.width() != outputWidth || bounds.height() != outputHeight) {
 				bridge.setOutputBounds(outputWidth, outputHeight);
@@ -1768,7 +1827,8 @@ public class WaylandCraft implements ClientModInitializer {
 		if(layoutManager == null) return null;
 		long handle = layoutManager.getCoreHandle();
 		for(WindowDisplay d : displays) {
-			if(d.window instanceof WLCToplevel t && t.getHandle() == handle) return d;
+			// v1.6.6：句柄口径统一（可命中真实 toplevel 或虚拟捕获窗）
+			if(d.window != null && d.window.getHandle() == handle) return d;
 		}
 		return null;
 	}
@@ -1995,7 +2055,7 @@ public class WaylandCraft implements ClientModInitializer {
 			if(bridge != null) this.cursorShape = controlCursor();
 			
 			pointerGrabs.moveWorld(pos, look, up, camera.yRot(), camera.xRot());
-			if(finalHitResult != null) {
+			if(finalHitResult != null && finalHitResult.surfaceLocalRelative != null) {
 				pointerGrabs.hover(finalHitResult.target.window, finalHitResult.surface, finalHitResult.surfaceLocalRelative.x, finalHitResult.surfaceLocalRelative.y);
 			}
 			else {
@@ -2038,6 +2098,12 @@ public class WaylandCraft implements ClientModInitializer {
 		if(hoveredDisplay != null && hoveredDisplay.dist >= 0) {
 			WLCSurface surface = hoveredDisplay.surface;
 			Vec3 rel = hoveredDisplay.surfaceLocalRelative;
+			// v1.6.6：虚拟捕获窗 / 无 surface 的几何命中 → 只读 hover：不注入
+			// motion/refocus/focus/pointerCapture（仍已置 overridePickBlock，拦住 MC 拾取）。
+			if(hoveredDisplay.target.isVirtualCapture() || surface == null || rel == null) {
+				if(bridge != null) bridge.sendMotionOutside();
+				return;
+			}
 			
 			if(bridge != null) this.cursorShape = controlCursor();
 			// B5（issue5）：motion 幂等去重——同一 surface 同一命中位连续帧重发只产生
@@ -2189,10 +2255,16 @@ public class WaylandCraft implements ClientModInitializer {
 			return true;
 		}
 		
+		// v1.6.6：虚拟捕获窗只读——消费点击/释放，不建 implicit grab、不注入真实应用
+		if(hoveredDisplay != null && hoveredDisplay.target.isVirtualCapture()) {
+			return true;
+		}
+
 		// Handle implicit pointer grab button presses
 		if(action == 1) {
 			// Start new implicit grab when conditions are met
-			if(!pointerGrabs.isImplicitActive() && hoveredDisplay != null && hoveredDisplay.dist >= 0) {
+			if(!pointerGrabs.isImplicitActive() && hoveredDisplay != null && hoveredDisplay.dist >= 0
+					&& hoveredDisplay.surface != null && !hoveredDisplay.target.isVirtualCapture()) {
 				// v1.4.5：按下前强制 enter（同 pointerCapture 分支的理由）——
 				// button 只在 pointer 有焦点时才发，enter 依赖上一 tick 的
 				// hover；树重建/hover 中断后的第一次点击最易整颗丢失。
@@ -2383,18 +2455,20 @@ public class WaylandCraft implements ClientModInitializer {
 		
 		if(hoveredDisplay != null) {
 			if(hoveredDisplay.dist < 0) return true;
+			// v1.6.6：虚拟捕获窗只读——消费滚轮，不外泄到 Minecraft/其它焦点窗口
+			if(hoveredDisplay.target.isVirtualCapture()) return true;
 			
 			// v1.4.6：滚动自足（与点击同款）——axis 需要 pointer focus，hover 曾
 			// 中断（leave 已发）时直接滚会静默丢；先按当前命中位 refocus 再发。
 			if(hoveredDisplay.surface != null && hoveredDisplay.surfaceLocalRelative != null) {
 				bridge.sendMotionRefocus(hoveredDisplay.surface,
 						hoveredDisplay.surfaceLocalRelative.x, hoveredDisplay.surfaceLocalRelative.y);
+				bridge.sendScroll(0, -scrollY);
+				bridge.sendScroll(1, -scrollX);
+				
+				WLCAbstractWindow window = hoveredDisplay.target.window;
+				if(window instanceof WLCToplevel) bridge.focusSurface((WLCToplevel) window);
 			}
-			bridge.sendScroll(0, -scrollY);
-			bridge.sendScroll(1, -scrollX);
-			
-			WLCAbstractWindow window = hoveredDisplay.target.window;
-			if(window instanceof WLCToplevel) bridge.focusSurface((WLCToplevel) window);
 			
 			return true;
 		}
