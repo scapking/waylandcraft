@@ -2139,7 +2139,7 @@ public class WaylandCraftCommand {
 			return 0;
 		}
 		boolean on = wlc.settings.getWindowDeband();
-		source.sendFeedback(Component.literal(" §e窗口去色带§7 = §e" + WindowDeband.format(on) + "§7  §8(默认 on；离屏合成对低对比台阶邻域平滑 + ±0.5 LSB 静态抖动，消除 8-bit 深色渐变同心环；文字/图标高对比区零改动；off=逐 bit 旧行为；持久化 windowDeband)§r"));
+		source.sendFeedback(Component.literal(" §e窗口去色带§7 = §e" + WindowDeband.format(on) + "§7  §8(默认 on；最终显示分辨率对低对比台阶邻域平滑 + 屏幕像素 ±0.5 LSB 静态抖动，消除 8-bit 深色渐变色带/摩尔纹；文字/图标高对比区零改动；off=逐 bit 旧行为；持久化 windowDeband)§r"));
 		source.sendFeedback(Component.literal(" §7用法：§e/wl deband on|off§7 设置；§e/wl settings set windowDeband true|false§7 同键；§e/wl settings list§7 查看§r"));
 		return 1;
 	}
@@ -2163,7 +2163,7 @@ public class WaylandCraftCommand {
 		}
 		wlc.settingsManager.setBooleanSetting(WaylandCraftSettings.WINDOW_DEBAND, enabled);
 		source.sendFeedback(Component.literal("§a✔ §e窗口去色带§r = §e" + WindowDeband.format(enabled) + "§r（"
-				+ (enabled ? "低对比台阶平滑 + ±0.5 LSB 静态抖动；文字/图标高对比区不改" : "已关闭，走原采样路径（逐 bit 旧行为）")
+				+ (enabled ? "最终显示分辨率低对比台阶平滑 + 屏幕像素 ±0.5 LSB 静态抖动；文字/图标高对比区不改" : "已关闭，走原采样路径（逐 bit 旧行为）")
 				+ "）  §8(下一帧窗口合成生效，已持久化)§r"));
 		return 1;
 	}

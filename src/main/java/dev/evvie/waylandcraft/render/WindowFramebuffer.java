@@ -181,6 +181,8 @@ public class WindowFramebuffer {
 		float[] compat = WindowBrightness.effectiveCompat(ShaderCompatPolicy.current(), WindowBrightness.current());
 		// v1.6.4 追加：窗口去色带开关（持久化 windowDeband，默认 true）。false 时
 		// window.fsh 走原单次采样路径（无额外采样/噪声，逐 bit 旧行为）。
+		// v1.6.7：该开关同时传给 RenderUtils 选择世界窗口 DEBAND 管线（最终显示
+		// 分辨率平滑+屏幕像素白噪声抖动）；off 时离屏与世界两处都回退旧路径。
 		boolean deband = WindowDeband.current();
 		GpuBufferSlice alphaUniforms = uniformStorage.writeUniform(new WindowInfoUniform(poseStack.last().pose(), true, compat, deband));
 		GpuBufferSlice opaqueUniforms = uniformStorage.writeUniform(new WindowInfoUniform(poseStack.last().pose(), false, compat, deband));

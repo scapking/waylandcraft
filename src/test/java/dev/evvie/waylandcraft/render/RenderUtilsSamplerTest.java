@@ -75,7 +75,7 @@ class RenderUtilsSamplerTest {
 		String java = readRenderUtils();
 		int setups = count(java, "RenderSetup.builder(");
 		int sampled = count(java, ".withTexture(\"Sampler0\", identifier, WINDOW_SAMPLER)");
-		assertTrue(setups >= 8, "应有 6 个自定义窗口管线 + 2 个 Iris 回退 entity 管线的 RenderSetup");
+		assertTrue(setups >= 12, "应有 10 个自定义窗口管线（含 v1.6.7 DEBAND 4 变体）+ 2 个 Iris 回退 entity 管线的 RenderSetup");
 		assertEquals(setups, sampled,
 				"每个 RenderSetup 都必须显式绑定 WINDOW_SAMPLER，不得漏用纹理默认 sampler");
 	}

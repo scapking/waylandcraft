@@ -13,16 +13,24 @@ import dev.evvie.waylandcraft.WaylandCraft;
  * IGN 结构化噪声），让 1 级台阶变成亚像素抖动过渡；文字/图标等高对比边缘的
  * 邻域超出阈值，保持原值。
  *
+ * <p>v1.6.7：离屏纹理级 deband 经 LINEAR 重采样到最终帧缓冲并重新 8-bit 量化后
+ * 不可见（色带又变回硬台阶），故可见的 deband/dither 移到世界着色器
+ * {@code assets/waylandcraft/shaders/core/rendertype_window.fsh} 的 {@code DEBAND}
+ * 路径（最终显示分辨率邻域平滑 + 屏幕像素白噪声 ±0.5 LSB 抖动），由
+ * {@link RenderUtils} 按本开关选择带 {@code DEBAND} 宏的管线；离屏
+ * {@code window.fsh} 保留同开关逻辑以兼容/关闭时逐 bit 旧路径。
+ *
  * <p>本类只放可单测的纯函数/常量：默认开关、严格布尔解析、UBO 标志位换算，以及
  * 当前生效值（{@link #current()}，从 {@code WaylandCraft.instance.settings} 读取；
  * 非捕获/未初始化环境回退 {@link #DEFAULT}）。实际算法与常量见
- * {@code assets/waylandcraft/shaders/window.fsh}；数值必须与下面的常量保持同步
- * （静态自检单测核对）。
+ * {@code assets/waylandcraft/shaders/window.fsh} 与
+ * {@code rendertype_window.fsh}；数值必须与下面的常量保持同步（静态自检单测核对）。
  *
  * <p>开关语义：默认 {@code true}（用户诉求即去除色带）；{@code false} 时 shader 走
  * 原单次采样路径，无额外采样、无抖动噪声，与本功能加入前逐 bit 等价。
- * 覆盖范围：经 {@link WindowFramebuffer} 离屏合成的本地窗口（普通/曲面/弧带/候选
- * 预览/手持/图标等）；观众侧共享窗口纹理上传不经此处。
+ * 覆盖范围：所有经 {@link RenderUtils} 提交的世界窗口正面（本地/共享/虚拟捕获，
+ * flat/曲面/裁切/ArcBox/手持/物品展示框/IME 候选）；离屏 {@code window.fsh}
+ * 仅覆盖经 {@link WindowFramebuffer} 合成的本地窗口纹理。
  */
 public final class WindowDeband {
 

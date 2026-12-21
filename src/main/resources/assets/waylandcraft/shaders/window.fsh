@@ -36,6 +36,10 @@ out vec4 fragColor;
 // viewpoint"）。改为非相干白噪声哈希：无固定空间频率，线性采样缩放后仍呈细颗粒
 // 噪声；±0.5 LSB 幅值与全部 deband 语义（13-tap 邻域平滑/阈值/compat/clamp/alpha/
 // discard、deband<=0.5 关闭分支原单次采样）保持不变。
+// v1.6.7 补充：离屏合成在窗口纹理分辨率上完成，经 LINEAR 重采样+最终 8-bit 量化
+// 后这里的纹理级抖动会被抹平 → 色带重新变回硬台阶。因此最终显示分辨率的可见
+// deband/dither 移至世界着色器 core/rendertype_window.fsh 的 DEBAND 路径；本文件
+// 离屏逻辑保留（与 /wl deband 开关同步，off 时仍逐 bit 走原单次采样路径）。
 // 性能：窗口离屏合成仅在内容更新/tick 更新时执行，13 次 NEAREST 采样成本可忽略。
 // 关闭（deband <= 0.5）走原单次 texture(Sampler0, texCoord) 路径，无额外采样、
 // 无噪声，与加入本功能前逐 bit 等价（红线）。
