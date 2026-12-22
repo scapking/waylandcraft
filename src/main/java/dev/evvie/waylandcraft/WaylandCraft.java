@@ -63,7 +63,6 @@ import net.fabricmc.fabric.api.client.keymapping.v1.KeyMappingHelper;
 import net.fabricmc.fabric.api.client.networking.v1.ClientPlayConnectionEvents;
 import net.fabricmc.fabric.api.client.rendering.v1.level.LevelExtractionContext;
 import net.fabricmc.fabric.api.client.rendering.v1.level.LevelRenderContext;
-import net.fabricmc.fabric.api.client.screen.v1.ScreenEvents;
 import net.fabricmc.fabric.api.client.rendering.v1.level.LevelRenderEvents;
 import net.fabricmc.fabric.api.networking.v1.PacketSender;
 import net.minecraft.ChatFormatting;
@@ -237,10 +236,6 @@ public class WaylandCraft implements ClientModInitializer {
 		
 		WindowItemModel.register();
 		hudRenderer.register();
-		// v1.6.12：无世界界面（标题/多人菜单等）背景之后绘制保持窗口，控件在其上不遮挡。
-		ScreenEvents.AFTER_INIT.register((client, screen, scaledWidth, scaledHeight) ->
-				ScreenEvents.afterBackground(screen).register((scr, ctx, mouseX, mouseY, tickDelta) ->
-						dev.evvie.waylandcraft.gui.MenuWindowOverlay.extract(ctx)));
 		SharedWindowClientHandler.register();
 
 		// 初始化窗口共享管理器
@@ -2015,7 +2010,7 @@ public class WaylandCraft implements ClientModInitializer {
 		lastFocusedToplevel = null;
 		itemManager.reset();
 		// 注意：localHiddenHandles / autoChildHandles / takeovers / 布局排序均保留，
-		// 以便回到世界或进入其他存档时原样恢复窗口（标题界面由 MenuWindowOverlay 显示）。
+		// 以便回到世界或进入其他存档时原样恢复窗口（菜单界面不绘制窗口，保持原版画面）。
 		dev.evvie.waylandcraft.utils.ShutdownTrace.stage(12, "键盘/指针捕获已解除，hover/焦点缓存已清（displays=" + displays.size() + "）");
 		// v1.6.12：不再在断线时终止收养应用树；仅在 JVM 退出（shutdown hook，native 侧
 		// installShutdownHookOnce 已装）时清理。autoLaunch 待发队列停止即可。

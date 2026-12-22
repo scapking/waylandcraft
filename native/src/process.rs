@@ -765,6 +765,163 @@ fn inject_flatpak_env(args: &mut Vec<String>, wayland_display: &str, display: &s
     }
 }
 
+// ═══ v1.6.14 单实例应用隔离（宿主已有同名窗口时仍能在 MC 内创建独立窗口）═══
+//
+// Chromium/Electron 单实例应用通过用户配置目录里的 SingletonLock/SingletonSocket
+// 或私有 D-Bus 查找已有实例；宿主桌面已经开着 Chrome/ZCode/VS Code 时，新进程把
+// 启动请求交给宿主旧实例后退出，我们的 WAYLAND_DISPLAY 上没有新 toplevel。
+// 私有 D-Bus 已隔离 D-Bus 交接，但文件锁仍共享：为这类应用准备独立 profile 目录，
+// 注入 --user-data-dir + 独立 XDG_* 目录（flatpak 额外授权 --filesystem），从而
+// 与宿主实例完全隔离、不杀宿主进程也不共享单实例锁。
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SingleInstanceFamily {
+    Chromium,
+    Electron,
+}
+
+/// 识别 Chromium/Electron 系单实例应用（按 desktop appId / 可执行路径 token）。
+pub fn single_instance_family(app_id: &str, cmd: &str, args: &[String]) -> Option<SingleInstanceFamily> {
+    let app = app_id.to_lowercase();
+    let cmd_l = cmd.to_lowercase();
+    let base = cmd_l.rsplit('/').next().unwrap_or(cmd_l.as_str()).to_string();
+    let mut hay = format!("{} {}", app, cmd_l);
+    for a in args.iter().take(4) {
+        hay.push(' ');
+        hay.push_str(&a.to_lowercase());
+    }
+    // Chromium 系浏览器（Chrome/Chromium/Brave/Vivaldi/Edge/Opera…）
+    for token in ["chrome", "chromium", "brave", "vivaldi", "microsoft-edge", "msedge"] {
+        if hay.contains(token) {
+            return Some(SingleInstanceFamily::Chromium);
+        }
+    }
+    // Electron 系：ZCode、VS Code / VSCodium、Cursor、Discord、Slack 等
+    for token in [
+        "zcode",
+        "vscode",
+        "visual_studio_code",
+        "visualstudiocode",
+        "vscodium",
+        "electron",
+        "cursor",
+        "discord",
+        "slack",
+        "obsidian",
+        "notion",
+    ] {
+        if hay.contains(token) {
+            return Some(SingleInstanceFamily::Electron);
+        }
+    }
+    // VS Code 实际 Exec 是 /usr/share/code/code（basename=code）
+    if base == "code" || cmd_l.contains("/share/code/") || cmd_l.contains("/code/code") {
+        return Some(SingleInstanceFamily::Electron);
+    }
+    None
+}
+
+/// profile 根目录（可用 WAYLANDCRAFT_PROFILE_ROOT 覆盖，便于测试/部署）。
+fn profile_root() -> PathBuf {
+    if let Some(root) = std::env::var_os("WAYLANDCRAFT_PROFILE_ROOT") {
+        if !root.is_empty() {
+            return PathBuf::from(root);
+        }
+    }
+    if let Some(xdg) = std::env::var_os("XDG_DATA_HOME") {
+        if !xdg.is_empty() {
+            return PathBuf::from(xdg).join("waylandcraft").join("profiles");
+        }
+    }
+    if let Some(home) = std::env::var_os("HOME") {
+        return PathBuf::from(home).join(".local/share/waylandcraft/profiles");
+    }
+    std::env::temp_dir().join("waylandcraft-profiles")
+}
+
+fn sanitize_profile_component(raw: &str) -> String {
+    let mut out = String::new();
+    for c in raw.chars() {
+        if c.is_ascii_alphanumeric() || c == '.' || c == '-' || c == '_' {
+            out.push(c);
+        } else {
+            out.push('_');
+        }
+    }
+    if out.is_empty() {
+        out.push_str("app");
+    }
+    out
+}
+
+fn profile_dir_for(app_id: &str, cmd: &str) -> PathBuf {
+    let key = if app_id.is_empty() {
+        cmd.rsplit('/').next().unwrap_or("app")
+    } else {
+        app_id
+    };
+    profile_root().join(sanitize_profile_component(&key.to_lowercase()))
+}
+
+/// profile 环境变量（与宿主 ~/.config / ~/.cache 等隔离；直接/非沙箱应用导出到子进程）。
+pub fn profile_env_entries(profile_dir: &Path) -> Vec<(String, String)> {
+    vec![
+        ("XDG_CONFIG_HOME".to_string(), profile_dir.join("config").to_string_lossy().into_owned()),
+        ("XDG_CACHE_HOME".to_string(), profile_dir.join("cache").to_string_lossy().into_owned()),
+        ("XDG_DATA_HOME".to_string(), profile_dir.join("data").to_string_lossy().into_owned()),
+        ("XDG_STATE_HOME".to_string(), profile_dir.join("state").to_string_lossy().into_owned()),
+    ]
+}
+
+/// 直接 exec 应用：追加独立 user-data-dir 参数。
+pub fn isolate_direct_args(args: &mut Vec<String>, profile_dir: &Path) {
+    let arg = format!("--user-data-dir={}", profile_dir.to_string_lossy());
+    if !args.iter().any(|a| a == &arg || a.starts_with("--user-data-dir=")) {
+        args.push(arg);
+    }
+}
+
+fn find_flatpak_app_pos(args: &[String]) -> Option<usize> {
+    let mut after_run = false;
+    for (i, a) in args.iter().enumerate() {
+        if a == "run" {
+            after_run = true;
+            continue;
+        }
+        if after_run && !a.starts_with('-') {
+            return Some(i);
+        }
+    }
+    None
+}
+
+/// flatpak：在 app_id 之前注入 --filesystem=<profile>，在 app_id 之后注入应用参数。
+pub fn inject_flatpak_profile(args: &mut Vec<String>, profile_dir: &Path) {
+    let Some(app_pos) = find_flatpak_app_pos(args) else { return };
+    let fs_opt = format!("--filesystem={}", profile_dir.to_string_lossy());
+    if !args.iter().any(|a| a == &fs_opt) {
+        args.insert(app_pos, fs_opt);
+    }
+    let app_pos = find_flatpak_app_pos(args).unwrap_or(app_pos);
+    let arg = format!("--user-data-dir={}", profile_dir.to_string_lossy());
+    if !args.iter().any(|a| a == &arg) {
+        args.insert((app_pos + 1).min(args.len()), arg);
+    }
+}
+
+fn prepare_profile(app_id: &str, cmd: &str, args: &[String]) -> Option<(SingleInstanceFamily, PathBuf)> {
+    let family = single_instance_family(app_id, cmd, args)?;
+    let dir = profile_dir_for(app_id, cmd);
+    if let Err(e) = std::fs::create_dir_all(&dir) {
+        log(&format!("[profile] create profile dir failed {}: {}", dir.display(), e));
+        return None;
+    }
+    for child in ["config", "cache", "data", "state"] {
+        let _ = std::fs::create_dir_all(dir.join(child));
+    }
+    Some((family, dir))
+}
+
 /// 写一个调试脚本，启动前先 dump 环境变量到文件
 fn write_env_dump_script(cmd: &str, args: &[String], env_list: &[(String, String)]) -> String {
     let dump_file = format!("/tmp/wlc-env-{}.log", std::process::id());
@@ -829,11 +986,20 @@ pub fn spawn(
 
     let runtime_dir = std::env::var("XDG_RUNTIME_DIR").unwrap_or_else(|_| "/run/user/1000".to_string());
     let session_marker = session_marker_for(&wayland_display);
+    // v1.6.14：宿主已存在同名 Chromium/Electron 实例时，用独立 profile 目录创建
+    // 一个完全独立的实例（不杀宿主、不受宿主单实例锁/D-Bus 交接影响）。
+    let profile = prepare_profile(&app_id, &cmd, &args);
+    if let Some((family, dir)) = profile.as_ref() {
+        log(&format!("[profile] isolating single-instance app={} family={:?} profile={}", app_id, family, dir.display()));
+    }
 
     let mut wrapped_in_dbus_session = false;
     let (final_cmd, final_args) = if app_type == "flatpak" {
         let mut flatpak_args = args.clone();
         inject_flatpak_env(&mut flatpak_args, &wayland_display, &display, &session_marker);
+        if let Some((_family, dir)) = profile.as_ref() {
+            inject_flatpak_profile(&mut flatpak_args, dir);
+        }
         log(&format!("[flatpak] final args={:?}", flatpak_args));
         (cmd.clone(), flatpak_args)
     } else {
@@ -848,7 +1014,14 @@ pub fn spawn(
             log("[snap] universal env injection (ensure snap interfaces wayland/x11/audio-playback are connected)");
         }
         // 非沙箱 / snap: 用 bash -c 包装，强制设置环境变量后 exec
-        let env_list = build_universal_env_list(&wayland_display, &display, &session_marker);
+        let mut env_list = build_universal_env_list(&wayland_display, &display, &session_marker);
+        let mut exec_args = args.clone();
+        if let Some((_family, dir)) = profile.as_ref() {
+            for (k, v) in profile_env_entries(dir) {
+                env_list.push((k, v));
+            }
+            isolate_direct_args(&mut exec_args, dir);
+        }
         log(&format!("[env] will set: {:?}", env_list));
         
         // 构建 bash 命令: export VAR=val; exec cmd args...
@@ -858,7 +1031,7 @@ pub fn spawn(
         // 文件选择器/对话框回退进程内窗口，不再被宿主 portal 开在宿主桌面）。
         // flatpak/snap 沙箱由 should_wrap_in_private_dbus 排除，保持原路径；
         // dbus-run-session 缺失时原样返回（降级）。
-        let raw_argv: Vec<String> = std::iter::once(cmd.clone()).chain(args.iter().cloned()).collect();
+        let raw_argv: Vec<String> = std::iter::once(cmd.clone()).chain(exec_args.iter().cloned()).collect();
         let exec_argv = wrap_portal_isolated_exec(&raw_argv, *DBUS_RUN_SESSION);
         wrapped_in_dbus_session = exec_argv != raw_argv;
         if wrapped_in_dbus_session {
@@ -1639,5 +1812,57 @@ mod tests {
         // （注：本测试与登记表共享进程全局状态，但纯单测进程里 spawn 从未发生，表恒空。）
         terminate_all_adopted();
         assert!(list_adopted().is_empty());
+    }
+
+    // ── v1.6.14 单实例 profile 隔离（纯函数）──────────────────────
+
+    #[test]
+    fn single_instance_family_detects_chrome_zcode_vscode_only() {
+        let empty: Vec<String> = Vec::new();
+        assert_eq!(single_instance_family("com.google.Chrome", "/usr/bin/flatpak", &empty), Some(SingleInstanceFamily::Chromium));
+        assert_eq!(single_instance_family("chromium", "/usr/bin/chromium", &empty), Some(SingleInstanceFamily::Chromium));
+        assert_eq!(single_instance_family("zcode", "/home/server/ZCode-4.2.1-linux-x64.AppImage", &empty), Some(SingleInstanceFamily::Electron));
+        assert_eq!(single_instance_family("com.microsoft.VSCode", "/usr/share/code/code", &empty), Some(SingleInstanceFamily::Electron));
+        assert_eq!(single_instance_family("code", "/usr/bin/code", &empty), Some(SingleInstanceFamily::Electron));
+        assert_eq!(single_instance_family("org.gnome.Terminal", "gnome-terminal", &empty), None);
+        assert_eq!(single_instance_family("firefox", "/usr/lib/firefox/firefox", &empty), None);
+    }
+
+    #[test]
+    fn profile_isolation_injects_direct_and_flatpak_args() {
+        let profile = Path::new("/tmp/wc-profile-test/com.google.Chrome");
+        let mut direct = vec!["--new-window".to_string()];
+        isolate_direct_args(&mut direct, profile);
+        assert_eq!(direct.len(), 2);
+        assert_eq!(direct[1], "--user-data-dir=/tmp/wc-profile-test/com.google.Chrome");
+        // 重复调用幂等
+        isolate_direct_args(&mut direct, profile);
+        assert_eq!(direct.len(), 2);
+
+        let mut fp = vec![
+            "run".to_string(),
+            "--branch=stable".to_string(),
+            "com.google.Chrome".to_string(),
+            "--some-app-arg".to_string(),
+        ];
+        inject_flatpak_profile(&mut fp, profile);
+        let fs = "--filesystem=/tmp/wc-profile-test/com.google.Chrome";
+        let ud = "--user-data-dir=/tmp/wc-profile-test/com.google.Chrome";
+        let fs_pos = fp.iter().position(|a| a == fs).expect("missing --filesystem");
+        let app_pos = fp.iter().position(|a| a == "com.google.Chrome").expect("missing app id");
+        let ud_pos = fp.iter().position(|a| a == ud).expect("missing --user-data-dir");
+        assert!(fs_pos < app_pos, "filesystem option must precede app id: {fp:?}");
+        assert!(ud_pos > app_pos, "user-data-dir must follow app id: {fp:?}");
+    }
+
+    #[test]
+    fn profile_env_entries_separate_xdg_dirs() {
+        let p = Path::new("/tmp/wc-profile-test/zcode");
+        let env = profile_env_entries(p);
+        let keys: Vec<&str> = env.iter().map(|(k, _)| k.as_str()).collect();
+        for expected in ["XDG_CONFIG_HOME", "XDG_CACHE_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME"] {
+            assert!(keys.contains(&expected), "missing {expected}");
+        }
+        assert!(env.iter().any(|(k, v)| k == "XDG_CONFIG_HOME" && v == "/tmp/wc-profile-test/zcode/config"));
     }
 }

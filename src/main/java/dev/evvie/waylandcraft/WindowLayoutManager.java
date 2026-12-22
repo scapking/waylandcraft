@@ -57,8 +57,14 @@ public class WindowLayoutManager {
 	/** 下一个新窗口的交替序号（0=核心锚已预留给首个窗口；1=右1, 2=左1, 3=右2, 4=左2…，奇右偶左） */
 	private int nextAltIndex = 1;
 
-	/** 每层窗口数（cube: perFace×4；sphere: 每个纬度圈数量），用于上/下换层 */
+	/** 每层窗口数（cube: perFace×4；sphere: 每圈数量），用于上/下换层 */
 	private final List<Integer> layerSizes = new ArrayList<>();
+
+	/** v1.6.14 圆环求解缓存：窗口宽度/顺序/间距/template 不变时复用半径与角度，避免每帧数值求解。 */
+	private String ringCacheKey = null;
+	private double ringCacheRadius = 0;
+	private List<double[]> ringCacheAnglesAlt = new ArrayList<>();
+	private List<Integer> ringCacheSizes = new ArrayList<>();
 
 	public WindowLayoutManager(WaylandCraft wlc) {
 		this.wlc = wlc;
@@ -587,16 +593,19 @@ public class WindowLayoutManager {
 		return previousLayerMaxTop + Math.max(0, stackSpacing) + thisLayerMaxHeight / 2.0;
 	}
 
-	// ==================== cube 方块模板 ====================
+	// ==================== 圆形布局公共求解器（cube / sphere 共用） ====================
 
-	/** 环上槽位：固定角度 + 该窗口实际世界宽度（格）。 */
+	/** 环上槽位：角度 + 该窗口实际世界宽度（格）。 */
 	record RingSlot(double angleRad, double widthBlocks) {}
 
+	/** 单圈窗口在圆周上的物理数据（宽度按顺时针顺序）。 */
+	private record LayerRingData(List<WindowDisplay> windowsAlt, int[] physicalAltIndex,
+			double[] widthsPhysical, double layerMaxHeight) {}
+
+	private static final double MIN_GAP_EPS = 1e-4;
+
 	/**
-	 * v1.6.12 纯函数：旧交替顺序的整圈槽位角（弧度，索引 0..count-1）。
-	 * 0=正面核心，随后右1/左1/右2/左2…；count=8 时逐值等于旧固定槽位
-	 * [0, +45, -45, +90, -90, +135, -135, 180]；count<8 时按等分整圈铺满，
-	 * 解决窗口少时只挤在正面一段、不成完整圆的问题。
+	 * v1.6.12 纯函数：旧交替顺序的整圈槽位角（供兼容/测试；等宽 8 窗即旧固定槽位）。
 	 */
 	static double[] alternatingSlotAngles(int count) {
 		if(count <= 0) return new double[0];
@@ -612,6 +621,22 @@ public class WindowLayoutManager {
 		return angles;
 	}
 
+	/**
+	 * v1.6.14：cube 旧交替顺序（正面核心→右1→…→左1…）映射到圆周顺时针物理顺序。
+	 * 返回的数组是 alt 序号：例如 8 → [0,1,3,5,7,6,4,2]（等宽时角度正好 0/45/90/...）。
+	 */
+	static int[] cubePhysicalAltOrder(int count) {
+		int[] out = new int[Math.max(0, count)];
+		if(count <= 0) return out;
+		int p = 0;
+		out[p++] = 0;
+		for(int i = 1; i < count; i += 2) out[p++] = i;
+		for(int i = count - 1; i >= 2; i--) {
+			if((i & 1) == 0) out[p++] = i;
+		}
+		return out;
+	}
+
 	/** 槽位在半径 radius 下的俯视切向线段 [ax, az, bx, bz]。 */
 	private static double[] ringSegment(RingSlot slot, double radius) {
 		double a = slot.angleRad();
@@ -623,9 +648,14 @@ public class WindowLayoutManager {
 		return new double[] { cx - tx * half, cz - tz * half, cx + tx * half, cz + tz * half };
 	}
 
+	static double slotPairGap(double radius, double angle, double widthA, double widthB) {
+		double[] a = ringSegment(new RingSlot(0.0, widthA), radius);
+		double[] b = ringSegment(new RingSlot(angle, widthB), radius);
+		return segmentDistance2D(a[0], a[1], a[2], a[3], b[0], b[1], b[2], b[3]);
+	}
+
 	/**
 	 * 纯函数：槽位布局在半径 radius 下任意两窗最近点距离（2D 俯视，格）。
-	 * 用真实矩形切向线段最近距离，不再假设固定槽角公式；(单窗无相邻返回 +∞)。
 	 */
 	static double ringMinGap(List<RingSlot> slots, double radius) {
 		if(slots == null || slots.size() < 2) return Double.POSITIVE_INFINITY;
@@ -642,13 +672,11 @@ public class WindowLayoutManager {
 	}
 
 	/**
-	 * 纯函数：求满足 sprites 最近点净距 ≥ spacing 的最小半径（二分）。
-	 * 旧公式 (W+gap)/(2·sin(22.5°)) 在默认尺寸下给 13.90 但实际净距仅 1.18；
-	 * 此函数按真实几何求值（8 槽 1024×648 → 约 12.88，净距 0.40）。
+	 * 纯函数：固定槽位列表最小半径（旧测试/兼容入口）。
 	 */
 	static double requiredRingRadius(List<RingSlot> slots, double spacing) {
-		if(slots == null || slots.size() < 2) return 0.0;
-		double target = Math.max(spacing, 1e-6);
+		if(slots == null || slots.size() < 2) return Double.NaN;
+		double target = Math.max(spacing, MIN_GAP_EPS);
 		double maxW = 0;
 		for(RingSlot slot : slots) maxW = Math.max(maxW, slot.widthBlocks());
 		double hi = Math.max(1.0, maxW + target);
@@ -664,16 +692,246 @@ public class WindowLayoutManager {
 	}
 
 	/**
-	 * v1.6.12 纯函数：cube 环最终半径选择。
-	 * 3 窗及以上严格按真实最近点净距 = spacing 求解（保证实际间距就是 0.4 格，
-	 * 不再被 layoutRadius 下限放大成 1.2+）；1~2 窗几何上过近/退化，用 layoutRadius 落位。
+	 * v1.6.14 纯函数：给定半径、两个相邻窗口宽度与目标间距，求使两矩形切向线段
+	 * 最近点距离恰好等于间距的最小圆心角间隔（弧度）。半径不足（对侧仍不够）返回 +∞。
 	 */
-	static double cubeRadius(double requiredRadius, int windowCount, double configuredRadius) {
-		if(windowCount <= 2 || requiredRadius <= 0.0) {
-			return Math.max(1.0, configuredRadius);
+	static double separationForGap(double radius, double widthA, double widthB, double requestedGap) {
+		double target = Math.max(requestedGap, MIN_GAP_EPS);
+		if(radius <= 0) return Double.POSITIVE_INFINITY;
+		if(slotPairGap(radius, Math.PI, widthA, widthB) < target) return Double.POSITIVE_INFINITY;
+		double lo = 0.0;
+		double hi = Math.PI;
+		for(int it = 0; it < 58; it++) {
+			double mid = (lo + hi) / 2.0;
+			if(slotPairGap(radius, mid, widthA, widthB) >= target) hi = mid;
+			else lo = mid;
 		}
-		return Math.max(1.0, requiredRadius);
+		return (lo + hi) / 2.0;
 	}
+
+	/** 纯函数：一圈宽度（按顺时针物理顺序）在半径 radius 按全部相邻对净距 gap 闭合所需总角。 */
+	static double totalAngleForGap(double radius, double[] widthsPhysical, double gap) {
+		int n = widthsPhysical == null ? 0 : widthsPhysical.length;
+		if(n < 2) return 0.0;
+		double total = 0.0;
+		for(int i = 0; i < n; i++) {
+			double sep = separationForGap(radius, widthsPhysical[i], widthsPhysical[(i + 1) % n], gap);
+			if(!Double.isFinite(sep)) return Double.POSITIVE_INFINITY;
+			total += sep;
+		}
+		return total;
+	}
+
+	/**
+	 * v1.6.14 核心算法：按每个窗口真实宽度求一圈精确闭合半径：
+	 * 相邻矩形切向线段最近点净距 = spacing，全部相邻对（含首尾环绕）总角 = 2π。
+	 * 宽度不同则自动分配角度（宽窗占角大、窄窗占角小），圆始终完整且每处净距精确。
+	 */
+	static double solveRingRadius(double[] widthsPhysical, double spacing) {
+		int n = widthsPhysical == null ? 0 : widthsPhysical.length;
+		if(n < 3) return 0.0;
+		double target = Math.max(spacing, MIN_GAP_EPS);
+		double sumW = 0, maxW = 0;
+		for(double w : widthsPhysical) { sumW += w; maxW = Math.max(maxW, w); }
+		double hi = Math.max(1.0, maxW + sumW / Math.max(1, n));
+		int guard = 0;
+		while(totalAngleForGap(hi, widthsPhysical, target) > Math.PI * 2.0 && guard++ < 80) {
+			hi *= 1.5;
+		}
+		double lo = 0.0;
+		for(int it = 0; it < 62; it++) {
+			double mid = (lo + hi) / 2.0;
+			if(totalAngleForGap(mid, widthsPhysical, target) <= Math.PI * 2.0) hi = mid;
+			else lo = mid;
+		}
+		return hi;
+	}
+
+	/**
+	 * v1.6.14：在共享半径 radius 下求本圈实际均匀净距 ≥ minSpacing 使总角闭合 2π。
+	 * 半径由最大需求圈层决定；其他圈层以稍大于设定间距的均匀净距贴满整圆
+	 * （避免某层较窄时留一个突兀大缺口）。
+	 */
+	static double solveUniformGapAtRadius(double[] widthsPhysical, double radius, double minSpacing) {
+		double base = Math.max(minSpacing, MIN_GAP_EPS);
+		if(totalAngleForGap(radius, widthsPhysical, base) >= Math.PI * 2.0) return base;
+		double lo = base;
+		double hi = Math.max(base * 2.0, 1.0);
+		int guard = 0;
+		while(totalAngleForGap(radius, widthsPhysical, hi) < Math.PI * 2.0 && guard++ < 80) hi *= 2.0;
+		for(int it = 0; it < 58; it++) {
+			double mid = (lo + hi) / 2.0;
+			if(totalAngleForGap(radius, widthsPhysical, mid) >= Math.PI * 2.0) hi = mid;
+			else lo = mid;
+		}
+		return (lo + hi) / 2.0;
+	}
+
+	/** 按物理顺时针宽度与净距，依次累加角度（第 0 个在 0 弧度）。 */
+	static double[] solvePhysicalAngles(double[] widthsPhysical, double radius, double gap) {
+		int n = widthsPhysical == null ? 0 : widthsPhysical.length;
+		double[] angles = new double[n];
+		if(n <= 1) return angles;
+		if(n == 2) {
+			angles[1] = Math.PI;
+			return angles;
+		}
+		for(int i = 1; i < n; i++) {
+			double sep = separationForGap(radius, widthsPhysical[i - 1], widthsPhysical[i], gap);
+			if(!Double.isFinite(sep)) sep = Math.PI * 2.0 / n; // 防御（正常由半径求解保证）
+			angles[i] = angles[i - 1] + sep;
+		}
+		return angles;
+	}
+
+	// ==================== cube / sphere 统一圆形排布 ====================
+
+	/**
+	 * v1.6.14：cube（旧交替顺序）与 sphere 共用精细圆环求解：
+	 * - 每圈最多 8 个（第一圈上限 8，第 9 个起第二圈向上）
+	 * - 宽度取逻辑显示世界宽度；按真实矩形最近点精确分配角度，净距 = layoutSpacing
+	 * - 所有圈层共享半径 = 各圈最小闭合半径最大值；其余圈在共享半径下均匀补足整圆
+	 * - 垂直层距 0.4 由 applyLayerHeights（stackLayerCenterY）精确保证
+	 */
+	private void arrangeCircular(List<WindowDisplay> list, boolean cubeOrder, int layerSize) {
+		WaylandCraftSettings s = wlc.settings;
+		double spacing = Math.max(0, s.getLayoutSpacing());
+		double stackSpacing = Math.max(0, s.getLayoutStackSpacing());
+		double fallbackRadius = s.getLayoutRadius();
+		Vec3 center = centerPos();
+		double baseYaw = centerYawRad();
+
+		int maxLayer = 0;
+		for(WindowDisplay d : list) {
+			int si = d.layoutAltIndex < 0 ? 0 : d.layoutAltIndex;
+			maxLayer = Math.max(maxLayer, si / layerSize);
+		}
+		List<LayerRingData> layers = new ArrayList<>();
+		List<Integer> sizes = new ArrayList<>();
+		List<Double> maxHeights = new ArrayList<>();
+		StringBuilder key = new StringBuilder();
+		key.append(cubeOrder ? 'C' : 'S').append('|').append(layerSize).append('|')
+				.append(Double.doubleToLongBits(spacing)).append('|').append(Double.doubleToLongBits(fallbackRadius));
+		for(int l = 0; l <= maxLayer; l++) {
+			List<WindowDisplay> windowsAlt = new ArrayList<>();
+			for(WindowDisplay d : list) {
+				int si = d.layoutAltIndex < 0 ? 0 : d.layoutAltIndex;
+				if(si / layerSize == l) windowsAlt.add(d);
+			}
+			if(windowsAlt.isEmpty()) continue;
+			int m = windowsAlt.size();
+			sizes.add(m);
+			double layerMaxH = 0;
+			for(WindowDisplay d : windowsAlt) layerMaxH = Math.max(layerMaxH, worldHeight(d));
+			maxHeights.add(layerMaxH);
+			int[] physIdx = cubeOrder ? cubePhysicalAltOrder(m) : identityOrder(m);
+			double[] widthsPhysical = new double[m];
+			key.append(';').append(m);
+			for(int i = 0; i < m; i++) {
+				int altIdx = physIdx[i];
+				double w = worldWidth(windowsAlt.get(altIdx));
+				widthsPhysical[i] = w;
+				key.append(':').append(Double.doubleToLongBits(w));
+			}
+			layers.add(new LayerRingData(windowsAlt, physIdx, widthsPhysical, layerMaxH));
+		}
+		if(layers.isEmpty()) {
+			layerSizes.clear();
+			return;
+		}
+
+		double radius;
+		List<double[]> anglesAlt;
+		String keyStr = key.toString();
+		if(keyStr.equals(ringCacheKey) && ringCacheSizes.size() == sizes.size()) {
+			radius = ringCacheRadius;
+			anglesAlt = ringCacheAnglesAlt;
+		}
+		else {
+			double requiredRadius = 0;
+			for(LayerRingData layer : layers) {
+				if(layer.windowsAlt().size() >= 3) {
+					requiredRadius = Math.max(requiredRadius,
+							solveRingRadius(layer.widthsPhysical(), spacing));
+				}
+			}
+			radius = requiredRadius > 0 ? Math.max(1.0, requiredRadius) : Math.max(1.0, fallbackRadius);
+			anglesAlt = new ArrayList<>();
+			for(LayerRingData layer : layers) {
+				int m = layer.windowsAlt().size();
+				double[] anglesPhysical;
+				if(m <= 1) {
+					anglesPhysical = new double[m];
+				}
+				else if(m == 2) {
+					anglesPhysical = new double[] { 0.0, Math.PI };
+				}
+				else {
+					double targetGap = solveUniformGapAtRadius(layer.widthsPhysical(), radius, spacing);
+					anglesPhysical = solvePhysicalAngles(layer.widthsPhysical(), radius, targetGap);
+				}
+				double[] altAngles = new double[m];
+				int[] physIdx = layer.physicalAltIndex();
+				for(int i = 0; i < m; i++) {
+					altAngles[physIdx[i]] = anglesPhysical[i];
+				}
+				anglesAlt.add(altAngles);
+			}
+			ringCacheKey = keyStr;
+			ringCacheRadius = radius;
+			ringCacheAnglesAlt = anglesAlt;
+			ringCacheSizes = new ArrayList<>(sizes);
+		}
+
+		for(int li = 0; li < layers.size(); li++) {
+			LayerRingData layer = layers.get(li);
+			double[] angles = anglesAlt.get(li);
+			List<WindowDisplay> windows = layer.windowsAlt();
+			for(int i = 0; i < windows.size(); i++) {
+				WindowDisplay d = windows.get(i);
+				double angle = baseYaw + (i < angles.length ? angles[i] : 0.0);
+				double x = center.x + radius * Math.sin(angle);
+				double z = center.z + radius * Math.cos(angle);
+				d.pivot = new Vec3(x, center.y, z); // Y 由 applyLayerHeights 统一设置
+				orientToCenter(d, center);
+			}
+		}
+
+		layerSizes.addAll(sizes);
+		List<WindowDisplay> sorted = new ArrayList<>(list);
+		final int fs = layerSize;
+		sorted.sort(java.util.Comparator.comparingInt(d -> cubeLayerOf(d.layoutAltIndex, fs)));
+		applyLayerHeights(sorted, sizes, maxHeights, center.y, stackSpacing);
+	}
+
+	private static int[] identityOrder(int count) {
+		int[] out = new int[Math.max(0, count)];
+		for(int i = 0; i < out.length; i++) out[i] = i;
+		return out;
+	}
+
+	private void arrangeCube(List<WindowDisplay> list) {
+		WaylandCraftSettings s = wlc.settings;
+		int perFace = Math.max(1, s.getLayoutCubePerFace());
+		// 第一圈上限 8；第二圈继续（旧交替顺序）。
+		int layerSize = Math.min(8, perFace * 4);
+		arrangeCircular(list, true, layerSize);
+	}
+
+	/** ⑨ 纯函数（可单测）：cube 模板交替序号 → 层号（负序号钳 0）。 */
+	static int cubeLayerOf(int layoutAltIndex, int layerSize) {
+		int si = layoutAltIndex < 0 ? 0 : layoutAltIndex;
+		return si / layerSize;
+	}
+
+	private void arrangeSphere(List<WindowDisplay> list) {
+		// v1.6.14：sphere 也走同一精确圆环求解器（每圈最多 8，顺序沿圆周连续），
+		// 不再使用旧的 angleSpan 近似升层逻辑。
+		arrangeCircular(list, false, 8);
+	}
+
+	// ==================== 旧几何工具（测试/兼容） ====================
+
 
 	private static double pointSegmentDistance2D(double px, double pz, double ax, double az, double bx, double bz) {
 		double abx = bx - ax;
@@ -708,145 +966,6 @@ public class WindowLayoutManager {
 
 	private static double cross2D(double ax, double az, double bx, double bz) {
 		return ax * bz - az * bx;
-	}
-
-	/**
-	 * 方块布局（角度制/VR 屏墙）：每层最多 8 个窗口（第一圈上限 8，第二圈继续），
-	 * 每圈按旧交替顺序铺满整圈；半径由全部圈层真实矩形最近点净距=spacing 求得。
-	 * 围绕中心均匀分布一整圈（4 面，每面 perFace 个，面中心朝 baseYaw 的 4 个方向）。
-	 * 半径自适应：若窗口角宽大于槽位角宽（会重叠），自动增大半径（接受边界宽），
-	 * 不缩放窗口。相邻窗口（含拐角）弦长 ≥ 窗口宽 + spacing，永不重叠。
-	 */
-	private void arrangeCube(List<WindowDisplay> list) {
-		WaylandCraftSettings s = wlc.settings;
-		double spacing = Math.max(0, s.getLayoutSpacing());
-		double stackSpacing = Math.max(0, s.getLayoutStackSpacing());
-		int perFace = Math.max(1, s.getLayoutCubePerFace());
-		Vec3 center = centerPos();
-		double baseYaw = centerYawRad();
-
-		// v1.6.12：第一圈上限 8（旧交替顺序 0,+45,-45,...）；第二圈起继续。
-		int layerSize = Math.min(8, perFace * 4);
-
-		int maxLayer = 0;
-		for(WindowDisplay d : list) {
-			int si = d.layoutAltIndex < 0 ? 0 : d.layoutAltIndex;
-			maxLayer = Math.max(maxLayer, si / layerSize);
-		}
-		// 每圈：按圈内实际窗口数取整圈等分槽位（旧交替顺序；8 个时与旧固定槽位一致），
-		// 半径用全部圈层所有窗口实际宽度 + 真实矩形最近点净距求全局最小半径。
-		List<Integer> sizes = new ArrayList<>();
-		List<Double> maxHeights = new ArrayList<>();
-		double requiredRadius = 0;
-		for(int l = 0; l <= maxLayer; l++) {
-			List<WindowDisplay> layerWindows = new ArrayList<>();
-			for(WindowDisplay d : list) {
-				int si = d.layoutAltIndex < 0 ? 0 : d.layoutAltIndex;
-				if(si / layerSize == l) layerWindows.add(d);
-			}
-			if(layerWindows.isEmpty()) continue;
-			sizes.add(layerWindows.size());
-			double layerMaxH = 0;
-			for(WindowDisplay d : layerWindows) layerMaxH = Math.max(layerMaxH, worldHeight(d));
-			maxHeights.add(layerMaxH);
-			double[] angles = alternatingSlotAngles(layerWindows.size());
-			// 若该圈不足 layerSize（最后半圈），用窗口在圈内原槽位顺序连续铺满整圈。
-			List<RingSlot> slots = new ArrayList<>();
-			for(int i = 0; i < layerWindows.size(); i++) {
-				WindowDisplay d = layerWindows.get(i);
-				slots.add(new RingSlot(baseYaw + angles[i], worldWidth(d)));
-			}
-			requiredRadius = Math.max(requiredRadius, requiredRingRadius(slots, spacing));
-		}
-		double radius = cubeRadius(requiredRadius, list.size(), s.getLayoutRadius());
-
-		for(int l = 0; l <= maxLayer; l++) {
-			List<WindowDisplay> layerWindows = new ArrayList<>();
-			for(WindowDisplay d : list) {
-				int si = d.layoutAltIndex < 0 ? 0 : d.layoutAltIndex;
-				if(si / layerSize == l) layerWindows.add(d);
-			}
-			if(layerWindows.isEmpty()) continue;
-			double[] angles = alternatingSlotAngles(layerWindows.size());
-			for(int i = 0; i < layerWindows.size(); i++) {
-				WindowDisplay d = layerWindows.get(i);
-				double angle = baseYaw + angles[i];
-				double x = center.x + radius * Math.sin(angle);
-				double z = center.z + radius * Math.cos(angle);
-				d.pivot = new Vec3(x, center.y, z); // Y 由 applyLayerHeights 统一设置
-				orientToCenter(d, center);
-			}
-		}
-
-		layerSizes.addAll(sizes);
-		// 按层排序后再施加垂直层高/地面钳制（与 sizes/maxHeights 顺序一致）。
-		List<WindowDisplay> sorted = new ArrayList<>(list);
-		final int fs = layerSize;
-		sorted.sort(java.util.Comparator.comparingInt(d -> cubeLayerOf(d.layoutAltIndex, fs)));
-		applyLayerHeights(sorted, sizes, maxHeights, center.y, stackSpacing);
-	}
-
-	/** ⑨ 纯函数（可单测）：cube 模板交替序号 → 层号（负序号钳 0，与水平摆位/分组循环同口径） */
-	static int cubeLayerOf(int layoutAltIndex, int layerSize) {
-		int si = layoutAltIndex < 0 ? 0 : layoutAltIndex;
-		return si / layerSize;
-	}
-
-	// ==================== sphere 圆球模板（VR） ====================
-
-	/**
-	 * 圆球布局（VR 屏墙）：以初始化坐标为圆心，窗口围绕中心分层排布。
-	 * 水平：窗口按角度连续排布，相邻窗口中心弦长 ≥ 窗口宽 + spacing，永不重叠。
-	 * 垂直：下一层中心 Y = 本层中心 Y + (本层最大高 + 下一层最大高)/2 + stackSpacing。
-	 * 半径自适应：若 layoutRadius 放不下最宽窗口，自动增大半径。
-	 * 窗口始终竖直放置（法线水平指向中心、down 向下），中心对齐眼睛高度，不斜。
-	 */
-	private void arrangeSphere(List<WindowDisplay> list) {
-		WaylandCraftSettings s = wlc.settings;
-		double spacing = Math.max(0, s.getLayoutSpacing());
-		double stackSpacing = Math.max(0, s.getLayoutStackSpacing());
-		double baseYaw = centerYawRad();
-		Vec3 center = centerPos();
-
-		// 半径自适应：至少使最宽窗口 half < 1（能放下）
-		double radius = Math.max(1.0, s.getLayoutRadius());
-		double maxW = 0;
-		for(WindowDisplay d : list) {
-			maxW = Math.max(maxW, worldWidth(d));
-		}
-		double need = (maxW + spacing) / 2.0;
-		if(need >= radius) radius = need / 0.9999;
-
-		List<Integer> sizes = new ArrayList<>();
-		List<Double> maxHeights = new ArrayList<>();
-		int i = 0;
-		while(i < list.size()) {
-			double lon = 0;
-			int count = 0;
-			double layerMaxH = 0;
-			while(i < list.size()) {
-				WindowDisplay d = list.get(i);
-				double h = worldHeight(d);
-				double span = angleSpan(d, radius, spacing);
-				if(lon + span > 2 * Math.PI + 1e-9 && count > 0) break; // 圈满，升层
-
-				double angle = baseYaw + lon + span / 2.0;
-				double x = center.x + radius * Math.sin(angle);
-				double z = center.z + radius * Math.cos(angle);
-				d.pivot = new Vec3(x, center.y, z); // Y 由 applyLayerHeights 统一设置
-				orientToCenter(d, center);
-
-				lon += span;
-				count++;
-				layerMaxH = Math.max(layerMaxH, h);
-				i++;
-			}
-			sizes.add(count);
-			maxHeights.add(layerMaxH);
-		}
-
-		layerSizes.addAll(sizes);
-		applyLayerHeights(list, sizes, maxHeights, center.y, stackSpacing);
 	}
 
 	/** 窗口世界尺寸统计（给命令用） */

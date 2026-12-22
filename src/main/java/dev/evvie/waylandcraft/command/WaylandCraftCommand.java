@@ -745,7 +745,7 @@ public class WaylandCraftCommand {
 			" §e/wl template save|savep <名>§7 · §e/wl template apply|applyp <名>§7 · §e/wl template list|remove|removep§7 — 布局模板§r",
 			"§b▍自动布局§r",
 			" §e/wl layout init [<x> <y> <z> [yaw]]§7 — 固定布局中心与朝向（无参=玩家位置；坐标固定，可继续放多个窗口）§r",
-			" §e/wl layout cube|sphere§7 — 切换方块/圆球模板并开启；方块第一圈最多 8 个、第二圈继续，旧交替顺序、间距 0.4§r",
+			" §e/wl layout cube|sphere§7 — 切换方块（旧交替顺序）/圆球模板并开启；同一精确圆环求解：每圈最多 8 个、第二圈继续，按全部窗口真实宽度分配角度，间距精确 0.4/配置值、层距 0.4§r",
 			" §e/wl layout on|off|toggle|status§7 — 开关/查看布局（半径按全部圈层真实窗口尺寸自动适配）§r",
 			" §e/wl layout list|add <窗>|remove <窗>|core <窗>§7 — 查看/手动指定布局窗口与核心窗口§r",
 			"§b▍共享与权限§r",

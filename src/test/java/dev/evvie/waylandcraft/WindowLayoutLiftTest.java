@@ -105,11 +105,7 @@ class WindowLayoutLiftTest {
 		assertEquals(d.heightBlocks(), WindowLayoutManager.worldHeight(d), 0.0);
 	}
 
-	// ===== v1.6.12 旧交替顺序 + 第一圈≤8 + 真实间距 0.4 + 层间距 0.4 =====
-
-	private static WindowLayoutManager.RingSlot slot(double angleDeg, double width) {
-		return new WindowLayoutManager.RingSlot(Math.toRadians(angleDeg), width);
-	}
+	// ===== v1.6.14 精确宽度感知圆环求解（cube 旧交替顺序 / sphere 共用） =====
 
 	@Test
 	void alternatingSlotAnglesPreserveOldOrderAndFillFullCircle() {
@@ -133,67 +129,101 @@ class WindowLayoutLiftTest {
 	}
 
 	@Test
-	void ringRadiusIsTrueNearestPointDistance() {
-		List<WindowLayoutManager.RingSlot> slots8 = new ArrayList<>();
-		double[] angles = WindowLayoutManager.alternatingSlotAngles(8);
-		for(double a : angles) slots8.add(new WindowLayoutManager.RingSlot(a, 10.24));
-		// 旧公式 (W+gap)/(2·sin(22.5°)) ≈13.90 但实际净距仅 ~1.18（不是 0.4）
-		double legacy = (10.24 + 0.4) / (2 * Math.sin(Math.toRadians(22.5)));
-		assertEquals(13.9018, legacy, 1e-3);
-		assertEquals(1.178, WindowLayoutManager.ringMinGap(slots8, legacy), 0.02);
-		// 真实矩形最近点求解：净距正好 0.4，半径 ~12.88
-		double r = WindowLayoutManager.requiredRingRadius(slots8, 0.4);
-		assertTrue(r > 12.7 && r < 13.0, "radius=" + r);
-		assertTrue(WindowLayoutManager.ringMinGap(slots8, r) >= 0.4 - 1e-9);
-		// 4 窗整圈 90° 等分所需半径更小（圆完整且不过大）
-		List<WindowLayoutManager.RingSlot> slots4 = new ArrayList<>();
-		for(double a : WindowLayoutManager.alternatingSlotAngles(4)) {
-			slots4.add(new WindowLayoutManager.RingSlot(a, 10.24));
+	void cubePhysicalOrderMatchesOldAlternatingSlotsForEqualWidths() {
+		int[] order = WindowLayoutManager.cubePhysicalAltOrder(8);
+		int[] expectedOrder = { 0, 1, 3, 5, 7, 6, 4, 2 };
+		for(int i = 0; i < 8; i++) assertEquals(expectedOrder[i], order[i], "physical order idx=" + i);
+		double w = 10.24;
+		double R = WindowLayoutManager.solveRingRadius(new double[] { w, w, w, w, w, w, w, w }, 0.4);
+		assertTrue(R > 12.8 && R < 13.0, "8 窗真实半径=" + R);
+		double[] physAngles = WindowLayoutManager.solvePhysicalAngles(new double[] { w, w, w, w, w, w, w, w }, R, 0.4);
+		double[] altAngles = new double[8];
+		for(int i = 0; i < 8; i++) altAngles[order[i]] = physAngles[i];
+		double[] expectedDeg = { 0, 45, -45, 90, -90, 135, -135, -180 };
+		for(int i = 0; i < 8; i++) {
+			double deg = Math.toDegrees(altAngles[i]);
+			double norm = ((deg + 180) % 360 + 360) % 360 - 180;
+			assertEquals(expectedDeg[i], norm, 1e-6, "旧交替槽位 idx=" + i);
 		}
-		double r4 = WindowLayoutManager.requiredRingRadius(slots4, 0.4);
-		assertTrue(r4 > 5.0 && r4 < 6.0, "4 窗 radius=" + r4);
-		assertTrue(WindowLayoutManager.ringMinGap(slots4, r4) >= 0.4 - 1e-9);
+		// 4 窗：物理顺序 [0,1,3,2] → 旧标签 0,+90,-90,180
+		int[] order4 = WindowLayoutManager.cubePhysicalAltOrder(4);
+		assertEquals(0, order4[0]);
+		assertEquals(1, order4[1]);
+		assertEquals(3, order4[2]);
+		assertEquals(2, order4[3]);
 	}
 
 	@Test
-	void radiusUsesWidestWindowAcrossAllLayers() {
-		List<WindowLayoutManager.RingSlot> narrow = new ArrayList<>();
-		List<WindowLayoutManager.RingSlot> mixed = new ArrayList<>();
-		for(double a : WindowLayoutManager.alternatingSlotAngles(8)) {
-			narrow.add(new WindowLayoutManager.RingSlot(a, 10.24));
-			mixed.add(new WindowLayoutManager.RingSlot(a, 10.24));
+	void equalWidthRingClosesAtExactConfiguredGap() {
+		for(int n : new int[] { 3, 4, 6, 8 }) {
+			double w = 10.24;
+			double gap = 0.4;
+			double[] widths = new double[n];
+			java.util.Arrays.fill(widths, w);
+			double R = WindowLayoutManager.solveRingRadius(widths, gap);
+			double expected = switch(n) { case 3 -> 3.187; case 4 -> 5.403; case 6 -> 9.268; default -> 12.883; };
+			assertEquals(expected, R, 0.01, "n=" + n + " radius");
+			double[] angles = WindowLayoutManager.solvePhysicalAngles(widths, R, gap);
+			assertEquals(Math.PI * 2, angles[n - 1] + Math.PI * 2 / n, 1e-4, "n=" + n + " 闭合 360°");
+			for(int i = 0; i < n; i++) {
+				double sep = i + 1 < n ? angles[i + 1] - angles[i] : Math.PI * 2 - angles[n - 1];
+				double g = WindowLayoutManager.slotPairGap(R, sep, w, w);
+				assertEquals(gap, g, 1e-3, "n=" + n + " i=" + i + " 实际净距");
+			}
 		}
-		// 第二层更宽窗口（如 1600px/100=16 格）：半径必须按宽窗增大，避免第二层重叠
-		mixed.set(7, new WindowLayoutManager.RingSlot(mixed.get(7).angleRad(), 16.0));
-		double rNarrow = WindowLayoutManager.requiredRingRadius(narrow, 0.4);
-		double rMixed = WindowLayoutManager.requiredRingRadius(mixed, 0.4);
-		assertTrue(rMixed > rNarrow + 0.5, rNarrow + " -> " + rMixed);
-		assertTrue(WindowLayoutManager.ringMinGap(mixed, rMixed) >= 0.4 - 1e-9);
 	}
 
 	@Test
-	void cubeRadiusKeepsActualFourTenthsGapInsteadOfFloorInflation() {
-		// 4 窗纯几何半径 ~5.40：不能被 layoutRadius=6 下限放大成 ~1.24 净距
-		List<WindowLayoutManager.RingSlot> slots4 = new ArrayList<>();
-		for(double a : WindowLayoutManager.alternatingSlotAngles(4)) {
-			slots4.add(new WindowLayoutManager.RingSlot(a, 10.24));
+	void mixedResolutionsGetWidthAwareAnglesAndExactGap() {
+		// 自定义分辨率混合：宽窗占角大、窄窗占角小，但每对相邻净距都是 0.4 且整圈 360°
+		double[] widths = { 8.0, 10.24, 12.0, 9.0, 10.56, 7.5, 11.0, 6.4 };
+		double gap = 0.4;
+		double R = WindowLayoutManager.solveRingRadius(widths, gap);
+		double[] angles = WindowLayoutManager.solvePhysicalAngles(widths, R, gap);
+		for(int i = 0; i < widths.length; i++) {
+			double sep = i + 1 < widths.length ? angles[i + 1] - angles[i] : Math.PI * 2 - angles[widths.length - 1];
+			double g = WindowLayoutManager.slotPairGap(R, sep, widths[i], widths[(i + 1) % widths.length]);
+			assertEquals(gap, g, 1e-3, "mixed pair i=" + i);
 		}
-		double req4 = WindowLayoutManager.requiredRingRadius(slots4, 0.4);
-		double chosen = WindowLayoutManager.cubeRadius(req4, 4, 6.0);
-		assertEquals(req4, chosen, 1e-9);
-		assertEquals(0.4, WindowLayoutManager.ringMinGap(slots4, chosen), 1e-6);
-		// 8 窗仍约 12.88
-		List<WindowLayoutManager.RingSlot> slots8 = new ArrayList<>();
-		for(double a : WindowLayoutManager.alternatingSlotAngles(8)) {
-			slots8.add(new WindowLayoutManager.RingSlot(a, 10.24));
+		double sep0 = angles[1] - angles[0];
+		double wideSep = angles[2] - angles[1]; // 12.0 vs 8.0 更宽
+		assertTrue(wideSep > sep0, "更宽的窗口应占更大角度: " + wideSep + " vs " + sep0);
+		// gap=1.0 同样精确闭合
+		double R1 = WindowLayoutManager.solveRingRadius(widths, 1.0);
+		assertTrue(R1 > R, "间距 1.0 半径应更大");
+		double[] angles1 = WindowLayoutManager.solvePhysicalAngles(widths, R1, 1.0);
+		for(int i = 0; i < widths.length; i++) {
+			double sep = i + 1 < widths.length ? angles1[i + 1] - angles1[i] : Math.PI * 2 - angles1[widths.length - 1];
+			double g = WindowLayoutManager.slotPairGap(R1, sep, widths[i], widths[(i + 1) % widths.length]);
+			assertEquals(1.0, g, 2e-3, "gap=1.0 pair i=" + i);
 		}
-		double req8 = WindowLayoutManager.requiredRingRadius(slots8, 0.4);
-		double chosen8 = WindowLayoutManager.cubeRadius(req8, 8, 6.0);
-		assertTrue(req8 > 12.8 && req8 < 13.0);
-		assertEquals(0.4, WindowLayoutManager.ringMinGap(slots8, chosen8), 1e-6);
-		// 1~2 窗用配置半径避免贴脸
-		assertEquals(6.0, WindowLayoutManager.cubeRadius(0.2, 2, 6.0), 1e-9);
-		assertEquals(6.0, WindowLayoutManager.cubeRadius(0.0, 1, 6.0), 1e-9);
+	}
+
+	@Test
+	void sharedRadiusWidensSpacingUniformlyForSmallerLayer() {
+		double[] big = { 10.24, 10.24, 10.24, 10.24, 10.24, 10.24, 10.24, 10.24 };
+		double[] small = { 6.0, 6.0, 6.0, 6.0, 6.0, 6.0, 6.0, 6.0 };
+		double R = WindowLayoutManager.solveRingRadius(big, 0.4);
+		double widened = WindowLayoutManager.solveUniformGapAtRadius(small, R, 0.4);
+		assertTrue(widened > 0.4, "共享半径下小窗圈均匀补足间距: " + widened);
+		assertEquals(Math.PI * 2, WindowLayoutManager.totalAngleForGap(R, small, widened), 1e-3);
+		// 限制圈本身保持 0.4
+		assertEquals(0.4, WindowLayoutManager.solveUniformGapAtRadius(big, R, 0.4), 1e-4);
+	}
+
+	@Test
+	void sphereOrderIsSequentialAroundCircle() {
+		// sphere 使用同一求解器、物理顺序即 alt 顺序；8 等宽仍是完整一圈 0.4 净距
+		int[] order = new int[8];
+		for(int i = 0; i < 8; i++) order[i] = i;
+		double w = 10.24;
+		double R = WindowLayoutManager.solveRingRadius(new double[] { w, w, w, w, w, w, w, w }, 0.4);
+		double[] angles = WindowLayoutManager.solvePhysicalAngles(new double[] { w, w, w, w, w, w, w, w }, R, 0.4);
+		assertEquals(8, angles.length);
+		for(int i = 0; i < 8; i++) {
+			double sep = i + 1 < 8 ? angles[i + 1] - angles[i] : Math.PI * 2 - angles[7];
+			assertEquals(0.4, WindowLayoutManager.slotPairGap(R, sep, w, w), 1e-3);
+		}
 	}
 
 	@Test

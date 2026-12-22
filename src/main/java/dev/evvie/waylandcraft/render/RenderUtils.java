@@ -789,15 +789,6 @@ public class RenderUtils {
 		if(!framebuffer.isValid()) return;
 		renderTexture2D(context, framebuffer.getTextureLocation(), x, y, w, h, false);
 	}
-
-	/** v1.6.12：带归一化 UV 裁切矩形的 2D 帧缓冲绘制（菜单保持窗裁掉 CSD 阴影外区）。 */
-	public static void renderFramebuffer2D(GuiGraphicsExtractor context, WindowFramebuffer framebuffer,
-			int x, int y, int w, int h, float u0, float v0, float u1, float v1) {
-		if(!framebuffer.isValid()) return;
-		RenderPipeline pipeline = IrisCompat.shaderPackActive() ? RenderPipelines.GUI_TEXTURED : WINDOW_BLIT;
-		((IGuiGraphicsExtractor) context).invokeInnerBlit(pipeline, framebuffer.getTextureLocation(),
-				x, x + w, y, y + h, u0, u1, v0, v1, -1);
-	}
 	
 	public static void renderLineStrip(PoseStack poseStack, SubmitNodeCollector collector, Vec3[] points, int color, float width) {
 		collector.submitCustomGeometry(poseStack, RenderTypes.lines(), new LineStripDraw(points, color, width));
