@@ -172,6 +172,31 @@ class WindowLayoutLiftTest {
 	}
 
 	@Test
+	void cubeRadiusKeepsActualFourTenthsGapInsteadOfFloorInflation() {
+		// 4 窗纯几何半径 ~5.40：不能被 layoutRadius=6 下限放大成 ~1.24 净距
+		List<WindowLayoutManager.RingSlot> slots4 = new ArrayList<>();
+		for(double a : WindowLayoutManager.alternatingSlotAngles(4)) {
+			slots4.add(new WindowLayoutManager.RingSlot(a, 10.24));
+		}
+		double req4 = WindowLayoutManager.requiredRingRadius(slots4, 0.4);
+		double chosen = WindowLayoutManager.cubeRadius(req4, 4, 6.0);
+		assertEquals(req4, chosen, 1e-9);
+		assertEquals(0.4, WindowLayoutManager.ringMinGap(slots4, chosen), 1e-6);
+		// 8 窗仍约 12.88
+		List<WindowLayoutManager.RingSlot> slots8 = new ArrayList<>();
+		for(double a : WindowLayoutManager.alternatingSlotAngles(8)) {
+			slots8.add(new WindowLayoutManager.RingSlot(a, 10.24));
+		}
+		double req8 = WindowLayoutManager.requiredRingRadius(slots8, 0.4);
+		double chosen8 = WindowLayoutManager.cubeRadius(req8, 8, 6.0);
+		assertTrue(req8 > 12.8 && req8 < 13.0);
+		assertEquals(0.4, WindowLayoutManager.ringMinGap(slots8, chosen8), 1e-6);
+		// 1~2 窗用配置半径避免贴脸
+		assertEquals(6.0, WindowLayoutManager.cubeRadius(0.2, 2, 6.0), 1e-9);
+		assertEquals(6.0, WindowLayoutManager.cubeRadius(0.0, 1, 6.0), 1e-9);
+	}
+
+	@Test
 	void layerVerticalSpacingIsExactFourTenths() {
 		// 上层底边 = 下层最高顶边 + 0.4（中心距 = 半高 + 0.4 + 上层半高）
 		assertEquals(11.4, WindowLayoutManager.stackLayerCenterY(10.0, 2.0, 0.4), 1e-9);

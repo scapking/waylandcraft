@@ -663,6 +663,18 @@ public class WindowLayoutManager {
 		return hi;
 	}
 
+	/**
+	 * v1.6.12 纯函数：cube 环最终半径选择。
+	 * 3 窗及以上严格按真实最近点净距 = spacing 求解（保证实际间距就是 0.4 格，
+	 * 不再被 layoutRadius 下限放大成 1.2+）；1~2 窗几何上过近/退化，用 layoutRadius 落位。
+	 */
+	static double cubeRadius(double requiredRadius, int windowCount, double configuredRadius) {
+		if(windowCount <= 2 || requiredRadius <= 0.0) {
+			return Math.max(1.0, configuredRadius);
+		}
+		return Math.max(1.0, requiredRadius);
+	}
+
 	private static double pointSegmentDistance2D(double px, double pz, double ax, double az, double bx, double bz) {
 		double abx = bx - ax;
 		double abz = bz - az;
@@ -746,7 +758,7 @@ public class WindowLayoutManager {
 			}
 			requiredRadius = Math.max(requiredRadius, requiredRingRadius(slots, spacing));
 		}
-		double radius = Math.max(s.getLayoutRadius(), requiredRadius);
+		double radius = cubeRadius(requiredRadius, list.size(), s.getLayoutRadius());
 
 		for(int l = 0; l <= maxLayer; l++) {
 			List<WindowDisplay> layerWindows = new ArrayList<>();

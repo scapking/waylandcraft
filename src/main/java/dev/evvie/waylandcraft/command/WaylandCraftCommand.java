@@ -3028,7 +3028,7 @@ public class WaylandCraftCommand {
 			source.sendFeedback(Component.literal(" 中心: §e" + trim(wlc.settings.getLayoutInitX()) + " " + trim(wlc.settings.getLayoutInitY()) + " " + trim(wlc.settings.getLayoutInitZ()) + "§r §7朝向 §e" + trim(wlc.settings.getLayoutInitYaw()) + "°§r"));
 		}
 		source.sendFeedback(Component.literal(" 自动加入: §e" + wlc.settings.getLayoutAutoJoin() + "§r  §8(新窗口自动进入布局)§r"));
-		source.sendFeedback(Component.literal(" 半径: §e" + wlc.settings.getLayoutRadius() + "§7 格（下限）· 水平净距: §e" + wlc.settings.getLayoutSpacing() + "§7 格 · 层间距: §e" + wlc.settings.getLayoutStackSpacing() + "§7 格（按全部圈层实际尺寸自适应）§r"));
+		source.sendFeedback(Component.literal(" 间距: §e" + wlc.settings.getLayoutSpacing() + "§7 格（3窗起按真实最近点精确求解）· 层距: §e" + wlc.settings.getLayoutStackSpacing() + "§7 格 · 单/双窗半径: §e" + wlc.settings.getLayoutRadius() + "§7 格§r"));
 		if("cube".equals(wlc.settings.getLayoutTemplate())) {
 			source.sendFeedback(Component.literal(" 每面窗口: §e" + wlc.settings.getLayoutCubePerFace() + "§r  §8(4 面共 " + (wlc.settings.getLayoutCubePerFace() * 4) + " 个/层)§r"));
 		}
