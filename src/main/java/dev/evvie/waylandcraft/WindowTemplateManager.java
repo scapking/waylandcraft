@@ -256,6 +256,15 @@ public class WindowTemplateManager {
 		return !pendingApplies.isEmpty();
 	}
 
+	/** v1.6.12：该 appId 是否是模板应用正在等待映射的窗口（跳过新窗接管位移，保留模板坐标）。 */
+	public boolean isPendingWindow(@Nullable String appId) {
+		if(appId == null || appId.isEmpty()) return false;
+		for(PendingApply pa : pendingApplies) {
+			if(appId.equals(pa.entry.appId)) return true;
+		}
+		return false;
+	}
+
 	@Nullable
 	private static WLCToplevel findToplevelByAppId(WaylandCraft wlc, String appId) {
 		if(appId == null || appId.isEmpty()) return null;

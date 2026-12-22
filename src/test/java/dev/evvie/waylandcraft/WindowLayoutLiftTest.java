@@ -1,6 +1,11 @@
 package dev.evvie.waylandcraft;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+
+import java.util.ArrayList;
+import java.util.List;
 
 import org.junit.jupiter.api.Test;
 
@@ -98,6 +103,103 @@ class WindowLayoutLiftTest {
 		assertEquals(648 / 500.0, WindowLayoutManager.worldHeight(d), 1e-6, "终端逻辑高 648 → 1.296 格");
 		assertEquals(d.widthBlocks(), WindowLayoutManager.worldWidth(d), 0.0);
 		assertEquals(d.heightBlocks(), WindowLayoutManager.worldHeight(d), 0.0);
+	}
+
+	// ===== v1.6.12 旧交替顺序 + 第一圈≤8 + 真实间距 0.4 + 层间距 0.4 =====
+
+	private static WindowLayoutManager.RingSlot slot(double angleDeg, double width) {
+		return new WindowLayoutManager.RingSlot(Math.toRadians(angleDeg), width);
+	}
+
+	@Test
+	void alternatingSlotAnglesPreserveOldOrderAndFillFullCircle() {
+		double[] a8 = WindowLayoutManager.alternatingSlotAngles(8);
+		double[] expected8 = { 0, 45, -45, 90, -90, 135, -135, 180 };
+		assertEquals(8, a8.length);
+		for(int i = 0; i < 8; i++) {
+			assertEquals(Math.toRadians(expected8[i]), a8[i], 1e-9, "8 槽旧顺序 idx=" + i);
+		}
+		double[] a4 = WindowLayoutManager.alternatingSlotAngles(4);
+		assertEquals(4, a4.length);
+		assertEquals(0, Math.toDegrees(a4[0]), 1e-9);
+		assertEquals(90, Math.toDegrees(a4[1]), 1e-9);
+		assertEquals(-90, Math.toDegrees(a4[2]), 1e-9);
+		assertEquals(180, Math.toDegrees(a4[3]), 1e-9);
+		// 少窗也铺满整圈（半圆不再空着）
+		double[] a3 = WindowLayoutManager.alternatingSlotAngles(3);
+		assertEquals(0, Math.toDegrees(a3[0]), 1e-9);
+		assertEquals(120, Math.toDegrees(a3[1]), 1e-9);
+		assertEquals(-120, Math.toDegrees(a3[2]), 1e-9);
+	}
+
+	@Test
+	void ringRadiusIsTrueNearestPointDistance() {
+		List<WindowLayoutManager.RingSlot> slots8 = new ArrayList<>();
+		double[] angles = WindowLayoutManager.alternatingSlotAngles(8);
+		for(double a : angles) slots8.add(new WindowLayoutManager.RingSlot(a, 10.24));
+		// 旧公式 (W+gap)/(2·sin(22.5°)) ≈13.90 但实际净距仅 ~1.18（不是 0.4）
+		double legacy = (10.24 + 0.4) / (2 * Math.sin(Math.toRadians(22.5)));
+		assertEquals(13.9018, legacy, 1e-3);
+		assertEquals(1.178, WindowLayoutManager.ringMinGap(slots8, legacy), 0.02);
+		// 真实矩形最近点求解：净距正好 0.4，半径 ~12.88
+		double r = WindowLayoutManager.requiredRingRadius(slots8, 0.4);
+		assertTrue(r > 12.7 && r < 13.0, "radius=" + r);
+		assertTrue(WindowLayoutManager.ringMinGap(slots8, r) >= 0.4 - 1e-9);
+		// 4 窗整圈 90° 等分所需半径更小（圆完整且不过大）
+		List<WindowLayoutManager.RingSlot> slots4 = new ArrayList<>();
+		for(double a : WindowLayoutManager.alternatingSlotAngles(4)) {
+			slots4.add(new WindowLayoutManager.RingSlot(a, 10.24));
+		}
+		double r4 = WindowLayoutManager.requiredRingRadius(slots4, 0.4);
+		assertTrue(r4 > 5.0 && r4 < 6.0, "4 窗 radius=" + r4);
+		assertTrue(WindowLayoutManager.ringMinGap(slots4, r4) >= 0.4 - 1e-9);
+	}
+
+	@Test
+	void radiusUsesWidestWindowAcrossAllLayers() {
+		List<WindowLayoutManager.RingSlot> narrow = new ArrayList<>();
+		List<WindowLayoutManager.RingSlot> mixed = new ArrayList<>();
+		for(double a : WindowLayoutManager.alternatingSlotAngles(8)) {
+			narrow.add(new WindowLayoutManager.RingSlot(a, 10.24));
+			mixed.add(new WindowLayoutManager.RingSlot(a, 10.24));
+		}
+		// 第二层更宽窗口（如 1600px/100=16 格）：半径必须按宽窗增大，避免第二层重叠
+		mixed.set(7, new WindowLayoutManager.RingSlot(mixed.get(7).angleRad(), 16.0));
+		double rNarrow = WindowLayoutManager.requiredRingRadius(narrow, 0.4);
+		double rMixed = WindowLayoutManager.requiredRingRadius(mixed, 0.4);
+		assertTrue(rMixed > rNarrow + 0.5, rNarrow + " -> " + rMixed);
+		assertTrue(WindowLayoutManager.ringMinGap(mixed, rMixed) >= 0.4 - 1e-9);
+	}
+
+	@Test
+	void layerVerticalSpacingIsExactFourTenths() {
+		// 上层底边 = 下层最高顶边 + 0.4（中心距 = 半高 + 0.4 + 上层半高）
+		assertEquals(11.4, WindowLayoutManager.stackLayerCenterY(10.0, 2.0, 0.4), 1e-9);
+		assertEquals(0.4, WindowLayoutManager.stackLayerCenterY(10.0, 2.0, 0.4) - 1.0 - 10.0, 1e-9);
+		assertEquals(11.0, WindowLayoutManager.stackLayerCenterY(10.0, 2.0, -5.0), 1e-9);
+	}
+
+	@Test
+	void newWindowInsertsBeforeTargetOldShiftsVisible() {
+		WindowLayoutManager m = new WindowLayoutManager(null);
+		WindowDisplay a = new WindowDisplay(new TestToplevel(0, 0, 1024, 648));
+		WindowDisplay b = new WindowDisplay(new TestToplevel(0, 0, 1024, 648));
+		WindowDisplay c = new WindowDisplay(new TestToplevel(0, 0, 1024, 648));
+		m.insertNewWindow(a, null);
+		assertEquals(0, a.layoutAltIndex);
+		m.insertNewWindow(b, a); // 新窗 B 替换 A 槽位，A 后移
+		assertEquals(0, b.layoutAltIndex);
+		assertEquals(1, a.layoutAltIndex);
+		m.insertNewWindow(c, a); // 新窗 C 替换 A 槽位：B, C, A
+		assertEquals(0, b.layoutAltIndex);
+		assertEquals(1, c.layoutAltIndex);
+		assertEquals(2, a.layoutAltIndex);
+		// 释放/关闭顺序：Ctrl+方向键释放 C 让 A 回原槽（B,A,C）
+		m.moveAfter(c, a);
+		assertEquals(0, b.layoutAltIndex);
+		assertEquals(1, a.layoutAltIndex);
+		assertEquals(2, c.layoutAltIndex);
+		assertTrue(m.containsOrdered(a));
 	}
 
 	@Test

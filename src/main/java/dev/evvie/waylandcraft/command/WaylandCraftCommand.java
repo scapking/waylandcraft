@@ -700,72 +700,72 @@ public class WaylandCraftCommand {
 
 	// ===== 帮助 =====
 
-	/** v1.6.5 默认精简速查（/wl 与 /wl help）：一屏常用命令，按用途分组。 */
+	/** v1.6.12 精简速查（/wl 与 /wl help）：一屏分组 + 示例，完整表见 /wl help all。 */
 	static List<String> quickHelpLines() {
 		return List.of(
-			"§6WaylandCraft 命令§r（输入 /wl <命令>；/wl help all 查看全部）",
-			"§e窗口§7  list [windows|apps|desktop] · hide/show <窗> · close <窗> · place <窗> · pos/move/rotate <窗>",
-			"§e画面§7  resize <窗> <宽> <高> · resolution [auto|<宽> <高>]（默认 1024x648）· screen [flat|curve [角度]]",
-			"§e画面§7  brightness [0.2-3.0] · childlayout [above|left|right|auto] · deband on|off",
-			"§e输入§7  launch <应用> · ime info",
-			"§e目标§7  target <窗> bind|core · bind <窗> · core <窗> · autolaunch [列表|on|off|add|remove|run]",
-			"§e共享§7  share start|stop <窗|all> · share info <窗> · share grant <窗> <玩家> [权限] [时长]",
-			"§e布局§7  layout on|off|status|cube|sphere|init · template save|apply|list",
-			"§e其他§7  status · settings list|set · escpress [2-20] · help all",
-			"§7说明：<窗> 填窗口别名（/wl list windows 里形如 chrome_ab12）或 0x 句柄；以游戏内提示为准。§r"
+			"§6WaylandCraft§r §7· 窗口桌面控制  §8/wl help all 完整参考§r",
+			"§b窗口§r  list [windows|apps|desktop] · hide/show <窗> · place <窗> [1-6] · close [窗] [force] · pin/unpin <窗>",
+			"§b画面§r  resize <窗> <w> <h> · resolution [auto|W H] 默认1024x648 · screen [flat|curve] · brightness [..] · deband",
+			"§b启动§r  launch <应用> · autolaunch [列表|on|off|add|remove|clear|run] · target <窗> bind|core · bind/core <窗>",
+			"§b布局§r  layout init [x y z [yaw]] · cube|sphere · on|off|status|list · core/add/remove <窗>",
+			"§b子窗§r  childlayout [above|left|right|auto]（兼容）· 新子窗直接替换主窗槽位，旧窗有序后移保持可见§r",
+			"§b模板§r  template save|savep <名> · apply|applyp <名> · list · remove|removep <名>",
+			"§b共享§r  share start/stop/info <窗|all> · share grant/revoke/acl <窗> <玩家> · share default · permission ...",
+			"§b设置§r  settings list [all] · settings set <键> <值> · escpress [2-20] · ime info · status",
+			"§8示例§r  /wl autolaunch chrome zcode · /wl layout init · /wl layout cube · /wl resize terminal 800 600",
+			"§8说明§r  <窗> = 0x短句柄 / 4位实例别名 / 应用别名；/wl help all 查看全部命令与示例§r"
 		);
 	}
 
-	/** 完整命令明细（/wl help all）：保留全部帮助行并补充 escpress。 */
+	/** 完整命令参考（/wl help all）：按功能分区 + 关键示例，描述精简准确。 */
 	static List<String> fullHelpLines() {
 		return List.of(
 			"§6▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬",
-			"§6 §lWaylandCraft §r§7 完整命令表§r",
+			"§6 §lWaylandCraft §r§7 完整命令表 §8· 窗口即桌面§r",
 			"§6▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬",
-			" §e/wl list windows§7  — 列出合成器窗口§r",
-			" §e/wl list apps§7     — 列出可启动应用§r",
-			" §e/wl list desktop§7  — 列出桌面窗口§r",
-			" §e/wl launch <app>§7  — 启动应用§r",
-			" §e/wl autolaunch [列表|set/add/remove/clear|on|off|run]§7 — 管理进入世界后自动创建窗口的应用列表（持久化 settings.json 的 autoLaunchApps/autoLaunchEnabled，默认 chrome,zcode,visual_studio_code,terminal 开启；如 §e/wl autolaunch zcode§7 设列表、§e/wl autolaunch add chrome terminal§7 追加、§e/wl autolaunch remove zcode§7 移除、off/on 开关、run 立即试跑）§r",
-			" §e/wl target <窗> bind|core§7 — 把窗口设为键盘/鼠标绑定（bind，G/CAPTURE 不锁鼠标；HARD_CAPTURE 重定向指针）或核心窗口（core）；<窗> 支持句柄/别名/hovered/core/bound；别名 §e/wl bind <窗>§7 / §e/wl core <窗>§r",
-			" §e/wl give <handle>§7 — 把窗口变为物品放入背包§r",
-			" §e/wl take <handle>§7 — 从背包收回窗口物品§r",
-			" §e/wl grab <handle>§7 — 抓取窗口，移动鼠标在世界中拖动§r",
-			" §e/wl place <handle> [距离1-6]§7 — 无物品摆位到玩家面前（默认 2 格；任何模式可用、绝不触碰背包；布局开启时布局优先，place 为临时偏移）§r",
-			" §e/wl show <handle|all>§7 — 在世界中显示窗口（all 一键全部）§r",
-			" §e/wl hide <handle|all>§7 — 从世界中隐藏窗口显示（all 一键全部）§r",
-			" §e/wl pin <handle>§7  — 钉住窗口（世界中保持显示，不受隐藏/最小化影响）§r",
-			" §e/wl unpin <handle>§7— 解除钉住§r",
-			" §e/wl close [handle] [force]§7— 请求关闭窗口（无参=悬停或键盘绑定窗；force=强制终止进程树）§r",
-			" §e/wl resize <handle> <w> <h>§7 — 调整窗口分辨率（并作为该窗口全屏首选尺寸；不受全局分辨率限制）§r",
-			" §e/wl resolution [auto|<宽> <高>]§7 — 全局分辨率（默认 1024x648；auto=跟随 MC 窗口；显式 1–10000 持久化：作为新窗口默认尺寸，并立即应用到未单独 /wl resize 的既有窗口；/wl resize 设过尺寸的窗口全屏用自身首选尺寸、不受此限制）§r",
-			" §e/wl settings list|list all|set <key> <value>§7 — 查看（list 精简/list all 详细）/修改设置§r",
-			" §e/wl escpress [2-20]§7 — 连续按 ESC 退出键盘捕获的次数（默认 4，范围 2–20，立即生效并持久化；无参显示当前）§r",
-			" §e/wl screen flat§7      — 直屏（默认，曲面角 0°）§r",
-			" §e/wl screen curve [角度]§7 — 曲面：屏幕边缘向你包绕（影院 IMAX 式内凹弧，大屏不用转头看两侧）；无参=默认 45°，10–120° 任意角度可用；弧面已做等距补偿（自动后移矢高），边缘不再放大§r",
-			" §e/wl screen angle <度数>§7 — 显式设曲面角（0–120，0=直屏），持久保存为默认角度；120° 为硬上限（≥180° 圆柱自叠，几何无意义）§r",
-			" §e/wl screen status§7     — 查看当前直屏/曲面模式与角度（仅本机视图生效，观众各自命令各自生效，不影响共享对端）§r",
-			" §e/wl brightness [0.2-3.0]§7 — 全部窗口默认亮度（0.2 变暗 / 1 原样 / 3 提亮；无参看当前，reset 恢复 1.0；持久化；窗口亮度不受 MC 昼夜/亮度/光影影响）§r",
-			" §e/wl deband [on|off]§7 — 窗口最终显示分辨率去色带/抖动（默认 on：屏幕空间13-tap低对比邻域平滑 + 仅梯度区 TPDF ±1 LSB 白噪抖动；纯平区不加噪；文字/图标高对比区零改动；无参看当前；off=逐 bit 旧行为；持久化 windowDeband）§r",
-			" §e/wl childlayout [above|left|right|auto]§7 — 子窗口新开摆位（above=父窗正上方(默认，同 x/z，Y=父半高+0.4 间距+子半高，世界方块计；overlay 为同义兼容别名)；left/right=父窗左/右侧同高(含曲面矢高安全余量)；auto=子宽≥父宽×0.6 取右否则上(父窗曲面核心时优先上，启发式)；无参看当前；持久化；仅新子窗生效，拖拽可覆写）§r",
-			" §e/wl localitems [auto|items|display]§7 — 显示档：auto=无 mod 服本地直显（默认）；items=可信无 mod 服客户端自维护物品（§c反作弊服可能判定刷物品§c）；display=强制直显；世界内设置按服务器记忆§r",
-			" §e/wl share start|stop|quality|preset|config|reset|info|resolution|stats <handle> [...]§7 — 共享管理（start/stop 支持 all 一键全部）§r",
-			" §e/wl share grant <handle> <player> [level] [时长]§7 / §erevoke <handle> <player>§7 / §eacl [handle]§7 — 按窗口授权（VIEW/INTERACT/CONTROL，限时如 10m/1h）与 ACL 报表§r",
-			" §e/wl share default ask|allow|deny§7 — 新观众默认策略（op；默认 allow=公开共享自动放行）§r",
+			"§b▍窗口§r",
+			" §e/wl list windows§7 — 列出合成器窗口（含句柄/应用/标题）§r",
+			" §e/wl list apps§7 — 列出可启动应用§r · §e/wl list desktop§7 — 列出桌面窗口§r",
+			" §e/wl show <窗|all>§7 · §e/wl hide <窗|all>§7 — 在世界中显示/隐藏窗口§r",
+			" §e/wl pin <窗>§7 · §e/wl unpin <窗>§7 — 钉住/取消钉住窗口（隐藏/最小化不影响）§r",
+			" §e/wl place <窗> [距离1-6]§7 — 摆到玩家面前（默认 2 格；不触碰背包；布局开启时布局槽位优先）§r",
+			" §e/wl close [窗] [force]§7 — 请求关闭（无参=悬停/当前绑定窗；force 强制终止进程树）§r",
+			" §e/wl give <handle>§7 · §e/wl take <handle>§7 · §e/wl grab <handle>§7 — 物品/抓取辅助§r",
+			"§b▍画面§r",
+			" §e/wl resize <窗> <w> <h>§7 — 设该窗分辨率/全屏首选尺寸（不受全局分辨率限制）§r",
+			" §e/wl resolution [auto|<宽> <高>]§7 — 全局分辨率（默认 1024x648；auto 跟随 MC 窗口；立即应用既有窗）§r",
+			" §e/wl screen flat§7 · §e/wl screen curve [角度]§7 · §e/wl screen angle <度>§7 · §e/wl screen status§7 — 直屏/曲面 0–120°§r",
+			" §e/wl brightness [0.2-3.0|reset]§7 — 全部窗口亮度（不受 MC 昼夜/光影影响，持久化）§r",
+			" §e/wl deband [on|off]§7 — 最终显示分辨率去色带/抖动（默认 on；纯平区不加噪）§r",
+			"§b▍启动与接力§r",
+			" §e/wl launch <应用>§7 — 启动应用（如 chrome / zcode / visual_studio_code / terminal）§r",
+			" §e/wl autolaunch [列表|set <列表>|add <项>|remove <项>|clear|on|off|run]§7 — 进入世界自动建窗列表（默认 4 应用，持久化）§r",
+			" §e/wl target <窗> bind|core§7 · 别名 §e/wl bind <窗>§7/§e/wl core <窗>§7 — 切键盘鼠标绑定/核心窗口§r",
+			" §e/wl childlayout [above|left|right|auto]§7 — 兼容设置（新子窗现默认直接替换主窗槽位、旧窗有序后移保持可见）§r",
+			" §e/wl template save|savep <名>§7 · §e/wl template apply|applyp <名>§7 · §e/wl template list|remove|removep§7 — 布局模板§r",
+			"§b▍自动布局§r",
+			" §e/wl layout init [<x> <y> <z> [yaw]]§7 — 固定布局中心与朝向（无参=玩家位置；坐标固定，可继续放多个窗口）§r",
+			" §e/wl layout cube|sphere§7 — 切换方块/圆球模板并开启；方块第一圈最多 8 个、第二圈继续，旧交替顺序、间距 0.4§r",
+			" §e/wl layout on|off|toggle|status§7 — 开关/查看布局（半径按全部圈层真实窗口尺寸自动适配）§r",
+			" §e/wl layout list|add <窗>|remove <窗>|core <窗>§7 — 查看/手动指定布局窗口与核心窗口§r",
+			"§b▍共享与权限§r",
+			" §e/wl share start/stop/quality/preset/config/reset/info/resolution/stats <窗|all> [...]§7 — 窗口共享管理§r",
+			" §e/wl share grant <窗> <玩家> [权限] [时长]§7 · §e/wl share revoke <窗> <玩家>§7 · §e/wl share acl [窗]§7 · §e/wl share default ask|allow|deny§r",
 			" §e/wl permission list|default|allow|deny|remove§7 — 共享权限管理（op ≥2）§r",
-			" §e/wl pos <handle>§7 — 查看窗口位置/朝向/缩放/分辨率§r",
-			" §e/wl move <handle> <x> <y> <z>§7 — 设置窗口坐标（绝对如 §e100.5§7 或相对如 §e~0.5§7 / §e~§7）§r",
-			" §e/wl rotate <handle> <angle>§7 — 设置窗口朝向角（度，绝对如 §e90§7 或相对如 §e~15§7；0=朝+Z, 90=朝+X）§r",
-			" §e/wl template save|savep <name>§7 — 保存当前区块窗口布局（临时/永久）§r",
-			" §e/wl template apply|applyp <name>§7 — 恢复/复现布局§r",
-			" §e/wl template list|remove|removep§7 — 管理模板§r",
-			" §e/wl layout init [<x> <y> <z> [<yaw>]]§7 — 初始化布局坐标+朝向（无参=玩家位置）§r",
-			" §e/wl layout cube|sphere§7 — 切换方块/圆球模板并开启（默认关闭）§r",
-			" §e/wl layout on|off|toggle|status§7 — 布局开关/状态§r",
-			" §e/wl layout list|add <handle>|remove <handle>|core <handle>§7 — 查看/手动指定布局内窗口与核心窗口§r",
-			" §7Ctrl+方向键: 布局开启时切换核心窗口（核心标记可移动到任意窗口）；未开启时手动平移面前窗口§r",
+			"§b▍坐标与设置§r",
+			" §e/wl pos <窗>§7 · §e/wl move <窗> <x> <y> <z>§7 · §e/wl rotate <窗> <角度>§7 — 查看/移动/旋转窗口（~ 相对坐标）§r",
+			" §e/wl settings list [all]§7 · §e/wl settings set <键> <值>§7 — 查看/修改设置（list 精简，all 含说明）§r",
+			" §e/wl escpress [2-20]§7 — 连续 ESC 退出键盘捕获次数（默认 4，立即生效并持久化）§r",
+			" §e/wl localitems [auto|items|display]§7 — 无 mod 服显示模式（auto 默认本地直显；items 客户端物品）§r",
+			" §e/wl ime info§7 · §e/wl status§7 — 输入法/整体状态排查§r",
+			"§b▍示例§r",
+			" §8·§r §e/wl launch chrome§7 / §e/wl launch terminal§7 — 启动应用；新窗直接替换当前绑定/核心槽位§r",
+			" §8·§r §e/wl autolaunch chrome zcode visual_studio_code terminal§7 — 进世界自动创建 4 窗口§r",
+			" §8·§r §e/wl layout init§7 → §e/wl layout cube§7 — 固定坐标并围绕它排布完整圆环（第一圈 8 个，第二圈向上）§r",
+			" §8·§r §e/wl resize terminal 800 600§7 / §e/wl resolution 1024 648§7 — 单窗/全局分辨率§r",
+			" §8·§r §e/wl target hovered bind§7 / §e/wl target core core§7 — 快速指定键盘绑定/核心窗口§r",
 			"§6▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬",
-			" §7<handle> 支持 0x短句柄 / 完整句柄 / 实例别名（4位随机，wl list windows 显示）/ 应用别名（如 firefox_esr）§r"
+			" §7<窗> 支持 0x短句柄 / 完整句柄 / 4位实例别名（/wl list windows 显示）/ 应用别名（如 chrome、firefox_esr）；§eCtrl+方向键§7 切换/释放接管核心。§r"
 		);
 	}
 
@@ -2930,7 +2930,7 @@ public class WaylandCraftCommand {
 
 		source.sendFeedback(Component.literal("§a✔ 布局坐标已初始化§r"));
 		source.sendFeedback(Component.literal(" §7中心: §e" + trim(x) + " " + trim(y) + " " + trim(z) + "§r §7朝向: §e" + trim(yaw) + "°§r"));
-		source.sendFeedback(Component.literal(" §7窗口将围绕该坐标排布（方块/圆球），不再跟随玩家§r"));
+		source.sendFeedback(Component.literal(" §7坐标已固定：可继续放入多个窗口；新窗替换当前绑定/核心槽位，旧窗有序后移保持可见§r"));
 		return 1;
 	}
 
@@ -3021,14 +3021,14 @@ public class WaylandCraftCommand {
 		source.sendFeedback(Component.literal("§6 §lWaylandCraft §r§7 自动布局状态§r"));
 		source.sendFeedback(Component.literal("§6▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬"));
 		source.sendFeedback(Component.literal(" 布局: §e" + (wlc.layoutManager.isEnabled() ? "§a开启" : "§c关闭") + "§r"));
-		source.sendFeedback(Component.literal(" 模板: §e" + wlc.settings.getLayoutTemplate() + "§r  §8(cube=方块 / sphere=圆球)§r"));
+		source.sendFeedback(Component.literal(" 模板: §e" + wlc.settings.getLayoutTemplate() + "§r  §8(cube=方块环：第一圈≤8+第二圈起 / sphere=圆球)§r"));
 		boolean inited = wlc.layoutManager.isInitialized();
 		source.sendFeedback(Component.literal(" 初始化: §e" + (inited ? "§a是" : "§c否") + "§r"));
 		if(inited) {
 			source.sendFeedback(Component.literal(" 中心: §e" + trim(wlc.settings.getLayoutInitX()) + " " + trim(wlc.settings.getLayoutInitY()) + " " + trim(wlc.settings.getLayoutInitZ()) + "§r §7朝向 §e" + trim(wlc.settings.getLayoutInitYaw()) + "°§r"));
 		}
 		source.sendFeedback(Component.literal(" 自动加入: §e" + wlc.settings.getLayoutAutoJoin() + "§r  §8(新窗口自动进入布局)§r"));
-		source.sendFeedback(Component.literal(" 半径: §e" + wlc.settings.getLayoutRadius() + "§7 格 · 间距: §e" + wlc.settings.getLayoutSpacing() + "§7 格 · 层距: §e" + wlc.settings.getLayoutStackSpacing() + "§7 格§r"));
+		source.sendFeedback(Component.literal(" 半径: §e" + wlc.settings.getLayoutRadius() + "§7 格（下限）· 水平净距: §e" + wlc.settings.getLayoutSpacing() + "§7 格 · 层间距: §e" + wlc.settings.getLayoutStackSpacing() + "§7 格（按全部圈层实际尺寸自适应）§r"));
 		if("cube".equals(wlc.settings.getLayoutTemplate())) {
 			source.sendFeedback(Component.literal(" 每面窗口: §e" + wlc.settings.getLayoutCubePerFace() + "§r  §8(4 面共 " + (wlc.settings.getLayoutCubePerFace() * 4) + " 个/层)§r"));
 		}

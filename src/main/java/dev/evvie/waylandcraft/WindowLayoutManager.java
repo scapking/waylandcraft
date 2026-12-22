@@ -5,6 +5,8 @@ import java.util.Collections;
 import java.util.HashSet;
 import java.util.List;
 
+import org.jetbrains.annotations.Nullable;
+
 import dev.evvie.waylandcraft.bridge.WLCAbstractWindow;
 import dev.evvie.waylandcraft.bridge.WLCToplevel;
 import dev.evvie.waylandcraft.settings.WaylandCraftSettings;
@@ -113,11 +115,8 @@ public class WindowLayoutManager {
 		for(WindowDisplay d : wlc.displays) {
 			if(!isLayoutWindow(d)) continue;
 			long handle = d.window.getHandle();
-			// v1.6.4 任务2：auto-child 常态化贴随父窗（ChildWindowPolicy），不进入布局
-			// 自动槽位——否则会被布局搬到远处槽位、脱离父窗（即使 layoutAutoJoin 或手动 add）。
-			if(wlc.isAutoChild(handle)) continue;
-			// v1.6.7 任务1：绑定接管窗口停在绑定窗口位置，接管期间不进入布局自动槽位
-			if(wlc.isTakeoverHandle(handle)) continue;
+			// v1.6.12：新窗口/子窗直接替换目标槽位，所有本地 toplevel（含 auto-child 与
+			// 接管窗口）都是布局成员；旧窗口有序后移保持可见（不再 parked/末尾追加）。
 			if(autoJoin || manualHandles.contains(handle)) {
 				result.add(d);
 			}
@@ -211,11 +210,52 @@ public class WindowLayoutManager {
 		// 关闭窗口留下的空洞由后续窗口填补，布局排序实时更新，不再保留空洞/一直不变。
 		// 序号 0..n-1 即窗口在 ordered 中的索引，与 arrangeCube 交替角度 [0°, +1, -1, +2, -2…] 严格对应。
 		if(ordered.size() != before) {
-			for(int i = 0; i < ordered.size(); i++) {
-				ordered.get(i).layoutAltIndex = i;
-			}
-			nextAltIndex = ordered.size();
+			reindexAlt();
 		}
+	}
+
+	/** 按 ordered 当前顺序重编 layoutAltIndex 0..n-1（核心锚/交替槽位唯一依据）。 */
+	private void reindexAlt() {
+		for(int i = 0; i < ordered.size(); i++) {
+			ordered.get(i).layoutAltIndex = i;
+		}
+		nextAltIndex = ordered.size();
+	}
+
+	/**
+	 * v1.6.12：新窗口直接替换目标槽位（不是追加到末尾）。
+	 * 新窗插到 target 之前，target 及其后窗口有序后移一格；目标不在布局中时占首位。
+	 */
+	public void insertNewWindow(WindowDisplay newDisplay, @Nullable WindowDisplay target) {
+		if(newDisplay == null) return;
+		ordered.remove(newDisplay);
+		int idx = target != null ? ordered.indexOf(target) : -1;
+		if(idx >= 0) {
+			ordered.add(idx, newDisplay);
+		} else if(!ordered.isEmpty()) {
+			ordered.add(0, newDisplay);
+		} else {
+			ordered.add(newDisplay);
+		}
+		reindexAlt();
+	}
+
+	/** v1.6.12：释放接管时让被释放窗口退到目标之后，目标回到原槽位。 */
+	public void moveAfter(WindowDisplay display, @Nullable WindowDisplay target) {
+		if(display == null) return;
+		ordered.remove(display);
+		int idx = target != null ? ordered.indexOf(target) : -1;
+		if(idx >= 0) {
+			ordered.add(Math.min(idx + 1, ordered.size()), display);
+		} else {
+			ordered.add(display);
+		}
+		reindexAlt();
+	}
+
+	/** 该窗口当前是否在布局顺序中。 */
+	public boolean containsOrdered(WindowDisplay display) {
+		return display != null && ordered.contains(display);
 	}
 
 	/**
@@ -492,7 +532,7 @@ public class WindowLayoutManager {
 		for(int l = 0; l < sizes.size(); l++) {
 			int count = sizes.get(l);
 			double thisMaxH = maxHeights.get(l);
-			double layerCenterY = (l == 0) ? firstCenterY : prevMaxTop + stackSpacing + thisMaxH / 2.0;
+			double layerCenterY = (l == 0) ? firstCenterY : stackLayerCenterY(prevMaxTop, thisMaxH, stackSpacing);
 			// 1) 居中对齐：层内所有窗渲染中心 = layerCenterY（高低窗同一条中心线）
 			for(int j = 0; j < count; j++) {
 				WindowDisplay d = list.get(pos + j);
@@ -539,10 +579,128 @@ public class WindowLayoutManager {
 		return minBottom < required ? required - minBottom : 0.0;
 	}
 
+	/**
+	 * v1.6.12 纯函数（可单测）：下一层渲染中心 Y。
+	 * = 上一层实际最高点 + 层间距 + 本层半高，保证层底与层顶净距精确为 stackSpacing。
+	 */
+	static double stackLayerCenterY(double previousLayerMaxTop, double thisLayerMaxHeight, double stackSpacing) {
+		return previousLayerMaxTop + Math.max(0, stackSpacing) + thisLayerMaxHeight / 2.0;
+	}
+
 	// ==================== cube 方块模板 ====================
 
+	/** 环上槽位：固定角度 + 该窗口实际世界宽度（格）。 */
+	record RingSlot(double angleRad, double widthBlocks) {}
+
 	/**
-	 * 方块布局（角度制/VR 屏墙）：每层 layoutCubePerFace×4 个窗口，
+	 * v1.6.12 纯函数：旧交替顺序的整圈槽位角（弧度，索引 0..count-1）。
+	 * 0=正面核心，随后右1/左1/右2/左2…；count=8 时逐值等于旧固定槽位
+	 * [0, +45, -45, +90, -90, +135, -135, 180]；count<8 时按等分整圈铺满，
+	 * 解决窗口少时只挤在正面一段、不成完整圆的问题。
+	 */
+	static double[] alternatingSlotAngles(int count) {
+		if(count <= 0) return new double[0];
+		double[] angles = new double[count];
+		angles[0] = 0.0;
+		if(count == 1) return angles;
+		double step = Math.PI * 2.0 / count;
+		int p = 1;
+		for(int k = 1; p < count; k++) {
+			angles[p++] = k * step;
+			if(p < count) angles[p++] = -k * step;
+		}
+		return angles;
+	}
+
+	/** 槽位在半径 radius 下的俯视切向线段 [ax, az, bx, bz]。 */
+	private static double[] ringSegment(RingSlot slot, double radius) {
+		double a = slot.angleRad();
+		double cx = radius * Math.sin(a);
+		double cz = radius * Math.cos(a);
+		double tx = Math.cos(a);
+		double tz = -Math.sin(a);
+		double half = slot.widthBlocks() / 2.0;
+		return new double[] { cx - tx * half, cz - tz * half, cx + tx * half, cz + tz * half };
+	}
+
+	/**
+	 * 纯函数：槽位布局在半径 radius 下任意两窗最近点距离（2D 俯视，格）。
+	 * 用真实矩形切向线段最近距离，不再假设固定槽角公式；(单窗无相邻返回 +∞)。
+	 */
+	static double ringMinGap(List<RingSlot> slots, double radius) {
+		if(slots == null || slots.size() < 2) return Double.POSITIVE_INFINITY;
+		double best = Double.POSITIVE_INFINITY;
+		for(int i = 0; i < slots.size(); i++) {
+			double[] a = ringSegment(slots.get(i), radius);
+			for(int j = i + 1; j < slots.size(); j++) {
+				double[] b = ringSegment(slots.get(j), radius);
+				double d = segmentDistance2D(a[0], a[1], a[2], a[3], b[0], b[1], b[2], b[3]);
+				if(d < best) best = d;
+			}
+		}
+		return best;
+	}
+
+	/**
+	 * 纯函数：求满足 sprites 最近点净距 ≥ spacing 的最小半径（二分）。
+	 * 旧公式 (W+gap)/(2·sin(22.5°)) 在默认尺寸下给 13.90 但实际净距仅 1.18；
+	 * 此函数按真实几何求值（8 槽 1024×648 → 约 12.88，净距 0.40）。
+	 */
+	static double requiredRingRadius(List<RingSlot> slots, double spacing) {
+		if(slots == null || slots.size() < 2) return 0.0;
+		double target = Math.max(spacing, 1e-6);
+		double maxW = 0;
+		for(RingSlot slot : slots) maxW = Math.max(maxW, slot.widthBlocks());
+		double hi = Math.max(1.0, maxW + target);
+		int guard = 0;
+		while(ringMinGap(slots, hi) < target && guard++ < 80) hi *= 1.6;
+		double lo = 0.0;
+		for(int it = 0; it < 70; it++) {
+			double mid = (lo + hi) / 2.0;
+			if(ringMinGap(slots, mid) >= target) hi = mid;
+			else lo = mid;
+		}
+		return hi;
+	}
+
+	private static double pointSegmentDistance2D(double px, double pz, double ax, double az, double bx, double bz) {
+		double abx = bx - ax;
+		double abz = bz - az;
+		double l2 = abx * abx + abz * abz;
+		if(l2 <= 1e-12) return Math.hypot(px - ax, pz - az);
+		double t = ((px - ax) * abx + (pz - az) * abz) / l2;
+		t = Math.max(0, Math.min(1, t));
+		return Math.hypot(px - (ax + t * abx), pz - (az + t * abz));
+	}
+
+	/** 两条 2D 线段最短距离；真正相交为 0。 */
+	static double segmentDistance2D(double ax, double az, double bx, double bz,
+			double cx, double cz, double dx, double dz) {
+		if(segmentsProperlyIntersect(ax, az, bx, bz, cx, cz, dx, dz)) return 0.0;
+		double d1 = pointSegmentDistance2D(ax, az, cx, cz, dx, dz);
+		double d2 = pointSegmentDistance2D(bx, bz, cx, cz, dx, dz);
+		double d3 = pointSegmentDistance2D(cx, cz, ax, az, bx, bz);
+		double d4 = pointSegmentDistance2D(dx, dz, ax, az, bx, bz);
+		return Math.min(Math.min(d1, d2), Math.min(d3, d4));
+	}
+
+	private static boolean segmentsProperlyIntersect(double ax, double az, double bx, double bz,
+			double cx, double cz, double dx, double dz) {
+		double d1 = cross2D(bx - ax, bz - az, cx - ax, cz - az);
+		double d2 = cross2D(bx - ax, bz - az, dx - ax, dz - az);
+		double d3 = cross2D(dx - cx, dz - cz, ax - cx, az - cz);
+		double d4 = cross2D(dx - cx, dz - cz, bx - cx, bz - cz);
+		return ((d1 > 0 && d2 < 0) || (d1 < 0 && d2 > 0))
+				&& ((d3 > 0 && d4 < 0) || (d3 < 0 && d4 > 0));
+	}
+
+	private static double cross2D(double ax, double az, double bx, double bz) {
+		return ax * bz - az * bx;
+	}
+
+	/**
+	 * 方块布局（角度制/VR 屏墙）：每层最多 8 个窗口（第一圈上限 8，第二圈继续），
+	 * 每圈按旧交替顺序铺满整圈；半径由全部圈层真实矩形最近点净距=spacing 求得。
 	 * 围绕中心均匀分布一整圈（4 面，每面 perFace 个，面中心朝 baseYaw 的 4 个方向）。
 	 * 半径自适应：若窗口角宽大于槽位角宽（会重叠），自动增大半径（接受边界宽），
 	 * 不缩放窗口。相邻窗口（含拐角）弦长 ≥ 窗口宽 + spacing，永不重叠。
@@ -555,78 +713,67 @@ public class WindowLayoutManager {
 		Vec3 center = centerPos();
 		double baseYaw = centerYawRad();
 
-		int layerSize = perFace * 4;
-		double slotAngle = (Math.PI / 2.0) / perFace; // 每面内槽位角宽（面 = 90°）
+		// v1.6.12：第一圈上限 8（旧交替顺序 0,+45,-45,...）；第二圈起继续。
+		int layerSize = Math.min(8, perFace * 4);
 
-		// 层内交替槽位角（以核心为锚左右扩散，与 syncOrdered 的交替插入顺序严格对应）：
-		//   0°(前中=核心) → +slotAngle(右1) → -slotAngle(左1) → +2*slotAngle(右2) → -2*slotAngle(左2) → … → 180°(后中)
-		// 最小相邻角差 = slotAngle（核心-右1、右1-右2、核心-左1、左1-左2、…），radius 自适应公式不变。
-		double[] alt = new double[layerSize];
-		alt[0] = 0;
-		int p = 1;
-		for(int k = 1; k <= perFace * 2 - 1 && p < layerSize; k++) {
-			if(p < layerSize) alt[p++] = k * slotAngle;   // 右 k
-			if(p < layerSize) alt[p++] = -k * slotAngle;  // 左 k
-		}
-		if(p < layerSize) alt[p] = Math.PI; // 后中心
-
-		// 半径自适应：最宽窗口的角宽 ≤ 槽位角宽 → 均匀排布永不重叠（只看首层，序号 < layerSize）
-		double maxW = 0;
-		for(WindowDisplay d : list) {
-			int si = d.layoutAltIndex;
-			if(si < 0) si = 0;
-			if(si >= layerSize) continue;
-			maxW = Math.max(maxW, worldWidth(d));
-		}
-		double need = (maxW + spacing) / (2.0 * Math.sin(slotAngle / 2.0));
-		double radius = Math.max(s.getLayoutRadius(), need);
-
-		// 按交替序号分组到层：层 = 序号 / layerSize，层内槽位 = 序号 % layerSize。
-		// 窗口关闭后序号保留（空洞），已有窗口角度不变，新窗口继续按序号扩散。
-		List<Integer> sizes = new ArrayList<>();
-		List<Double> maxHeights = new ArrayList<>();
 		int maxLayer = 0;
 		for(WindowDisplay d : list) {
-			int si = d.layoutAltIndex;
-			if(si < 0) si = 0;
+			int si = d.layoutAltIndex < 0 ? 0 : d.layoutAltIndex;
 			maxLayer = Math.max(maxLayer, si / layerSize);
 		}
+		// 每圈：按圈内实际窗口数取整圈等分槽位（旧交替顺序；8 个时与旧固定槽位一致），
+		// 半径用全部圈层所有窗口实际宽度 + 真实矩形最近点净距求全局最小半径。
+		List<Integer> sizes = new ArrayList<>();
+		List<Double> maxHeights = new ArrayList<>();
+		double requiredRadius = 0;
 		for(int l = 0; l <= maxLayer; l++) {
-			int count = 0;
-			double layerMaxH = 0;
+			List<WindowDisplay> layerWindows = new ArrayList<>();
 			for(WindowDisplay d : list) {
-				int si = d.layoutAltIndex;
-				if(si < 0) si = 0;
-				if(si / layerSize != l) continue;
-				count++;
-				double h = worldHeight(d);
-				double angle = baseYaw + alt[si % layerSize]; // 交替角度（核心→0° 前中，右1→+，左1→-）
+				int si = d.layoutAltIndex < 0 ? 0 : d.layoutAltIndex;
+				if(si / layerSize == l) layerWindows.add(d);
+			}
+			if(layerWindows.isEmpty()) continue;
+			sizes.add(layerWindows.size());
+			double layerMaxH = 0;
+			for(WindowDisplay d : layerWindows) layerMaxH = Math.max(layerMaxH, worldHeight(d));
+			maxHeights.add(layerMaxH);
+			double[] angles = alternatingSlotAngles(layerWindows.size());
+			// 若该圈不足 layerSize（最后半圈），用窗口在圈内原槽位顺序连续铺满整圈。
+			List<RingSlot> slots = new ArrayList<>();
+			for(int i = 0; i < layerWindows.size(); i++) {
+				WindowDisplay d = layerWindows.get(i);
+				slots.add(new RingSlot(baseYaw + angles[i], worldWidth(d)));
+			}
+			requiredRadius = Math.max(requiredRadius, requiredRingRadius(slots, spacing));
+		}
+		double radius = Math.max(s.getLayoutRadius(), requiredRadius);
+
+		for(int l = 0; l <= maxLayer; l++) {
+			List<WindowDisplay> layerWindows = new ArrayList<>();
+			for(WindowDisplay d : list) {
+				int si = d.layoutAltIndex < 0 ? 0 : d.layoutAltIndex;
+				if(si / layerSize == l) layerWindows.add(d);
+			}
+			if(layerWindows.isEmpty()) continue;
+			double[] angles = alternatingSlotAngles(layerWindows.size());
+			for(int i = 0; i < layerWindows.size(); i++) {
+				WindowDisplay d = layerWindows.get(i);
+				double angle = baseYaw + angles[i];
 				double x = center.x + radius * Math.sin(angle);
 				double z = center.z + radius * Math.cos(angle);
 				d.pivot = new Vec3(x, center.y, z); // Y 由 applyLayerHeights 统一设置
 				orientToCenter(d, center);
-				layerMaxH = Math.max(layerMaxH, h);
-			}
-			if(count > 0) {
-				sizes.add(count);
-				maxHeights.add(layerMaxH);
 			}
 		}
 
 		layerSizes.addAll(sizes);
-		// ⑨ v1.5.0 修复"向上堆叠时窗口重叠"：上面 sizes/maxHeights 按 **layoutAltIndex
-		// 序号** 分层，而 applyLayerHeights 按 **list 顺序** 连续切层。窗口关闭后序号
-		// 保留（空洞），新窗口复用低序号追加在 list 尾部 → list（创建序）≠ 序号序，
-		// 两者错位 = 层错乱（高层的窗被放进低层中心线）→ 垂直重叠。排序对齐后再切层：
-		// 稳定排序只调整交给 applyLayerHeights 的副本顺序（层内保持序号序，与水平
-		// 摆位循环同口径），调用方的 displays 顺序不受影响。
-		List<WindowDisplay> ordered = new ArrayList<>(list);
+		// 按层排序后再施加垂直层高/地面钳制（与 sizes/maxHeights 顺序一致）。
+		List<WindowDisplay> sorted = new ArrayList<>(list);
 		final int fs = layerSize;
-		ordered.sort(java.util.Comparator.comparingInt(d -> cubeLayerOf(d.layoutAltIndex, fs)));
-		// 第一层窗口中心 = 眼睛高度（center.y = /wl layout init 存的 y + 1.62）
-		applyLayerHeights(ordered, sizes, maxHeights, center.y, stackSpacing);
+		sorted.sort(java.util.Comparator.comparingInt(d -> cubeLayerOf(d.layoutAltIndex, fs)));
+		applyLayerHeights(sorted, sizes, maxHeights, center.y, stackSpacing);
 	}
-	
+
 	/** ⑨ 纯函数（可单测）：cube 模板交替序号 → 层号（负序号钳 0，与水平摆位/分组循环同口径） */
 	static int cubeLayerOf(int layoutAltIndex, int layerSize) {
 		int si = layoutAltIndex < 0 ? 0 : layoutAltIndex;

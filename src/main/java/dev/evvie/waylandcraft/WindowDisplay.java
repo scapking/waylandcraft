@@ -207,6 +207,14 @@ public class WindowDisplay {
 		return logicalWidth != geometryWidth || logicalHeight != geometryHeight;
 	}
 
+	/** v1.6.12：菜单保持窗 2D 绘制用的 geometry 裁切 UV（无有效裁切返回 null 回退整 buffer）。 */
+	public @Nullable float[] cropUvFor2D() {
+		WindowFramebuffer fb = window.framebuffer;
+		if(fb == null || !fb.isValid()) return null;
+		return geometryCropUv(geomX(), geomY(), geomW(), geomH(),
+				fb.getXOff(), fb.getYOff(), fb.getWidth(), fb.getHeight());
+	}
+
 	// ═══ v1.6.6 裁切：buffer 访问器与纯数学辅助 ═══
 	private int bufWidth() {
 		WindowFramebuffer fb = window.framebuffer;
@@ -249,7 +257,7 @@ public class WindowDisplay {
 	 * [u0,v0,u1,v1]（含 framebuffer xoff/yoff 偏移）。矩形非法（w/h≤0）、
 	 * 部分越出 buffer 或 buffer 无效 → null（调用方回退整 buffer 旧路径）。
 	 */
-	static @Nullable float[] geometryCropUv(int geometryX, int geometryY, int geometryW, int geometryH,
+	public static @Nullable float[] geometryCropUv(int geometryX, int geometryY, int geometryW, int geometryH,
 			int fbXOff, int fbYOff, int bufferWidth, int bufferHeight) {
 		if(geometryW <= 0 || geometryH <= 0 || bufferWidth <= 0 || bufferHeight <= 0) return null;
 		long px = (long) geometryX + (long) fbXOff;

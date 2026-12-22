@@ -20,7 +20,8 @@ import dev.evvie.waylandcraft.desktop.DesktopEntry;
  *
  * <p>解析规则（针对本机实际桌面条目）：
  * <ul>
- *   <li>chrome / chromium → Chromium/Google Chrome（排除 UrlHandler/Preferences）；</li>
+ *   <li>chrome / google-chrome → Google Chrome（无 Chrome 时回退 Chromium）；chromium → Chromium；
+ *       （排除 UrlHandler/Preferences）</li>
  *   <li>vscode / vs* / code / visual_studio_code → com.microsoft.VSCode（排除 UrlHandler）；</li>
  *   <li>terminal → org.gnome.Terminal / Name Terminal / Exec gnome-terminal（排除 Preferences）；</li>
  *   <li>zcode → appId/Name/slug 含 zcode；</li>
@@ -179,9 +180,13 @@ public final class AutoLaunchResolver {
 		return Math.max(aliasScore, genericScore);
 	}
 
-	private static boolean isChromeAlias(String token) {
-		return token.equals("chrome") || token.equals("chromium") || token.equals("google-chrome")
+	private static boolean isChromeToken(String token) {
+		return token.equals("chrome") || token.equals("google-chrome")
 				|| token.equals("google_chrome") || token.equals("browser");
+	}
+
+	private static boolean isChromiumToken(String token) {
+		return token.equals("chromium");
 	}
 
 	private static boolean isVsCodeAlias(String token) {
@@ -207,14 +212,29 @@ public final class AutoLaunchResolver {
 		String slugId = slugify(e.appId);
 		String slugName = slugify(e.name);
 
-		if(isChromeAlias(token)) {
+		if(isChromiumToken(token)) {
+			// v1.6.12：显式 chromium 仍优先 Chromium；Google Chrome 仅作无 Chromium 时回退。
 			int best = -1;
 			if(appId.equals("chromium") || slugId.equals("chromium")) best = Math.max(best, 100);
-			if(appId.equals("google-chrome") || slugId.equals("google_chrome")) best = Math.max(best, 98);
 			if(name.equals("chromium") || name.startsWith("chromium") || slugName.startsWith("chromium")) best = Math.max(best, 95);
-			if(name.contains("google chrome") || slugName.contains("google_chrome")) best = Math.max(best, 92);
 			if(appId.contains("chromium") || slugId.contains("chromium") || name.contains("chromium")) best = Math.max(best, 90);
-			if(appId.contains("chrome") || slugId.contains("chrome") || name.contains("chrome")) best = Math.max(best, 80);
+			if(appId.equals("google-chrome") || slugId.equals("google_chrome")
+					|| appId.equals("com.google.chrome") || slugId.equals("com_google_chrome")) best = Math.max(best, 60);
+			if(name.contains("google chrome") || slugName.contains("google_chrome")) best = Math.max(best, 55);
+			if(best >= 0) return best;
+		}
+		if(isChromeToken(token)) {
+			// v1.6.12 用户项1："chrome" 启动 Google Chrome（兼容 flatpak com.google.Chrome 与
+			// 传统 google-chrome.desktop），不再被 Chromium 高优先级抢占；无 Chrome 回退 Chromium。
+			int best = -1;
+			if(appId.equals("google-chrome") || slugId.equals("google_chrome")
+					|| appId.equals("com.google.chrome") || slugId.equals("com_google_chrome")) best = Math.max(best, 100);
+			if(name.equals("google chrome") || name.startsWith("google chrome") || slugName.startsWith("google_chrome")) best = Math.max(best, 98);
+			if(name.contains("google chrome") || slugName.contains("google_chrome")) best = Math.max(best, 95);
+			if(appId.endsWith(".chrome") || slugId.endsWith("_chrome")) best = Math.max(best, 85);
+			if(appId.equals("chromium") || slugId.equals("chromium")) best = Math.max(best, 80);
+			if(name.contains("chromium") || slugName.contains("chromium")) best = Math.max(best, 75);
+			if(appId.contains("chrome") || slugId.contains("chrome") || name.contains("chrome")) best = Math.max(best, 70);
 			if(best >= 0) return best;
 		}
 		if(isVsCodeAlias(token)) {
