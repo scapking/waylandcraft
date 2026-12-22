@@ -4,6 +4,8 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import java.util.List;
+
 import org.junit.jupiter.api.Test;
 
 import dev.evvie.waylandcraft.bridge.WLCAbstractWindow.SurfaceGeometry;
@@ -100,6 +102,64 @@ class WindowLayoutLiftTest {
 		assertEquals(648 / 500.0, WindowLayoutManager.worldHeight(d), 1e-6, "终端逻辑高 648 → 1.296 格");
 		assertEquals(d.widthBlocks(), WindowLayoutManager.worldWidth(d), 0.0);
 		assertEquals(d.heightBlocks(), WindowLayoutManager.worldHeight(d), 0.0);
+	}
+
+	// ===== v1.6.11 旧槽位布局：真实矩形最近点间距半径 + 层间垂直间距 =====
+
+	private static List<WindowLayoutManager.RingSlot> oldSlots(int count, double width) {
+		double[] alt = { 0, 45, -45, 90, -90, 135, -135, 180 };
+		List<WindowLayoutManager.RingSlot> slots = new java.util.ArrayList<>();
+		for(int i = 0; i < count; i++) {
+			slots.add(new WindowLayoutManager.RingSlot(Math.toRadians(alt[i]), width));
+		}
+		return slots;
+	}
+
+	@Test
+	void ringMinGapUsesRealRectanglesNotFixedSlotFormula() {
+		// 默认 1024x648 @100px/block → 窗宽 10.24 格；旧公式半径 13.90 时实际最近净距 ≈1.18，不是 1 格间距设计值
+		List<WindowLayoutManager.RingSlot> slots8 = oldSlots(8, 10.24);
+		double oldFormulaRadius = (10.24 + 0.4) / (2 * Math.sin(Math.toRadians(22.5)));
+		assertEquals(13.9018, oldFormulaRadius, 0.001);
+		assertEquals(1.178, WindowLayoutManager.ringMinGap(slots8, oldFormulaRadius), 0.02);
+		// 真正要 0.4 净距时的最小半径 ≈12.88，且该半径下最近点距离正好 ≥0.4
+		double r = WindowLayoutManager.requiredRingRadius(slots8, 0.4);
+		assertTrue(r > 12.7 && r < 13.0, "radius=" + r);
+		assertTrue(WindowLayoutManager.ringMinGap(slots8, r) >= 0.4 - 1e-9);
+	}
+
+	@Test
+	void ringRadiusGrowsWithWindowCountAndWidth() {
+		// 均分整圈（新示意）：4 窗 90° 间隔所需半径明显小于 8 窗 45° 间隔
+		List<WindowLayoutManager.RingSlot> even4 = new java.util.ArrayList<>();
+		List<WindowLayoutManager.RingSlot> even8 = new java.util.ArrayList<>();
+		for(int i = 0; i < 4; i++) even4.add(new WindowLayoutManager.RingSlot(Math.toRadians(i * 90), 10.24));
+		for(int i = 0; i < 8; i++) even8.add(new WindowLayoutManager.RingSlot(Math.toRadians(i * 45), 10.24));
+		double r4 = WindowLayoutManager.requiredRingRadius(even4, 0.4);
+		double r8 = WindowLayoutManager.requiredRingRadius(even8, 0.4);
+		assertTrue(r4 < r8, "4 窗均分只需更小半径: " + r4 + " < " + r8);
+		assertTrue(r4 > 5.0, "4 窗仍需容纳窗宽: " + r4);
+		// 旧交替槽位始终包含 0°/45° 相邻对，故 2..8 窗的最小半径相同（这正是旧算法用不满整圈、
+		// 却总用同一大半径的原因；保留旧顺序时这是几何结果，不是 bug）
+		assertEquals(WindowLayoutManager.requiredRingRadius(oldSlots(4, 10.24), 0.4),
+				WindowLayoutManager.requiredRingRadius(oldSlots(8, 10.24), 0.4), 1e-9);
+		// 第二层若有更宽窗口，全局半径必须按它增大（旧实现只看首层 → 第二层水平重叠）
+		List<WindowLayoutManager.RingSlot> mixed = oldSlots(8, 10.24);
+		mixed.set(7, new WindowLayoutManager.RingSlot(mixed.get(7).angleRad(), 24.0));
+		assertTrue(WindowLayoutManager.requiredRingRadius(mixed, 0.4)
+				> WindowLayoutManager.requiredRingRadius(oldSlots(8, 10.24), 0.4));
+		// 单窗无边距需求
+		assertEquals(Double.POSITIVE_INFINITY, WindowLayoutManager.ringMinGap(oldSlots(1, 10.24), 6.0));
+		assertEquals(0.0, WindowLayoutManager.requiredRingRadius(oldSlots(1, 10.24), 0.4));
+	}
+
+	@Test
+	void layerStackSpacingIsExactAndNeverOverlaps() {
+		// 上一层最高点 10、本层最高窗高 2、间距 0.4 → 本层中心 11.4，底边 10.4 = 顶 + 0.4
+		assertEquals(11.4, WindowLayoutManager.stackLayerCenterY(10.0, 2.0, 0.4), 1e-9);
+		assertEquals(10.4, WindowLayoutManager.stackLayerCenterY(10.0, 2.0, 0.4) - 1.0, 1e-9);
+		// 负间距钳 0：不反向重叠
+		assertEquals(11.0, WindowLayoutManager.stackLayerCenterY(10.0, 2.0, -3.0), 1e-9);
 	}
 
 	@Test

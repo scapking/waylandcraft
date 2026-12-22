@@ -499,7 +499,7 @@ public class WindowLayoutManager {
 		for(int l = 0; l < sizes.size(); l++) {
 			int count = sizes.get(l);
 			double thisMaxH = maxHeights.get(l);
-			double layerCenterY = (l == 0) ? firstCenterY : prevMaxTop + stackSpacing + thisMaxH / 2.0;
+			double layerCenterY = (l == 0) ? firstCenterY : stackLayerCenterY(prevMaxTop, thisMaxH, stackSpacing);
 			// 1) 居中对齐：层内所有窗渲染中心 = layerCenterY（高低窗同一条中心线）
 			for(int j = 0; j < count; j++) {
 				WindowDisplay d = list.get(pos + j);
@@ -546,10 +546,110 @@ public class WindowLayoutManager {
 		return minBottom < required ? required - minBottom : 0.0;
 	}
 
+	/**
+	 * v1.6.11 纯函数（可单测）：下一层渲染中心 Y。
+	 * = 上一层实际最高点 + 层间距 + 本层半高，保证层底与层顶净距恰为 stackSpacing，永不重叠。
+	 */
+	static double stackLayerCenterY(double previousLayerMaxTop, double thisLayerMaxHeight, double stackSpacing) {
+		return previousLayerMaxTop + Math.max(0, stackSpacing) + thisLayerMaxHeight / 2.0;
+	}
+
 	// ==================== cube 方块模板 ====================
 
+	/** 环上槽位：固定角度 + 该窗口实际世界宽度（格）。 */
+	record RingSlot(double angleRad, double widthBlocks) {}
+
 	/**
-	 * 方块布局（角度制/VR 屏墙）：每层 layoutCubePerFace×4 个窗口，
+	 * v1.6.11 纯函数：固定角度槽位在半径 radius 下的矩形最近点距离（2D 俯视，单位格）。
+	 * 每个窗口投成一条长 width、垂直于半径的切向线段，返回任意两窗线段最短距离。
+	 */
+	static double ringMinGap(List<RingSlot> slots, double radius) {
+		if(slots == null || slots.size() < 2) return Double.POSITIVE_INFINITY;
+		double best = Double.POSITIVE_INFINITY;
+		for(int i = 0; i < slots.size(); i++) {
+			double[] a = ringSegment(slots.get(i), radius);
+			for(int j = i + 1; j < slots.size(); j++) {
+				double[] b = ringSegment(slots.get(j), radius);
+				double d = segmentDistance2D(a[0], a[1], a[2], a[3], b[0], b[1], b[2], b[3]);
+				if(d < best) best = d;
+			}
+		}
+		return best;
+	}
+
+	/**
+	 * v1.6.11 纯函数：旧槽位布局的最小半径——二分求 R，使任意两窗最近点距离 ≥ spacing。
+	 * 不再用固定槽角公式 (W+spacing)/(2·sin(slot/2))：该公式在 8 槽 45° 时给出 13.90，
+	 * 实际最近净距 1.18；本函数按真实矩形几何得到 12.88（默认尺寸），间距精确为 0.4。
+	 * 窗口宽度各自不同时按实际宽度计算，避免窄窗留大缝、宽窗相撞。
+	 */
+	static double requiredRingRadius(List<RingSlot> slots, double spacing) {
+		if(slots == null || slots.size() < 2) return 0.0;
+		double target = Math.max(spacing, 1e-6);
+		double hi = 1.0;
+		double maxW = 0;
+		for(RingSlot slot : slots) maxW = Math.max(maxW, slot.widthBlocks());
+		hi = Math.max(1.0, maxW + target);
+		int guard = 0;
+		while(ringMinGap(slots, hi) < target && guard++ < 80) hi *= 1.6;
+		double lo = 0.0;
+		for(int it = 0; it < 70; it++) {
+			double mid = (lo + hi) / 2.0;
+			if(ringMinGap(slots, mid) >= target) hi = mid;
+			else lo = mid;
+		}
+		return hi;
+	}
+
+	/** 槽位在半径 radius 下的俯视线段 [ax, az, bx, bz]。 */
+	private static double[] ringSegment(RingSlot slot, double radius) {
+		double a = slot.angleRad();
+		double cx = radius * Math.sin(a);
+		double cz = radius * Math.cos(a);
+		double tx = Math.cos(a);
+		double tz = -Math.sin(a);
+		double half = slot.widthBlocks() / 2.0;
+		return new double[] { cx - tx * half, cz - tz * half, cx + tx * half, cz + tz * half };
+	}
+
+	/** 点到线段距离（2D）。 */
+	private static double pointSegmentDistance2D(double px, double pz, double ax, double az, double bx, double bz) {
+		double abx = bx - ax;
+		double abz = bz - az;
+		double l2 = abx * abx + abz * abz;
+		if(l2 <= 1e-12) return Math.hypot(px - ax, pz - az);
+		double t = ((px - ax) * abx + (pz - az) * abz) / l2;
+		t = Math.max(0, Math.min(1, t));
+		return Math.hypot(px - (ax + t * abx), pz - (az + t * abz));
+	}
+
+	/** 两条 2D 线段最短距离；真正相交为 0。 */
+	static double segmentDistance2D(double ax, double az, double bx, double bz,
+			double cx, double cz, double dx, double dz) {
+		if(segmentsProperlyIntersect(ax, az, bx, bz, cx, cz, dx, dz)) return 0.0;
+		double d1 = pointSegmentDistance2D(ax, az, cx, cz, dx, dz);
+		double d2 = pointSegmentDistance2D(bx, bz, cx, cz, dx, dz);
+		double d3 = pointSegmentDistance2D(cx, cz, ax, az, bx, bz);
+		double d4 = pointSegmentDistance2D(dx, dz, ax, az, bx, bz);
+		return Math.min(Math.min(d1, d2), Math.min(d3, d4));
+	}
+
+	private static boolean segmentsProperlyIntersect(double ax, double az, double bx, double bz,
+			double cx, double cz, double dx, double dz) {
+		double d1 = cross2D(bx - ax, bz - az, cx - ax, cz - az);
+		double d2 = cross2D(bx - ax, bz - az, dx - ax, dz - az);
+		double d3 = cross2D(dx - cx, dz - cz, ax - cx, az - cz);
+		double d4 = cross2D(dx - cx, dz - cz, bx - cx, bz - cz);
+		return ((d1 > 0 && d2 < 0) || (d1 < 0 && d2 > 0))
+				&& ((d3 > 0 && d4 < 0) || (d3 < 0 && d4 > 0));
+	}
+
+	private static double cross2D(double ax, double az, double bx, double bz) {
+		return ax * bz - az * bx;
+	}
+
+	/**
+	 * 方块布局（角度制/VR 屏墙）：每层 layoutCubePerFace×4 个窗口（v1.6.11 起第一圈上限 8），
 	 * 围绕中心均匀分布一整圈（4 面，每面 perFace 个，面中心朝 baseYaw 的 4 个方向）。
 	 * 半径自适应：若窗口角宽大于槽位角宽（会重叠），自动增大半径（接受边界宽），
 	 * 不缩放窗口。相邻窗口（含拐角）弦长 ≥ 窗口宽 + spacing，永不重叠。
@@ -562,12 +662,14 @@ public class WindowLayoutManager {
 		Vec3 center = centerPos();
 		double baseYaw = centerYawRad();
 
-		int layerSize = perFace * 4;
-		double slotAngle = (Math.PI / 2.0) / perFace; // 每面内槽位角宽（面 = 90°）
+		// v1.6.11：第一圈（层）上限 8 个窗口；后续窗口进入第二圈、第三圈…
+		int layerSize = Math.min(8, perFace * 4);
+		// v1.6.11：槽位均分整圈（8 槽 = 45°，4 槽 = 90°），保证第一圈最多 8 个时铺满 360°，
+		// 不再随 perFace 变小而在背后留下大空档。
+		double slotAngle = (Math.PI * 2.0) / layerSize;
 
 		// 层内交替槽位角（以核心为锚左右扩散，与 syncOrdered 的交替插入顺序严格对应）：
 		//   0°(前中=核心) → +slotAngle(右1) → -slotAngle(左1) → +2*slotAngle(右2) → -2*slotAngle(左2) → … → 180°(后中)
-		// 最小相邻角差 = slotAngle（核心-右1、右1-右2、核心-左1、左1-左2、…），radius 自适应公式不变。
 		double[] alt = new double[layerSize];
 		alt[0] = 0;
 		int p = 1;
@@ -577,47 +679,42 @@ public class WindowLayoutManager {
 		}
 		if(p < layerSize) alt[p] = Math.PI; // 后中心
 
-		// 半径自适应：最宽窗口的角宽 ≤ 槽位角宽 → 均匀排布永不重叠（只看首层，序号 < layerSize）
-		double maxW = 0;
-		for(WindowDisplay d : list) {
-			int si = d.layoutAltIndex;
-			if(si < 0) si = 0;
-			if(si >= layerSize) continue;
-			maxW = Math.max(maxW, worldWidth(d));
-		}
-		double need = (maxW + spacing) / (2.0 * Math.sin(slotAngle / 2.0));
-		double radius = Math.max(s.getLayoutRadius(), need);
-
-		// 按交替序号分组到层：层 = 序号 / layerSize，层内槽位 = 序号 % layerSize。
-		// 窗口关闭后序号保留（空洞），已有窗口角度不变，新窗口继续按序号扩散。
-		List<Integer> sizes = new ArrayList<>();
-		List<Double> maxHeights = new ArrayList<>();
+		// 先按层分组（层 = 序号 / layerSize），再用**全部层**的实际窗口宽度求最小半径。
+		// 旧实现只看首层 maxW：第二层若有更宽的窗口就会按过小半径摆放 → 水平重叠
+		// （历史遗留 bug 的根因之一）。
 		int maxLayer = 0;
 		for(WindowDisplay d : list) {
-			int si = d.layoutAltIndex;
-			if(si < 0) si = 0;
+			int si = d.layoutAltIndex < 0 ? 0 : d.layoutAltIndex;
 			maxLayer = Math.max(maxLayer, si / layerSize);
 		}
+		List<Integer> sizes = new ArrayList<>();
+		List<Double> maxHeights = new ArrayList<>();
+		double requiredRadius = 0;
 		for(int l = 0; l <= maxLayer; l++) {
-			int count = 0;
-			double layerMaxH = 0;
+			List<WindowDisplay> layerWindows = new ArrayList<>();
+			List<RingSlot> slots = new ArrayList<>();
 			for(WindowDisplay d : list) {
-				int si = d.layoutAltIndex;
-				if(si < 0) si = 0;
+				int si = d.layoutAltIndex < 0 ? 0 : d.layoutAltIndex;
 				if(si / layerSize != l) continue;
-				count++;
-				double h = worldHeight(d);
-				double angle = baseYaw + alt[si % layerSize]; // 交替角度（核心→0° 前中，右1→+，左1→-）
-				double x = center.x + radius * Math.sin(angle);
-				double z = center.z + radius * Math.cos(angle);
-				d.pivot = new Vec3(x, center.y, z); // Y 由 applyLayerHeights 统一设置
-				orientToCenter(d, center);
-				layerMaxH = Math.max(layerMaxH, h);
+				layerWindows.add(d);
+				slots.add(new RingSlot(baseYaw + alt[si % layerSize], worldWidth(d)));
 			}
-			if(count > 0) {
-				sizes.add(count);
-				maxHeights.add(layerMaxH);
-			}
+			if(layerWindows.isEmpty()) continue;
+			sizes.add(layerWindows.size());
+			double layerMaxH = 0;
+			for(WindowDisplay d : layerWindows) layerMaxH = Math.max(layerMaxH, worldHeight(d));
+			maxHeights.add(layerMaxH);
+			requiredRadius = Math.max(requiredRadius, requiredRingRadius(slots, spacing));
+		}
+		double radius = Math.max(s.getLayoutRadius(), requiredRadius);
+
+		for(WindowDisplay d : list) {
+			int si = d.layoutAltIndex < 0 ? 0 : d.layoutAltIndex;
+			double angle = baseYaw + alt[si % layerSize];
+			double x = center.x + radius * Math.sin(angle);
+			double z = center.z + radius * Math.cos(angle);
+			d.pivot = new Vec3(x, center.y, z); // Y 由 applyLayerHeights 统一设置
+			orientToCenter(d, center);
 		}
 
 		layerSizes.addAll(sizes);
@@ -633,7 +730,7 @@ public class WindowLayoutManager {
 		// 第一层窗口中心 = 眼睛高度（center.y = /wl layout init 存的 y + 1.62）
 		applyLayerHeights(ordered, sizes, maxHeights, center.y, stackSpacing);
 	}
-	
+
 	/** ⑨ 纯函数（可单测）：cube 模板交替序号 → 层号（负序号钳 0，与水平摆位/分组循环同口径） */
 	static int cubeLayerOf(int layoutAltIndex, int layerSize) {
 		int si = layoutAltIndex < 0 ? 0 : layoutAltIndex;
