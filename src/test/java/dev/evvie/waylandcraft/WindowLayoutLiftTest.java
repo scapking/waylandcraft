@@ -1,6 +1,8 @@
 package dev.evvie.waylandcraft;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import org.junit.jupiter.api.Test;
 
@@ -98,6 +100,14 @@ class WindowLayoutLiftTest {
 		assertEquals(648 / 500.0, WindowLayoutManager.worldHeight(d), 1e-6, "终端逻辑高 648 → 1.296 格");
 		assertEquals(d.widthBlocks(), WindowLayoutManager.worldWidth(d), 0.0);
 		assertEquals(d.heightBlocks(), WindowLayoutManager.worldHeight(d), 0.0);
+	}
+
+	@Test
+	void coreHandleKeptForReplacementTakeover() {
+		// v1.6.10：新窗口直接替换核心时，新窗被布局排除但仍须保持核心身份，不能被保底改回旧窗
+		assertTrue(WindowLayoutManager.coreHandleStillValid(true, false));
+		assertTrue(WindowLayoutManager.coreHandleStillValid(false, true));
+		assertFalse(WindowLayoutManager.coreHandleStillValid(false, false));
 	}
 
 	@Test

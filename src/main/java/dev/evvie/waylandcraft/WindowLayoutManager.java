@@ -169,10 +169,17 @@ public class WindowLayoutManager {
 		}
 		// 贴地钳制已并入 applyLayerHeights（逐层：下一层基于上一层实际最高点，含钳制抬升）
 
-		// 核心窗口保底：默认第一个
-		if(coreHandle == 0 || !containsHandleIn(ordered, coreHandle)) {
+		// 核心窗口保底：默认第一个；v1.6.10 替换型接管核心虽不在布局槽位（被新窗直接替换），
+		// 仍是有效核心句柄，不得被保底逻辑改回旧槽位窗口。
+		if(coreHandle == 0 || !coreHandleStillValid(containsHandleIn(ordered, coreHandle),
+				wlc.isTakeoverHandle(coreHandle))) {
 			coreHandle = ordered.get(0).window.getHandle();
 		}
+	}
+
+	/** v1.6.10 纯函数：布局核心保底判定——核心在布局槽位内，或是直接替换型接管窗时保留。 */
+	static boolean coreHandleStillValid(boolean inOrdered, boolean replacementTakeover) {
+		return inOrdered || replacementTakeover;
 	}
 
 	/** 用玩家当前脚部位置 + 眼睛高度 + 朝向初始化布局中心（与 /wl layout init 无参行为一致） */

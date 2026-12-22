@@ -442,7 +442,9 @@ public class WaylandCraft implements ClientModInitializer {
 		// 本地窗口需要 bridge（native）才能渲染；共享窗口走网络层数据，
 		// 不依赖本地 bridge —— Android 手机端（native 不可用）也能查看共享窗口。
 		if(bridge != null) {
-			displays.forEach((d) -> d.render(ctx));
+			displays.forEach((d) -> {
+				if(!isParkedDisplay(d)) d.render(ctx);
+			});
 		}
 		
 		// 渲染共享窗口（网络层数据，bridge 为 null 时也必须渲染）
@@ -550,6 +552,8 @@ public class WaylandCraft implements ClientModInitializer {
 		processNewMappedWindows(camera);
 		// v1.6.7 任务1：接管窗口关闭/隐藏/失效 → 弹栈并恢复旧绑定/核心
 		reconcileTakeoverWindows();
+		// v1.6.10：直接替换接管窗持续跟随被替换目标的姿态/槽位（布局/父窗移动后同帧对齐）
+		syncTakeoverReplacements();
 
 		// 对所有已映射窗口幂等地尝试给物品（服务端 giveItemIfMissing 检查背包已有则不重复给）。
 		// 不用 getNewToplevels()（一次性消费）：若服务端 10 tick 冷却或时序错过，
@@ -605,7 +609,7 @@ public class WaylandCraft implements ClientModInitializer {
 				ensureKeyboardFocus("tick");
 			} else {
 				WLCToplevel focus = bridge.getMostToLeastRecentFocus()
-						.filter((t) -> hasDisplayFor(t))
+						.filter((t) -> hasDisplayFor(t) && !isParkedDisplay(getDisplay(t)))
 						.findFirst()
 						.orElse(null);
 				
@@ -775,19 +779,21 @@ public class WaylandCraft implements ClientModInitializer {
 			}
 		}
 		if(kbFocus == null && hoveredDisplay != null && hoveredDisplay.dist >= 0 && hoveredDisplay.target.window instanceof WLCToplevel t) {
-			kbFocus = t;
-			source = "hover";
+			if(!isParkedDisplay(hoveredDisplay.target)) {
+				kbFocus = t;
+				source = "hover";
+			}
 		}
-		else if(kbFocus == null) {
+		if(kbFocus == null) {
 			kbFocus = bridge.getMostToLeastRecentFocus()
-					.filter((t) -> hasDisplayFor(t))
+					.filter((t) -> hasDisplayFor(t) && !isParkedDisplay(getDisplay(t)))
 					.findFirst()
 					.orElse(null);
 			if(kbFocus != null) source = "recent";
 		}
 		if(kbFocus == null) {
 			for(WindowDisplay d : displays) {
-				if(d.window instanceof WLCToplevel t) {
+				if(d.window instanceof WLCToplevel t && !isParkedDisplay(d)) {
 					kbFocus = t;
 					source = "fallback";
 					break;
@@ -846,11 +852,11 @@ public class WaylandCraft implements ClientModInitializer {
 		}
 		if(hoveredDisplay != null && hoveredDisplay.dist >= 0 && hoveredDisplay.target.window instanceof WLCToplevel t) {
 			WindowDisplay d = getDisplay(t);
-			if(d != null && d.isValid()) return d;
+			if(d != null && d.isValid() && !isParkedDisplay(d)) return d;
 		}
 		if(bridge == null) return null;
 		WLCToplevel recent = bridge.getMostToLeastRecentFocus()
-				.filter((w) -> hasDisplayFor(w))
+				.filter((w) -> hasDisplayFor(w) && !isParkedDisplay(getDisplay(w)))
 				.findFirst()
 				.orElse(null);
 		if(recent == null) return null;
@@ -902,11 +908,17 @@ public class WaylandCraft implements ClientModInitializer {
 		WindowDisplay capture = null;
 		if(keyboardCaptureMode != KeyboardCaptureMode.NONE) {
 			WLCToplevel t = lastFocusedToplevel;
-			if(t != null) capture = getDisplay(t);
+			if(t != null) {
+				WindowDisplay d = getDisplay(t);
+				if(d != null && !isParkedDisplay(d)) capture = d;
+			}
 		}
 		DisplayHitResult h = hoveredDisplay;
-		WindowDisplay hover = h != null && h.dist >= 0 ? h.target : null;
-		List<WindowDisplay> layout = new ArrayList<>(displays);
+		WindowDisplay hover = h != null && h.dist >= 0 && !isParkedDisplay(h.target) ? h.target : null;
+		List<WindowDisplay> layout = new ArrayList<>();
+		for(WindowDisplay d : displays) {
+			if(!isParkedDisplay(d)) layout.add(d);
+		}
 		layout.sort(java.util.Comparator.comparingInt(
 				(WindowDisplay d) -> d.layoutAltIndex >= 0 ? d.layoutAltIndex : Integer.MAX_VALUE));
 		return WindowSurfaceGeometry.selectCurvedCore(capture, hover, layout);
@@ -947,7 +959,7 @@ public class WaylandCraft implements ClientModInitializer {
 		WLCSurface root = s;
 		while(root.getParent() != null) root = root.getParent();
 		for(WindowDisplay d : displays) {
-			if(d.window.getSurfaceTree() == root) return d.window;
+			if(!isParkedDisplay(d) && d.window.getSurfaceTree() == root) return d.window;
 		}
 		return null;
 	}
@@ -1272,10 +1284,60 @@ public class WaylandCraft implements ClientModInitializer {
 	private boolean newWindowTrackingSeeded = false;
 	/** 新窗口接管栈（BIND/CORE，支持嵌套；纯逻辑在 WindowTakeoverPolicy）。 */
 	private final WindowTakeoverPolicy takeovers = new WindowTakeoverPolicy();
+	/** v1.6.10：替换型接管窗上次同步的目标姿态（目标不变时不覆盖用户拖拽的新窗口位置）。 */
+	private final Map<Long, ReplacementPose> replacementTargetPoses = new HashMap<Long, ReplacementPose>();
 
-	/** BIND 接管窗口布局排除判定（WindowLayoutManager.participatingDisplays 调用）。 */
+	private record ReplacementPose(Vec3 pivot, double yawDeg) {}
+
+	/**
+	 * 直接替换型接管窗口布局排除判定（WindowLayoutManager.participatingDisplays 调用）：
+	 * v1.6.10 起 BIND/CORE 只要替换了已有目标（previousHandle!=0）就占用目标槽位，
+	 * 不再被布局追加到末尾；首个窗口等无目标接管仍正常参与布局。
+	 */
 	public boolean isTakeoverHandle(long handle) {
-		return takeovers.isBindTakeover(handle);
+		return takeovers.isReplacement(handle);
+	}
+
+	/** 该显示是否被接管链暂时移开（不渲染/不命中，关闭或释放接管后恢复）。 */
+	private boolean isParkedDisplay(@Nullable WindowDisplay d) {
+		return d != null && d.window != null && takeovers.isParked(d.window.getHandle());
+	}
+
+	/** 把新窗口显示直接放到目标窗口当前姿态（位置+朝向），实现"替换主窗口"。 */
+	private void placeTakeoverReplacement(WindowDisplay display, WindowDisplay target) {
+		if(display == null || target == null || display == target) return;
+		if(display.window == null || target.window == null) return;
+		display.rotateToYawDegrees(target.yawDegrees());
+		display.updateGeometry();
+		display.pivot = target.pivot;
+		replacementTargetPoses.put(display.window.getHandle(),
+				new ReplacementPose(target.pivot, target.yawDegrees()));
+	}
+
+	/**
+	 * 每 tick：替换型接管窗跟随其 previous 目标姿态（支持嵌套链，由栈底到栈顶）。
+	 * 仅当目标姿态相对上次同步发生变化（布局重排/父窗拖拽/链式替换）才重新对位——
+	 * 目标静止时保留用户对新窗口自身的拖拽偏移；栈中已移除条目同步清理。
+	 */
+	private void syncTakeoverReplacements() {
+		if(takeovers.isEmpty()) {
+			if(!replacementTargetPoses.isEmpty()) replacementTargetPoses.clear();
+			return;
+		}
+		java.util.Set<Long> activeReplacements = new java.util.HashSet<Long>();
+		for(WindowTakeoverPolicy.Entry e : takeovers.entries()) {
+			if(e.handle() == 0 || e.previousHandle() == 0) continue;
+			activeReplacements.add(e.handle());
+			WindowDisplay d = displayForHandle(e.handle());
+			WindowDisplay prev = displayForHandle(e.previousHandle());
+			if(d == null || prev == null || d == prev || d.window == null || prev.window == null) continue;
+			double targetYaw = prev.yawDegrees();
+			Vec3 targetPivot = prev.pivot;
+			ReplacementPose last = replacementTargetPoses.get(e.handle());
+			if(last != null && last.pivot().equals(targetPivot) && last.yawDeg() == targetYaw) continue;
+			placeTakeoverReplacement(d, prev);
+		}
+		replacementTargetPoses.keySet().retainAll(activeReplacements);
 	}
 
 	/** 当前本地键盘/鼠标绑定的显示（顶层 BIND 接管窗 → lastFocusedToplevel → hover）；无则 null。 */
@@ -1290,9 +1352,10 @@ public class WaylandCraft implements ClientModInitializer {
 		if(keyboardCaptureMode != KeyboardCaptureMode.NONE && sharedKeyboardCapture == null) {
 			if(lastFocusedToplevel != null) {
 				WindowDisplay d = displayForHandle(lastFocusedToplevel.getHandle());
-				if(d != null && d.window != null && d.window.isAlive()) return d;
+				if(d != null && !isParkedDisplay(d) && d.window != null && d.window.isAlive()) return d;
 			}
-			if(hoveredDisplay != null && hoveredDisplay.dist >= 0 && hoveredDisplay.target.window instanceof WLCToplevel) {
+			if(hoveredDisplay != null && hoveredDisplay.dist >= 0 && hoveredDisplay.target.window instanceof WLCToplevel
+					&& !isParkedDisplay(hoveredDisplay.target)) {
 				return hoveredDisplay.target;
 			}
 		}
@@ -1522,11 +1585,13 @@ public class WaylandCraft implements ClientModInitializer {
 	}
 
 	/**
-	 * v1.6.7 任务1：新 mapped toplevel 自动建显示并按优先级摆位/接管：
-	 * a) 父窗有显示 → auto-child 垂直上方堆叠（0.40 格间距）；
-	 * b) 键盘绑定存活 → 绑定窗口上方垂直堆叠并接管绑定；
-	 * c) 无绑定有核心 → 核心窗口上方垂直堆叠并接管核心；d) 否则默认摆位并接管核心。
-	 * 已在 join 时存在的句柄、隐藏窗口、模板/已显示窗口不按新窗口处理（auto-child 仍触发接管）。
+	 * v1.6.10：新 mapped toplevel（含子窗）自动建显示并直接替换当前绑定/核心/父窗位置：
+	 * a) 键盘捕获活跃且有存活绑定 → 替换绑定窗口并接管绑定（无绑定回退核心/父窗）；
+	 * b) 无捕获：子窗优先替换其父窗（主窗口），普通新窗替换核心窗口；
+	 * c) 无任何目标（首个窗口）→ 默认摆位并成为核心。
+	 * 被替换的旧窗口由接管栈暂时移开（parked：不渲染/不命中/不参与焦点），
+	 * 关闭新窗、退出捕获或 Ctrl+方向键释放后按栈序恢复。已在 join 时存在的句柄、
+	 * 隐藏窗口、模板/已显示窗口不按新窗口处理（auto-child 仍触发接管）。
 	 */
 	private void processNewMappedWindows(@Nullable Camera camera) {
 		if(bridge == null) return;
@@ -1547,71 +1612,53 @@ public class WaylandCraft implements ClientModInitializer {
 				// 模板恢复/已显示/显式 show：不是新窗口
 				continue;
 			}
+			WLCToplevel parent = null;
+			WindowDisplay parentDisplay = null;
 			if(autoChild) {
-				// updateAutoChildWindows 已在父窗正面摆好；绑定激活时仍要触发绑定接管
-				if(isLocalKeyboardCaptureActive()) {
-					WindowDisplay bound = boundDisplayTarget();
-					pushBindTakeover(t, existing, bound);
-				}
-				continue;
-			}
-			// 同帧新父+新子：父显示刚在 updateAutoChildWindows 后出现 → 这里补 auto-child 归类
-			if(t.parentHandle != 0 && t.parentHandle != handle) {
-				WLCToplevel parent = bridge.getToplevel(t.parentHandle);
-				WindowDisplay parentDisplay = parent != null ? getDisplay(parent) : null;
+				parent = t.parentHandle != 0 ? bridge.getToplevel(t.parentHandle) : null;
+				parentDisplay = parent != null ? getDisplay(parent) : null;
+			} else if(t.parentHandle != 0 && t.parentHandle != handle) {
+				// 同帧新父+新子：updateAutoChildWindows 后父显示才出现 → 这里补 auto-child 归类
+				parent = bridge.getToplevel(t.parentHandle);
+				parentDisplay = parent != null ? getDisplay(parent) : null;
 				if(parent != null && parentDisplay != null) {
-					WindowDisplay childDisplay = createOrPlaceAutoChild(t, parent, parentDisplay);
-					if(childDisplay != null && isLocalKeyboardCaptureActive()) {
-						WindowDisplay bound = boundDisplayTarget();
-						pushBindTakeover(t, childDisplay, bound);
-					}
-					continue;
+					existing = createOrPlaceAutoChild(t, parent, parentDisplay);
+					autoChild = existing != null;
 				}
 			}
 
 			WindowDisplay display = existing != null ? existing : getOrCreateDisplay(t);
+			// v1.6.10 用户项2/3：新窗口（含子窗）直接替换当前绑定/核心窗口的位置与朝向，
+			// 而不是追加到布局末尾/叠在上方；被替换窗口由接管栈暂时移开（parked），
+			// 关闭、退出捕获或 Ctrl+方向键释放后按栈序恢复。无绑定/核心时子窗兜底替换父窗。
 			boolean captureActive = isLocalKeyboardCaptureActive();
 			WindowDisplay bound = captureActive ? boundDisplayTarget() : null;
 			WindowDisplay core = layoutManager != null ? findCoreDisplay() : null;
-			WindowTakeoverPolicy.PlacementKind kind = WindowTakeoverPolicy.chooseNewWindowPlacement(
-				false, bound != null, core != null);
-			if(kind == WindowTakeoverPolicy.PlacementKind.BOUND_OVERLAY && bound != null) {
-				display.rotateToYawDegrees(bound.yawDegrees());
-				display.updateGeometry();
-				display.pivot = WindowTakeoverPolicy.placeAboveTarget(bound.pivot, bound.heightBlocks(),
-						display.heightBlocks(), ChildWindowPolicy.PLACE_GAP);
-				display.clampVertical();
-			} else if(kind == WindowTakeoverPolicy.PlacementKind.CORE_OVERLAY && core != null) {
-				display.rotateToYawDegrees(core.yawDegrees());
-				display.updateGeometry();
-				display.pivot = WindowTakeoverPolicy.placeAboveTarget(core.pivot, core.heightBlocks(),
-						display.heightBlocks(), ChildWindowPolicy.PLACE_GAP);
-				display.clampVertical();
-			} else if(kind == WindowTakeoverPolicy.PlacementKind.DEFAULT || (bound == null && core != null && captureActive)) {
-				// captureActive 但无存活绑定：无绑定目标时沿用核心姿态/默认摆位，但仍做 BIND 接管
-				if(core != null && captureActive) {
-					display.rotateToYawDegrees(core.yawDegrees());
-					display.updateGeometry();
-					display.pivot = WindowTakeoverPolicy.placeAboveTarget(core.pivot, core.heightBlocks(),
-							display.heightBlocks(), ChildWindowPolicy.PLACE_GAP);
-					display.clampVertical();
-				} else {
-					placeNewLocalDisplay(display, t, camera);
-				}
-			} else {
+			WindowTakeoverPolicy.NewWindowTarget targetKind = WindowTakeoverPolicy.chooseNewWindowTarget(
+					captureActive, bound != null, autoChild, parentDisplay != null, core != null);
+			WindowDisplay target = switch(targetKind) {
+				case BOUND -> bound;
+				case PARENT -> parentDisplay;
+				case CORE -> core;
+				case NONE -> null;
+			};
+			if(target != null && target != display) {
+				placeTakeoverReplacement(display, target);
+			} else if(!autoChild) {
+				// 无任何已有目标（首个窗口等）：沿用既有默认摆位，随后参与布局正常排布
 				placeNewLocalDisplay(display, t, camera);
 			}
-
+			// autoChild 已在 createOrPlaceAutoChild 放好兜底位置；无目标时保持该位置
 			if(captureActive) {
-				pushBindTakeover(t, display, bound);
+				pushBindTakeover(t, display, target);
 			} else {
-				long previousCore = core != null && core.window != null ? core.window.getHandle() : 0;
+				long previousCore = target != null && target.window != null ? target.window.getHandle() : 0;
 				pushCoreTakeover(display, previousCore);
 			}
 			if(dev.evvie.waylandcraft.utils.WcLogging.verbose()) {
-				WaylandCraftCommon.LOGGER.info("[takeover] 新窗口 \"{}\" (0x{}) 自动进入世界 kind={} bound={} core={}",
-					getWindowName(t), Long.toHexString(handle), kind,
-					bound != null ? "yes" : "no", core != null ? "yes" : "no");
+				WaylandCraftCommon.LOGGER.info("[takeover] 新窗口 \"{}\" (0x{}) 自动进入世界 kind={} target={} autoChild={}",
+					getWindowName(t), Long.toHexString(handle), captureActive ? "BIND" : "CORE",
+					target != null && target.window != null ? windowDisplayLabel(target.window) : "none", autoChild);
 			}
 		}
 	}
@@ -1871,6 +1918,7 @@ public class WaylandCraft implements ClientModInitializer {
 		minecraft.getChatListener().handleSystemMessage(Component.literal("Wayland compositor running on " + waylandSocket), false);
 		// v1.6.7 任务1：新连接开始——接管栈清空，当前已有句柄播种为“旧窗口”不触发自动接管
 		takeovers.clearAll();
+		replacementTargetPoses.clear();
 		seedNewWindowTracking();
 		autoLaunchManager.onWorldJoin(this);
 		// 换服立即重探能力，且不继承上一连接的运行期状态（直显覆盖/隐藏集合/回查）
@@ -1928,6 +1976,7 @@ public class WaylandCraft implements ClientModInitializer {
 		autoChildParents.clear();
 		// v1.6.7 任务1：断线清空接管栈与新窗口跟踪（重连重新播种）
 		takeovers.clearAll();
+		replacementTargetPoses.clear();
 		seenMappedHandles.clear();
 		newWindowTrackingSeeded = false;
 		localDisplayOverride = false;
@@ -2441,6 +2490,7 @@ public class WaylandCraft implements ClientModInitializer {
 		DisplayHitResult finalHitResult = null;
 		double finalDistance = Double.POSITIVE_INFINITY;
 		for(WindowDisplay display : displays) {
+			if(isParkedDisplay(display)) continue;
 			DisplayHitResult hit = display.intersect(pos, look);
 			if(hit == null || hit.isMiss()) continue;
 			
@@ -3376,6 +3426,7 @@ public class WaylandCraft implements ClientModInitializer {
 			Vec3 look = new Vec3(cam.forwardVector());
 			double best = Double.POSITIVE_INFINITY;
 			for(WindowDisplay d : displays) {
+				if(isParkedDisplay(d)) continue;
 				DisplayHitResult hit = d.intersect(pos, look);
 				if(hit == null || hit.isMiss()) continue;
 				double dist = hit.position.distanceToSqr(pos);

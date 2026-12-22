@@ -223,6 +223,43 @@ class WindowTakeoverPolicyTest {
 	}
 
 	@Test
+	@DisplayName("v1.6.10 直接替换/移开：previous 目标 parked；嵌套链仅栈顶可见；previous=0 非替换")
+	void replacementAndParking() {
+		WindowTakeoverPolicy s = stack();
+		// 首个窗口接管（previous=0）不是替换型
+		s.push(0x10, Kind.CORE, 0);
+		assertFalse(s.isReplacement(0x10));
+		assertFalse(s.isParked(0x10));
+		// 新窗口替换核心 0x10：0x10 被移开，新窗口是替换型
+		s.push(0x20, Kind.CORE, 0x10);
+		assertTrue(s.isReplacement(0x20));
+		assertTrue(s.isParked(0x10));
+		assertFalse(s.isParked(0x20));
+		// 嵌套子窗替换 0x20：0x10/0x20 均移开，仅 0x30 可见
+		s.push(0x30, Kind.BIND, 0x20);
+		assertTrue(s.isReplacement(0x30));
+		assertTrue(s.isParked(0x10));
+		assertTrue(s.isParked(0x20));
+		assertFalse(s.isParked(0x30));
+		// 关闭中间 0x20：链修补 0x30.previous=0x10；0x20 不再 parked，0x10 仍 parked
+		s.onClosed(0x20, h -> h == 0x10 || h == 0x30);
+		assertFalse(s.isParked(0x20));
+		assertTrue(s.isParked(0x10));
+		assertTrue(s.isReplacement(0x30));
+		// 关闭栈顶 0x30：无 parked，0x10 恢复并保留其原始条目（previous=0）
+		s.onClosed(0x30, h -> h == 0x10);
+		assertFalse(s.isParked(0x10));
+		assertEquals(1, s.size());
+		assertEquals(0x10, s.top().handle());
+		assertFalse(s.isReplacement(0x10));
+		// 无 previous 的 BIND 接管同样不算替换/不隐藏任何窗口
+		WindowTakeoverPolicy s2 = stack();
+		s2.push(0x40, Kind.BIND, 0);
+		assertFalse(s2.isReplacement(0x40));
+		assertFalse(s2.isParked(0x40));
+	}
+
+	@Test
 	@DisplayName("布局排除判定：仅 BIND 接管句柄被排除；CORE/普通句柄不排除")
 	void layoutExclusionOnlyForBind() {
 		WindowTakeoverPolicy s = stack();
@@ -234,6 +271,34 @@ class WindowTakeoverPolicyTest {
 		assertTrue(s.isTakeover(0x30));
 		assertTrue(s.isTakeover(0x20));
 		assertFalse(s.isTakeover(0x99));
+	}
+
+	@Test
+	@DisplayName("v1.6.10 新窗口替换目标：绑定 > 子窗父窗 > 核心 > 无；子窗在有绑定时仍替换绑定")
+	void newWindowTargetSelection() {
+		assertEquals(WindowTakeoverPolicy.NewWindowTarget.BOUND,
+				WindowTakeoverPolicy.chooseNewWindowTarget(true, true, true, true, true));
+		assertEquals(WindowTakeoverPolicy.NewWindowTarget.BOUND,
+				WindowTakeoverPolicy.chooseNewWindowTarget(true, true, false, false, true));
+		// 捕获活跃但无存活绑定：子窗替换父窗，非子窗替换核心
+		assertEquals(WindowTakeoverPolicy.NewWindowTarget.PARENT,
+				WindowTakeoverPolicy.chooseNewWindowTarget(true, false, true, true, true));
+		assertEquals(WindowTakeoverPolicy.NewWindowTarget.CORE,
+				WindowTakeoverPolicy.chooseNewWindowTarget(true, false, false, false, true));
+		// 非捕获：子窗替换父窗（主窗口），普通新窗替换核心
+		assertEquals(WindowTakeoverPolicy.NewWindowTarget.PARENT,
+				WindowTakeoverPolicy.chooseNewWindowTarget(false, false, true, true, true));
+		assertEquals(WindowTakeoverPolicy.NewWindowTarget.CORE,
+				WindowTakeoverPolicy.chooseNewWindowTarget(false, false, false, true, true));
+		// 无核心无绑定：子窗仍优先父窗，否则首个窗口无目标
+		assertEquals(WindowTakeoverPolicy.NewWindowTarget.PARENT,
+				WindowTakeoverPolicy.chooseNewWindowTarget(false, false, true, true, false));
+		assertEquals(WindowTakeoverPolicy.NewWindowTarget.NONE,
+				WindowTakeoverPolicy.chooseNewWindowTarget(false, false, false, false, false));
+		assertEquals(WindowTakeoverPolicy.NewWindowTarget.NONE,
+				WindowTakeoverPolicy.chooseNewWindowTarget(false, false, true, false, false));
+		assertEquals(WindowTakeoverPolicy.NewWindowTarget.NONE,
+				WindowTakeoverPolicy.chooseNewWindowTarget(true, false, true, false, false));
 	}
 
 	@Test
