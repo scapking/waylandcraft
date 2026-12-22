@@ -48,22 +48,6 @@ public final class WindowTakeoverPolicy {
 	/** 接管栈条目（不可变值对象）。 */
 	public record Entry(long handle, Kind kind, long previousHandle) {}
 
-	/** v1.6.10：新窗口直接替换的目标类型。 */
-	public enum NewWindowTarget { BOUND, PARENT, CORE, NONE }
-
-	/**
-	 * v1.6.10 纯函数：新窗口（含子窗）直接替换目标选择。
-	 * 键盘捕获且有存活绑定 → BOUND；否则子窗有父窗显示 → PARENT（主窗口）；
-	 * 否则有核心 → CORE；都无 → NONE（首个窗口，默认摆位后成为核心）。
-	 */
-	public static NewWindowTarget chooseNewWindowTarget(boolean keyboardCaptureActive, boolean boundAlive,
-			boolean autoChild, boolean parentHasDisplay, boolean coreExists) {
-		if(keyboardCaptureActive && boundAlive) return NewWindowTarget.BOUND;
-		if(autoChild && parentHasDisplay) return NewWindowTarget.PARENT;
-		if(coreExists) return NewWindowTarget.CORE;
-		return NewWindowTarget.NONE;
-	}
-
 	/**
 	 * 弹栈结果。
 	 * @param released     被移除/释放的条目
@@ -127,31 +111,6 @@ public final class WindowTakeoverPolicy {
 		if(handle == 0) return false;
 		for(Entry e : entries) {
 			if(e.handle() == handle) return true;
-		}
-		return false;
-	}
-
-	/**
-	 * v1.6.10：该句柄是否为"直接替换型"接管（有 previous 目标，占用其位置，由布局
-	 * 排除自动槽位）。首个窗口等 previous=0 的接管不算替换，仍按普通布局窗口排布。
-	 */
-	public boolean isReplacement(long handle) {
-		if(handle == 0) return false;
-		for(Entry e : entries) {
-			if(e.handle() == handle && e.previousHandle() != 0) return true;
-		}
-		return false;
-	}
-
-	/**
-	 * v1.6.10：该句柄是否被接管链暂时"移开"（作为某条目的 previous 目标）。
-	 * 这些窗口在接管期间不渲染/不参与命中（由新窗口直接占据其位置）；关闭/释放
-	 * 接管后自动恢复显示。嵌套链 A←B←C 中 A/B 均 parked，仅 C 可见。
-	 */
-	public boolean isParked(long handle) {
-		if(handle == 0) return false;
-		for(Entry e : entries) {
-			if(e.previousHandle() == handle) return true;
 		}
 		return false;
 	}

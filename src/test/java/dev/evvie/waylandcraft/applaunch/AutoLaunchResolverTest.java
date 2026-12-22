@@ -18,8 +18,7 @@ import dev.evvie.waylandcraft.desktop.DesktopEntry;
 
 /**
  * v1.6.7 任务3 纯函数测试：配置源优先级/token 解析、本机实际桌面条目别名解析
- * （chrome→Google Chrome / chromium→Chromium / vscode / terminal / zcode）、
- * 通配符与精确匹配、helper 排除、缺失与去重。
+ * （chromium/vscode/terminal/zcode）、通配符与精确匹配、helper 排除、缺失与去重。
  */
 class AutoLaunchResolverTest {
 
@@ -98,31 +97,15 @@ class AutoLaunchResolverTest {
 	}
 
 	@Test
-	@DisplayName("chrome 别名优先 Google Chrome（含 flatpak com.google.Chrome）；chromium 仍优先 Chromium")
+	@DisplayName("chrome/chromium 别名：优先 Chromium（appId/name/slug），其次 Google Chrome")
 	void chromeAliases() {
 		List<DesktopEntry> entries = sampleEntries();
-		// v1.6.10 用户项1：chrome → Google Chrome（不再优先 Chromium）
-		assertEquals("google-chrome", AutoLaunchResolver.resolveToken("chrome", entries).appId);
-		assertEquals("google-chrome", AutoLaunchResolver.resolveToken("CHROME", entries).appId);
-		assertEquals("google-chrome", AutoLaunchResolver.resolveToken("google-chrome", entries).appId);
-		// 显式 chromium 仍解析 Chromium
+		assertEquals("chromium", AutoLaunchResolver.resolveToken("chrome", entries).appId);
 		assertEquals("chromium", AutoLaunchResolver.resolveToken("CHROMIUM", entries).appId);
-		assertEquals("chromium", AutoLaunchResolver.resolveToken("chromium", entries).appId);
-		// 本机实际 flatpak 条目：com.google.Chrome / Google Chrome
-		List<DesktopEntry> flatpak = List.of(
-				entry("chromium", "Chromium Web Browser", "/usr/bin/chromium %U"),
-				entry("com.google.Chrome", "Google Chrome", "/usr/bin/flatpak run --branch=stable com.google.Chrome"));
-		assertEquals("com.google.Chrome", AutoLaunchResolver.resolveToken("chrome", flatpak).appId);
-		assertEquals("chromium", AutoLaunchResolver.resolveToken("chromium", flatpak).appId);
-		// 仅 Chromium 时 chrome 回退 Chromium（兼容未安装 Chrome 的机器）
-		List<DesktopEntry> chromiumOnly = List.of(
-				entry("chromium", "Chromium Web Browser", "/usr/bin/chromium %U"));
-		assertEquals("chromium", AutoLaunchResolver.resolveToken("chrome", chromiumOnly).appId);
-		// 仅 Google Chrome 时 chromium 也回退 Google Chrome
+		// 仅 Google Chrome 时也能命中
 		List<DesktopEntry> chromeOnly = List.of(
 				entry("google-chrome", "Google Chrome", "/usr/bin/google-chrome-stable %U"));
 		assertEquals("google-chrome", AutoLaunchResolver.resolveToken("chrome", chromeOnly).appId);
-		assertEquals("google-chrome", AutoLaunchResolver.resolveToken("chromium", chromeOnly).appId);
 		// 以 slug 匹配
 		List<DesktopEntry> slugOnly = List.of(
 				entry("com.google.Chromium", "Chromium Web Browser", "/usr/bin/chromium %U"));
@@ -209,7 +192,7 @@ class AutoLaunchResolverTest {
 		assertEquals(tokens.size(), all.size());
 		assertNull(all.get(3).entry());
 		List<DesktopEntry> unique = AutoLaunchResolver.resolveUniqueEntries(tokens, entries);
-		assertEquals(List.of("google-chrome", "chromium", "com.microsoft.VSCode", "org.gnome.Terminal"),
+		assertEquals(List.of("chromium", "com.microsoft.VSCode", "org.gnome.Terminal"),
 				unique.stream().map(e -> e.appId).toList());
 	}
 }
