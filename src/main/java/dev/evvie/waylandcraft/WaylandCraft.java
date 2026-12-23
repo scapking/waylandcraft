@@ -2867,6 +2867,16 @@ public class WaylandCraft implements ClientModInitializer {
 	}
 
 	private boolean handleOverviewClick(int button, int action) {
+		if(action == GLFW.GLFW_RELEASE) {
+			// 总览打开前若绑定窗口正按住鼠标键，释放事件仍须送达窗口，避免拖拽/选中卡住
+			if(isLocalCaptureMode() && bridge != null && pointerCapture != null
+					&& pointerCapture.surface != null && pointerCapture.surface.isAlive()
+					&& pointerCapture.pressedButtons.contains(button)) {
+				bridge.sendButton(0x110 + button, 0);
+				pointerCapture.pressedButtons.remove(button);
+			}
+			return true;
+		}
 		if(button == GLFW.GLFW_MOUSE_BUTTON_RIGHT) {
 			if(action == GLFW.GLFW_PRESS) closeOverview();
 			return true;
@@ -3658,6 +3668,13 @@ public class WaylandCraft implements ClientModInitializer {
 			superScrollQuickSwitch = false;
 		}
 		if(overviewOpen) {
+			if(action == GLFW.GLFW_RELEASE) {
+				// 总览打开前按住的键（如 Alt+滚轮 的 Alt）释放时补发给绑定窗口，避免修饰键卡住
+				if(isLocalCaptureMode() && bridge != null) {
+					forwardKeyInCapture(key, scancode, action, modifiers);
+				}
+				return true;
+			}
 			if(action == GLFW.GLFW_PRESS || action == GLFW.GLFW_REPEAT) {
 				if(key == GLFW.GLFW_KEY_ESCAPE) {
 					if(action == GLFW.GLFW_PRESS) closeOverview();
