@@ -2,6 +2,7 @@ package dev.evvie.waylandcraft;
 
 import java.io.File;
 import java.util.ArrayList;
+import java.util.EnumMap;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
@@ -13,6 +14,8 @@ import java.util.stream.Stream;
 import org.jetbrains.annotations.Nullable;
 import org.lwjgl.glfw.GLFW;
 import org.lwjgl.glfw.GLFWErrorCallback;
+
+import com.mojang.blaze3d.platform.Window;
 
 import com.mojang.blaze3d.platform.InputConstants;
 
@@ -32,6 +35,8 @@ import dev.evvie.waylandcraft.grabs.PointerGrabMap;
 import dev.evvie.waylandcraft.grabs.PointerGrabMap.ImplicitGrab;
 import dev.evvie.waylandcraft.grabs.ResizeGrab;
 import dev.evvie.waylandcraft.gui.WaylandHudRenderer;
+import dev.evvie.waylandcraft.gui.WindowOverviewLayout;
+import dev.evvie.waylandcraft.gui.WindowOverviewLayout.Rect;
 import dev.evvie.waylandcraft.gui.WindowManagerScreen;
 import dev.evvie.waylandcraft.localmode.LocalDirectDisplay;
 import dev.evvie.waylandcraft.localmode.LocalModePolicy;
@@ -213,6 +218,32 @@ public class WaylandCraft implements ClientModInitializer {
 	private boolean playerWasUsingWindowItem = false;
 	
 	public @Nullable CursorShape cursorShape = null;
+
+	// ═══ v1.6.15 真实桌面鼠标 & GNOME 风格窗口总览 ═══
+	/** Super/Win+滚轮打开的总览是否显示中（HUD 渲染读取）。 */
+	private boolean overviewOpen = false;
+	/** 总览选中窗口句柄（窗口关闭后按 overviewLastIndex 兜底并重绑定）。 */
+	private long overviewHandle = 0;
+	private int overviewLastIndex = 0;
+	private boolean superDown = false;
+	private boolean superChordUsed = false;
+	private boolean superGestureScrolled = false;
+	private boolean superScrollQuickSwitch = false;
+
+	/** 每个窗口独立的真实光标归一化位置（窗口内 geometry 全幅 0..1），切换绑定互不共用。 */
+	private record DesktopCursorMemory(double u, double v) {}
+	private final Map<Long, DesktopCursorMemory> desktopCursorMemory = new HashMap<>();
+	private long desktopBoundHandle = 0;
+	private boolean desktopPointerOverWindow = false;
+	private boolean localDesktopCursorActive = false;
+	private long lastDesktopMotionFrame = Long.MIN_VALUE;
+	private long lastDesktopMotionMs = 0;
+	private @Nullable WLCSurface lastDesktopMotionSurface = null;
+	private double lastDesktopMotionX = Double.NaN;
+	private double lastDesktopMotionY = Double.NaN;
+	private @Nullable DesktopCursorPolicy.PointerKind appliedPointerKind = null;
+	private final EnumMap<DesktopCursorPolicy.PointerKind, Long> standardCursorHandles =
+			new EnumMap<>(DesktopCursorPolicy.PointerKind.class);
 	
 	@Override
 	public void onInitializeClient() {
@@ -525,6 +556,7 @@ public class WaylandCraft implements ClientModInitializer {
 		autoChildHandles.retainAll(aliveHandles);
 		autoChildParentTracks.keySet().retainAll(aliveHandles);
 		autoChildParents.keySet().retainAll(aliveHandles);
+		desktopCursorMemory.keySet().retainAll(aliveHandles);
 		// v1.6.7 任务1：已消失句柄不再算"新窗口"（同句柄复用时重新按新窗口处理）
 		seenMappedHandles.retainAll(aliveHandles);
 		
@@ -685,12 +717,10 @@ public class WaylandCraft implements ClientModInitializer {
 	}
 	
 	/**
-	 * 键盘捕获绑定（G=纯键盘，J=键盘+鼠标分工）：
-	 *  - hardCapture=true（J / HARD_CAPTURE）：现状不变——键盘 + 鼠标锁定
-	 *    （PointerCapture / SharedPointerCapture 都建，鼠标事件全部转发窗口）。
-	 *  - hardCapture=false（G / CAPTURE）：只绑键盘——只 activateKeyboard() +
-	 *    设 keyboardCaptureMode=CAPTURE + sharedKeyboardCapture（共享窗口 hover 时），
-	 *    **不创建 PointerCapture / SharedPointerCapture**，鼠标继续自由转视角。
+	 * 绑定窗口（G/J 或 /wl target bind）：
+	 *  - 本地窗口：键盘焦点 + 真实桌面光标模式（PointerCapture 一律创建；
+	 *    视角冻结，真实系统光标只作用于该绑定窗口，空闲时退出绑定才恢复游玩）。
+	 *  - 共享窗口：沿用网络转发模型（J 建共享 PointerCapture；G 仅键盘）。
 	 */
 	public void enableKeyboardCapture(boolean hardCapture) {
 		if(keyboardCaptureMode != KeyboardCaptureMode.NONE) return;
@@ -705,9 +735,7 @@ public class WaylandCraft implements ClientModInitializer {
 			hoveredDisplay != null ? (hoveredDisplay.dist >= 0 ? "hit" : "miss") : "none",
 			bridge != null ? "yes" : "no");
 		
-		// 共享窗口优先：hover 共享窗口时绑定到共享窗口。
-		// 手机端 viewer-only（bridge==null）本地窗口不可用，共享窗口是唯一可捕获对象。
-		// G（CAPTURE）只设 sharedKeyboardCapture，不设 sharedPointerCapture。
+		// 共享窗口优先：hover 共享窗口时绑定到共享窗口（网络转发模型不变）。
 		if(hoveredSharedDisplay != null) {
 			keyboardCaptureMode = hardCapture ? KeyboardCaptureMode.HARD_CAPTURE : KeyboardCaptureMode.CAPTURE;
 			escExit.setCaptureActive(true);
@@ -725,29 +753,23 @@ public class WaylandCraft implements ClientModInitializer {
 		escExit.setCaptureActive(true);
 		bridge.activateKeyboard();
 		
-		// 关键：绑定后立即把键盘焦点给当前 hover 的本地窗口（或最近焦点窗口）。
-		// Rust keyboard_key 只有在有 surface 获得 focus 时才转发按键（data.focus.is_some()），
-		// 之前 G 键只 activateKeyboard() 不设焦点 → 所有按键被 Rust 丢弃 → 键盘绑定形同虚设。
-		// J 键之前"看起来能用"是因为鼠标 hover 路径（onMouseTurn）会顺手 focusSurface。
+		// 绑定后立即确定焦点（hover 的本地窗口 → 最近焦点 → 首个可聚焦窗口）。
 		ensureKeyboardFocus("enableKeyboardCapture");
 		
-		// 仅 hardCapture（J）才创建 PointerCapture 锁定鼠标。
-		// 关键修复：不再用 bridge.maybeLockPointer 作为创建 pointerCapture 的前提——
-		// 那要求被控应用自己申请过 zwp_pointer_constraints 指针锁（浏览器/桌面应用都不会），
-		// 导致 J 绑定后鼠标事件依然落到 Minecraft。现在一律创建捕获：
-		//   应用已申请锁 → relativeLocked，用相对移动；
-		//   未申请（浏览器）→ 绝对虚拟光标（onMouseTurn 里 sendMotionRefocus 移动窗口内光标）。
-		// G（CAPTURE）不创建 pointerCapture：鼠标仍自由转动视角，直到 hover 窗口才交互。
-		if(hardCapture && hoveredDisplay != null && hoveredDisplay.dist >= 0
-				&& hoveredDisplay.surface != null && hoveredDisplay.surfaceLocalRelative != null) {
-			WLCSurface surface = hoveredDisplay.surface;
-			Vec3 rel = hoveredDisplay.surfaceLocalRelative;
-			PointerCapture pc = new PointerCapture(surface, rel.x, rel.y);
-			pc.relativeLocked = bridge.maybeLockPointer(surface);
-			pointerCapture = pc;
+		// 本地绑定统一进入真实桌面鼠标模式：为绑定目标创建 PointerCapture（无论应用是否
+		// 申请过 pointer lock）。之后光标位置由真实 OS 光标射线换算，onMouseTurn 冻结视角。
+		WindowDisplay target = boundDisplayTarget();
+		if(target == null && hoveredDisplay != null && hoveredDisplay.dist >= 0) target = hoveredDisplay.target;
+		if(target != null && target.isValid() && target.window != null) {
+			initializeDesktopCursorMemory(target);
+			if(retargetPointerCaptureTo(target, true)) {
+				localDesktopCursorActive = true;
+				desktopBoundHandle = 0; // 下一帧投影记忆位置并移动真实光标
+				ensureDisplayInViewForDesktop(target);
+			}
 		}
+		syncNativeCursorMode();
 	}
-	
 	/**
 	 * 确保本地键盘焦点存在且正确。优先级：
 	 *   1. 当前 hover 的本地窗口（绑定模式下焦点跟随鼠标指向的窗口）；
@@ -975,7 +997,13 @@ public class WaylandCraft implements ClientModInitializer {
 				layoutManager.setCoreHandle(topCore.handle());
 			}
 		}
-		if(keyboardCaptureMode == KeyboardCaptureMode.NONE) return;
+		if(keyboardCaptureMode == KeyboardCaptureMode.NONE) {
+			localDesktopCursorActive = false;
+			desktopBoundHandle = 0;
+			desktopPointerOverWindow = false;
+			syncNativeCursorMode();
+			return;
+		}
 		
 		WaylandCraftCommon.LOGGER.info("[kb-debug] disableKeyboardCapture mode={} sharedCap={}",
 			keyboardCaptureMode, sharedKeyboardCapture != null ? "yes" : "no");
@@ -995,6 +1023,14 @@ public class WaylandCraft implements ClientModInitializer {
 			bridge.deactivateKeyboard();
 			disablePointerCapture();
 		}
+		localDesktopCursorActive = false;
+		desktopBoundHandle = 0;
+		desktopPointerOverWindow = false;
+		lastDesktopMotionFrame = Long.MIN_VALUE;
+		lastDesktopMotionSurface = null;
+		lastDesktopMotionX = Double.NaN;
+		lastDesktopMotionY = Double.NaN;
+		syncNativeCursorMode();
 	}
 
 	// ═══ v1.5.3 A3 剪贴板桥（宿主 ↔ 应用）═══
@@ -1213,6 +1249,9 @@ public class WaylandCraft implements ClientModInitializer {
 
 	public void onClientTick(Minecraft minecraft) {
 		if(minecraft.player == null) return;
+		if(overviewOpen && (minecraft.screen != null || overviewDisplays().isEmpty())) {
+			closeOverview();
+		}
 		updateServerModCapability();
 		tickGiveVerification();
 		appLifecycle.tick();
@@ -1385,7 +1424,11 @@ public class WaylandCraft implements ClientModInitializer {
 		PointerCapture pc = new PointerCapture(surface, cx, cy);
 		pc.relativeLocked = bridge.maybeLockPointer(surface);
 		pointerCapture = pc;
-		bridge.sendMotionRefocus(surface, cx, cy);
+		// 桌面真实光标模式：下一帧由真实 OS 光标射线决定位置，不先注入中心造成跳变；
+		// 共享捕获/非本地绑定仍保持原立即 refocus 语义。
+		if(!isLocalCaptureMode()) {
+			bridge.sendMotionRefocus(surface, cx, cy);
+		}
 		return true;
 	}
 
@@ -1478,7 +1521,11 @@ public class WaylandCraft implements ClientModInitializer {
 		long prev = previousBound != null && previousBound.window != null ? previousBound.window.getHandle() : 0;
 		takeovers.push(newHandle, WindowTakeoverPolicy.Kind.BIND, prev);
 		if(toplevel != null) focusToplevelImmediately(toplevel, "new-bind-takeover");
-		if(pointerCapture != null) retargetPointerCaptureTo(display, false);
+		if(isLocalCaptureMode() || pointerCapture != null) {
+			retargetPointerCaptureTo(display, true);
+			desktopBoundHandle = 0;
+			localDesktopCursorActive = true;
+		}
 		WaylandCraftCommon.LOGGER.info("[takeover] 新窗口 0x{} 接管键盘绑定（previous=0x{}，栈深={}）",
 			Long.toHexString(newHandle), Long.toHexString(prev), takeovers.size());
 	}
@@ -1505,7 +1552,11 @@ public class WaylandCraft implements ClientModInitializer {
 				WindowDisplay prev = displayForHandle(restoreHandle);
 				if(prev != null && prev.window instanceof WLCToplevel prevTl && isLiveTakeoverTarget(restoreHandle)) {
 					focusToplevelImmediately(prevTl, reason + "-restore");
-					if(pointerCapture != null) retargetPointerCaptureTo(prev, false);
+					if(isLocalCaptureMode() || pointerCapture != null) {
+						retargetPointerCaptureTo(prev, true);
+						desktopBoundHandle = 0;
+						localDesktopCursorActive = true;
+					}
 					WaylandCraftCommon.LOGGER.info("[takeover] {} 释放 0x{}，绑定恢复为 0x{}（{}）",
 						reason, Long.toHexString(released.handle()), Long.toHexString(restoreHandle),
 						prev.window != null ? windowDisplayLabel(prev.window) : "?");
@@ -1608,9 +1659,9 @@ public class WaylandCraft implements ClientModInitializer {
 				}
 			}
 		}
-		// HARD_CAPTURE + BIND 接管：首次创建时新窗口 surface 可能尚未就绪导致 pointerCapture
-		// 被优雅丢弃——后续 tick 在 surface 可用时补建，避免 J 模式点击一直落到 hover。
-		if(keyboardCaptureMode == KeyboardCaptureMode.HARD_CAPTURE && sharedKeyboardCapture == null && pointerCapture == null) {
+		// 本地绑定接管：首次创建时新窗口 surface 可能尚未就绪导致 pointerCapture
+		// 被优雅丢弃——后续 tick 在 surface 可用时补建，避免绑定态点击一直落到 hover。
+		if(isLocalCaptureMode() && pointerCapture == null) {
 			long takeoverHandle = takeovers.topBindTakeoverHandle();
 			if(takeoverHandle != 0) {
 				WindowDisplay takeoverDisplay = displayForHandle(takeoverHandle);
@@ -1741,7 +1792,7 @@ public class WaylandCraft implements ClientModInitializer {
 		return true;
 	}
 
-	/** 任务2（/wl target bind）用：把本地键盘绑定直接切到指定显示（不锁鼠标；清除 BIND 接管栈）。 */
+	/** 任务2（/wl target bind / 总览确认）用：把本地绑定切到指定显示并进入真实桌面光标模式。 */
 	public boolean bindKeyboardToDisplay(WindowDisplay display) {
 		if(display == null || display.window == null) return false;
 		if(!(display.window instanceof WLCToplevel toplevel)) return false;
@@ -1756,13 +1807,17 @@ public class WaylandCraft implements ClientModInitializer {
 			keyboardCaptureMode = KeyboardCaptureMode.CAPTURE;
 			escExit.setCaptureActive(true);
 			bridge.activateKeyboard();
-			focusToplevelImmediately(toplevel, "bind-command");
-			return true;
 		}
-		// 已捕获：保持当前模式，重定向焦点与 HARD_CAPTURE 指针
+		// 已捕获：保持当前模式；统一重定向焦点 + 真实桌面指针（两种模式同一桌面体验）
 		focusToplevelImmediately(toplevel, "bind-command");
-		if(keyboardCaptureMode == KeyboardCaptureMode.HARD_CAPTURE) {
+		initializeDesktopCursorMemory(display);
+		ensureDisplayInViewForDesktop(display);
+		if(isLocalCaptureMode()) {
 			retargetPointerCaptureTo(display, true);
+			localDesktopCursorActive = true;
+			desktopBoundHandle = 0;
+			desktopPointerOverWindow = false;
+			syncNativeCursorMode();
 		}
 		return true;
 	}
@@ -1938,15 +1993,15 @@ public class WaylandCraft implements ClientModInitializer {
 				minecraft.getChatListener().handleSystemMessage(Component.literal("WaylandCraft viewer-only mode: local window capture unavailable on this platform; you can still view shared windows"), false);
 				return;
 			}
-			keyboardCaptureMode = KeyboardCaptureMode.NONE;
-			escExit.setCaptureActive(false);
+			closeOverview();
+			disableKeyboardCapture();
 			pointerGrabs.releaseAll();
 			minecraft.setScreen(new WindowManagerScreen(WaylandCraft.instance));
 			return;
 		}
 		
 		if(keyCaptureKeyboard.consumeClick()) {
-			// G 键：纯键盘绑定（enableKeyboardCapture(false)）——只绑键盘不锁鼠标，视角仍可转动。
+			// G 键：绑定窗口（enableKeyboardCapture(false)）——真实桌面鼠标、视角冻结、逐窗独立光标。
 			// 共享窗口 hover 时（含手机端 viewer-only）也能进入键盘捕获；无窗口可绑定时提示
 			if(bridge == null && hoveredSharedDisplay == null) {
 				minecraft.getChatListener().handleSystemMessage(Component.literal("WaylandCraft: 没有可捕获的共享窗口（对准一个共享窗口再按）"), false);
@@ -2003,6 +2058,14 @@ public class WaylandCraft implements ClientModInitializer {
 		saveAllLocalPlacements();
 		dev.evvie.waylandcraft.utils.ShutdownTrace.stage(11, "摆位已落盘（displays 保持 " + displays.size() + "，应用会话保留）");
 		// 退出键盘/指针捕获（界面可正常操作）；同时清理 BIND 接管条目，窗口保持可见。
+		overviewOpen = false;
+		overviewHandle = 0;
+		superDown = false;
+		superChordUsed = false;
+		superGestureScrolled = false;
+		superScrollQuickSwitch = false;
+		desktopBoundHandle = 0;
+		desktopPointerOverWindow = false;
 		disableKeyboardCapture();
 		hoveredDisplay = null;
 		hoveredSharedDisplay = null;
@@ -2382,6 +2445,458 @@ public class WaylandCraft implements ClientModInitializer {
 		return bridge.getCursorShape();
 	}
 	
+	// ═══ v1.6.15 真实桌面鼠标：绑定窗口独占、逐窗独立光标记忆 ═══
+
+	/** 本地键盘绑定激活（不含共享窗口转发模式）。 */
+	private boolean isLocalCaptureMode() {
+		return keyboardCaptureMode != KeyboardCaptureMode.NONE && sharedKeyboardCapture == null;
+	}
+
+	private boolean isLocalDesktopPointerMode() {
+		if(overviewOpen || !isLocalCaptureMode()) return false;
+		Minecraft mc = Minecraft.getInstance();
+		if(mc == null || mc.screen != null || mc.level == null) return false;
+		return pointerCapture != null || desktopBoundDisplay() != null;
+	}
+
+	/** 桌面绑定目标：顶层接管 → 最近焦点 → 核心 → 首个有效本地窗口。 */
+	private @Nullable WindowDisplay desktopBoundDisplay() {
+		WindowDisplay d = boundDisplayTarget();
+		if(d != null && d.isValid() && d.window instanceof WLCToplevel) return d;
+		if(!isLocalCaptureMode()) return null;
+		if(bridge != null) {
+			WLCToplevel recent = bridge.getMostToLeastRecentFocus()
+					.filter((t) -> hasDisplayFor(t))
+					.findFirst()
+					.orElse(null);
+			if(recent != null) {
+				WindowDisplay rd = getDisplay(recent);
+				if(rd != null && rd.isValid()) return rd;
+			}
+		}
+		WindowDisplay core = findCoreDisplay();
+		if(core != null && core.isValid()) return core;
+		for(WindowDisplay cand : displays) {
+			if(cand != null && cand.window instanceof WLCToplevel && cand.isValid()) return cand;
+		}
+		return null;
+	}
+
+	/** 首次/新窗口进入绑定时初始化独立光标记忆（已有记忆则保留）。 */
+	private void initializeDesktopCursorMemory(@Nullable WindowDisplay display) {
+		if(display == null || display.window == null) return;
+		long h = display.window.getHandle();
+		double[] norm = {0.5, 0.5};
+		if(hoveredDisplay != null && hoveredDisplay.dist >= 0 && hoveredDisplay.target == display) {
+			norm = display.normalizedFromHit(hoveredDisplay);
+		}
+		desktopCursorMemory.putIfAbsent(h, new DesktopCursorMemory(norm[0], norm[1]));
+	}
+
+	/** 桌面鼠标切到不在视野内的窗口时，仅在这种情况下把玩家视角转向窗口中心。 */
+	private void ensureDisplayInViewForDesktop(@Nullable WindowDisplay display) {
+		if(display == null || display.window == null || bridge == null) return;
+		Minecraft mc = Minecraft.getInstance();
+		if(mc == null || mc.player == null || mc.level == null || mc.gameRenderer == null) return;
+		Camera cam = mc.gameRenderer.getMainCamera();
+		if(cam == null) return;
+		Vec3 eye = cam.position();
+		Vec3 to = display.pivot.subtract(eye);
+		if(to.lengthSqr() < 1e-4) return;
+		Vec3 fwd = new Vec3(cam.forwardVector());
+		boolean facing = fwd.lengthSqr() > 1e-8 && fwd.normalize().dot(to.normalize()) > 0.1;
+		Vec3 ndc = mc.gameRenderer.projectPointToScreen(display.pivot);
+		boolean onScreen = facing && Double.isFinite(ndc.x) && Double.isFinite(ndc.y)
+				&& Math.abs(ndc.x) <= 0.85 && Math.abs(ndc.y) <= 0.85;
+		if(onScreen) return;
+		float yaw = (float) WindowCursorMath.yawToLookAt(eye, display.pivot);
+		float pitch = (float) Math.max(-89.0, Math.min(89.0, WindowCursorMath.pitchToLookAt(eye, display.pivot)));
+		mc.player.setYRot(yaw);
+		mc.player.setXRot(pitch);
+		if(dev.evvie.waylandcraft.utils.WcLogging.verbose()) {
+			WaylandCraftCommon.LOGGER.info("[desktop] 视角转向绑定窗口 yaw={} pitch={}", yaw, pitch);
+		}
+	}
+
+	private double[] projectDisplayPointToScreen(WindowDisplay display, double u, double v) {
+		Minecraft mc = Minecraft.getInstance();
+		Window win = mc.getWindow();
+		double w = Math.max(1, display.width());
+		double h = Math.max(1, display.height());
+		Vec3 world = display.localToWorld(u * w, v * h, 0.05);
+		Vec3 ndc = mc.gameRenderer.projectPointToScreen(world);
+		double sw = win.getScreenWidth();
+		double sh = win.getScreenHeight();
+		double[] out = WindowCursorMath.screenFromNdc(ndc.x, ndc.y, sw, sh);
+		if(!Double.isFinite(out[0]) || !Double.isFinite(out[1])) {
+			return new double[] { sw / 2.0, sh / 2.0 };
+		}
+		return out;
+	}
+
+	/** 把真实系统光标瞬移到该窗口独立记忆的位置（窗口内归一化点投影）。 */
+	private void warpCursorToDisplayMemory(WindowDisplay display) {
+		if(display == null || display.window == null) return;
+		Minecraft mc = Minecraft.getInstance();
+		if(mc == null || mc.getWindow() == null || mc.level == null) return;
+		long h = display.window.getHandle();
+		DesktopCursorMemory mem = desktopCursorMemory.getOrDefault(h, new DesktopCursorMemory(0.5, 0.5));
+		double[] screen = projectDisplayPointToScreen(display, mem.u(), mem.v());
+		Window win = mc.getWindow();
+		double[] clamped = WindowCursorMath.clampToScreen(screen[0], screen[1], win.getScreenWidth(), win.getScreenHeight());
+		GLFW.glfwSetCursorPos(win.handle(), clamped[0], clamped[1]);
+	}
+
+	/**
+	 * 每帧真实桌面逻辑：仅对绑定窗口做射线检测；真实光标位置 → 窗口 surface-local
+	 * 坐标并注入 motion/refocus；每个窗口独立记忆归一化位置；按钮/滚轮只作用于绑定窗口。
+	 */
+	private void updateLocalDesktopPointer(Camera camera, long frame) {
+		localDesktopCursorActive = true;
+		Minecraft mc = Minecraft.getInstance();
+		WindowDisplay display = desktopBoundDisplay();
+		if(display == null || !display.isValid() || display.window == null || bridge == null) {
+			desktopPointerOverWindow = false;
+			this.cursorShape = CursorShape.HIDE;
+			syncNativeCursorMode();
+			return;
+		}
+		long handle = display.window.getHandle();
+		if(handle != desktopBoundHandle) {
+			desktopBoundHandle = handle;
+			desktopPointerOverWindow = false;
+			lastDesktopMotionFrame = Long.MIN_VALUE;
+			lastDesktopMotionMs = 0;
+			lastDesktopMotionSurface = null;
+			lastDesktopMotionX = Double.NaN;
+			lastDesktopMotionY = Double.NaN;
+			if(pointerCapture == null || pointerCapture.surface == null || !pointerCapture.surface.isAlive()) {
+				retargetPointerCaptureTo(display, true);
+			}
+			syncNativeCursorMode();
+			warpCursorToDisplayMemory(display);
+		}
+		if(pointerCapture != null && pointerCapture.relativeLocked) {
+			// 应用申请了指针锁（游戏类）：隐藏光标 + 相对位移，继续由 onMouseTurn 转发。
+			desktopPointerOverWindow = false;
+			this.cursorShape = CursorShape.HIDE;
+			syncNativeCursorMode();
+			return;
+		}
+
+		Window win = mc.getWindow();
+		double[] cx = new double[1];
+		double[] cy = new double[1];
+		GLFW.glfwGetCursorPos(win.handle(), cx, cy);
+		Vec3 dir = WindowCursorMath.rayDirection(
+				new Vec3(camera.forwardVector()), new Vec3(camera.upVector()), new Vec3(camera.leftVector()),
+				cx[0], cy[0], win.getScreenWidth(), win.getScreenHeight(), camera.getFov());
+		DisplayHitResult hit = display.intersect(camera.position(), dir);
+		boolean over = hit != null && !hit.isMiss() && hit.surface != null
+				&& hit.surface.isAlive() && hit.surfaceLocalRelative != null;
+		desktopPointerOverWindow = over;
+		if(over) {
+			if(pointerCapture == null) {
+				WLCSurface root = display.window.getSurfaceTree();
+				if(root == null) root = display.window.getSurfaceTreeLast();
+				if(root != null && root.isAlive()) {
+					PointerCapture pc = new PointerCapture(root, hit.surfaceLocalRelative.x(), hit.surfaceLocalRelative.y());
+					pc.relativeLocked = bridge.maybeLockPointer(root);
+					pointerCapture = pc;
+					if(pc.relativeLocked) {
+						desktopPointerOverWindow = false;
+						this.cursorShape = CursorShape.HIDE;
+						syncNativeCursorMode();
+						return;
+					}
+				}
+			}
+			if(pointerCapture != null) {
+				WLCSurface surface = hit.surface;
+				Vec3 rel = hit.surfaceLocalRelative;
+				boolean changed = pointerCapture.surface != surface
+						|| Math.abs(pointerCapture.x - rel.x) > 0.01
+						|| Math.abs(pointerCapture.y - rel.y) > 0.01;
+				pointerCapture.surface = surface;
+				pointerCapture.x = rel.x;
+				pointerCapture.y = rel.y;
+				double[] norm = display.normalizedFromHit(hit);
+				desktopCursorMemory.put(handle, new DesktopCursorMemory(norm[0], norm[1]));
+				long now = System.currentTimeMillis();
+				if(changed || hoverRepeatSendNeeded(frame, lastDesktopMotionFrame,
+						surface == lastDesktopMotionSurface && rel.x == lastDesktopMotionX && rel.y == lastDesktopMotionY,
+						now, lastDesktopMotionMs, HOVER_HEARTBEAT_MS)) {
+					bridge.sendMotionRefocus(surface, rel.x, rel.y);
+					lastDesktopMotionFrame = frame;
+					lastDesktopMotionMs = now;
+					lastDesktopMotionSurface = surface;
+					lastDesktopMotionX = rel.x;
+					lastDesktopMotionY = rel.y;
+				}
+			}
+		}
+		this.cursorShape = CursorShape.HIDE;
+		syncNativeCursorMode();
+	}
+
+	/** 按当前状态施加真实 OS 光标模式/形状；离开绑定/总览时把控制权还给 Minecraft。 */
+	private void syncNativeCursorMode() {
+		Minecraft mc = Minecraft.getInstance();
+		if(mc == null || mc.getWindow() == null) return;
+		CursorShape shape = desktopPointerOverWindow && bridge != null ? bridge.getCursorShape() : null;
+		boolean hideCursorSetting = settings != null && settings.getHideCursor();
+		boolean hidden = localDesktopCursorActive && desktopPointerOverWindow
+				&& DesktopCursorPolicy.cursorHidden(shape, hideCursorSetting);
+		boolean relative = localDesktopCursorActive && pointerCapture != null && pointerCapture.relativeLocked;
+		boolean grabbed = mc.mouseHandler != null && mc.mouseHandler.isMouseGrabbed();
+		DesktopCursorPolicy.GlfwCursorMode desired = DesktopCursorPolicy.desiredMode(
+				overviewOpen, localDesktopCursorActive, relative, hidden, mc.screen != null, grabbed);
+		applyGlfwCursorMode(mc, desired, shape);
+	}
+
+	private void applyGlfwCursorMode(Minecraft mc, DesktopCursorPolicy.GlfwCursorMode desired, @Nullable CursorShape shape) {
+		Window win = mc.getWindow();
+		long wh = win.handle();
+		int target = switch(desired) {
+			case NORMAL -> GLFW.GLFW_CURSOR_NORMAL;
+			case HIDDEN -> GLFW.GLFW_CURSOR_HIDDEN;
+			case DISABLED -> GLFW.GLFW_CURSOR_DISABLED;
+		};
+		int current = GLFW.glfwGetInputMode(wh, GLFW.GLFW_CURSOR);
+		if(current != target) {
+			if(target == GLFW.GLFW_CURSOR_DISABLED) {
+				double cx = win.getScreenWidth() / 2.0;
+				double cy = win.getScreenHeight() / 2.0;
+				InputConstants.grabOrReleaseMouse(win, GLFW.GLFW_CURSOR_DISABLED, cx, cy);
+				if(mc.mouseHandler != null) mc.mouseHandler.setIgnoreFirstMove();
+			} else {
+				GLFW.glfwSetInputMode(wh, GLFW.GLFW_CURSOR, target);
+				if(current == GLFW.GLFW_CURSOR_DISABLED && mc.mouseHandler != null) {
+					mc.mouseHandler.setIgnoreFirstMove();
+				}
+			}
+		}
+		boolean ours = overviewOpen || (localDesktopCursorActive && mc.screen == null && mc.level != null);
+		if(ours && target == GLFW.GLFW_CURSOR_NORMAL) {
+			DesktopCursorPolicy.PointerKind kind = overviewOpen
+					? DesktopCursorPolicy.PointerKind.ARROW
+					: DesktopCursorPolicy.pointerKind(shape);
+			applyStandardCursor(wh, kind);
+		} else if(appliedPointerKind != null) {
+			GLFW.glfwSetCursor(wh, 0L);
+			appliedPointerKind = null;
+		}
+	}
+
+	private void applyStandardCursor(long windowHandle, DesktopCursorPolicy.PointerKind kind) {
+		if(appliedPointerKind == kind) return;
+		long cursor = 0L;
+		if(kind != null && kind != DesktopCursorPolicy.PointerKind.ARROW) {
+			Long cached = standardCursorHandles.get(kind);
+			if(cached == null) {
+				int glfwShape = switch(kind) {
+					case IBEAM -> GLFW.GLFW_IBEAM_CURSOR;
+					case HAND -> GLFW.GLFW_POINTING_HAND_CURSOR;
+					case CROSSHAIR -> GLFW.GLFW_CROSSHAIR_CURSOR;
+					case RESIZE_H -> GLFW.GLFW_RESIZE_EW_CURSOR;
+					case RESIZE_V -> GLFW.GLFW_RESIZE_NS_CURSOR;
+					case RESIZE_ALL -> GLFW.GLFW_RESIZE_ALL_CURSOR;
+					case NOT_ALLOWED -> GLFW.GLFW_NOT_ALLOWED_CURSOR;
+					default -> GLFW.GLFW_ARROW_CURSOR;
+				};
+				cached = GLFW.glfwCreateStandardCursor(glfwShape);
+				standardCursorHandles.put(kind, cached);
+			}
+			cursor = cached != null ? cached : 0L;
+		}
+		GLFW.glfwSetCursor(windowHandle, cursor);
+		appliedPointerKind = kind;
+	}
+
+	// ═══ v1.6.15 GNOME 风格窗口总览（Super/Win + 滚轮）═══
+
+	public boolean isOverviewOpen() {
+		return overviewOpen;
+	}
+
+	public boolean isLocalDesktopCursorActive() {
+		return localDesktopCursorActive;
+	}
+
+	/** 总览候选窗口（有效本地 toplevel，创建顺序稳定）。 */
+	public List<WindowDisplay> overviewDisplays() {
+		List<WindowDisplay> out = new ArrayList<>();
+		for(WindowDisplay d : displays) {
+			if(d != null && d.isValid() && d.window instanceof WLCToplevel) out.add(d);
+		}
+		return out;
+	}
+
+	/** 当前选中索引；若句柄已消失按上次索引钳制并重绑定句柄。 */
+	public int overviewSelectedIndex(List<WindowDisplay> items) {
+		if(items == null || items.isEmpty()) return 0;
+		for(int i = 0; i < items.size(); i++) {
+			if(items.get(i).window != null && items.get(i).window.getHandle() == overviewHandle) {
+				overviewLastIndex = i;
+				return i;
+			}
+		}
+		int idx = Math.max(0, Math.min(items.size() - 1, overviewLastIndex));
+		overviewHandle = items.get(idx).window.getHandle();
+		overviewLastIndex = idx;
+		return idx;
+	}
+
+	private void openOverview() {
+		Minecraft mc = Minecraft.getInstance();
+		if(overviewOpen || mc == null || mc.level == null || mc.screen != null) return;
+		List<WindowDisplay> items = overviewDisplays();
+		if(items.isEmpty()) return;
+		WindowDisplay target = desktopBoundDisplay();
+		if(target == null) target = findCoreDisplay();
+		if(target == null && lastFocusedToplevel != null) target = getDisplay(lastFocusedToplevel);
+		if(target == null) target = items.get(0);
+		int idx = 0;
+		long h = target.window != null ? target.window.getHandle() : 0;
+		for(int i = 0; i < items.size(); i++) {
+			if(items.get(i).window != null && items.get(i).window.getHandle() == h) { idx = i; break; }
+		}
+		overviewOpen = true;
+		overviewHandle = items.get(idx).window.getHandle();
+		overviewLastIndex = idx;
+		hoveredDisplay = null;
+		hoveredSharedDisplay = null;
+		cursorShape = CursorShape.HIDE;
+		syncNativeCursorMode();
+		WaylandCraftCommon.LOGGER.info("[overview] 打开：选中 {}/{} ({})", idx + 1, items.size(),
+				windowDisplayLabel(items.get(idx).window));
+	}
+
+	private void closeOverview() {
+		if(!overviewOpen) return;
+		overviewOpen = false;
+		overviewHandle = 0;
+		desktopBoundHandle = 0;
+		desktopPointerOverWindow = false;
+		lastDesktopMotionFrame = Long.MIN_VALUE;
+		lastDesktopMotionSurface = null;
+		lastDesktopMotionX = Double.NaN;
+		lastDesktopMotionY = Double.NaN;
+		localDesktopCursorActive = isLocalCaptureMode();
+		syncNativeCursorMode();
+	}
+
+	private void cycleOverview(int step) {
+		if(!overviewOpen || step == 0) return;
+		List<WindowDisplay> items = overviewDisplays();
+		if(items.isEmpty()) return;
+		int idx = overviewSelectedIndex(items);
+		int next = WindowOverviewLayout.wrapIndex(idx, items.size(), step);
+		overviewHandle = items.get(next).window.getHandle();
+		overviewLastIndex = next;
+	}
+
+	/** 确认总览选中窗口：设为绑定目标（捕获中）并同步核心窗口。 */
+	private void activateOverviewSelection() {
+		List<WindowDisplay> items = overviewDisplays();
+		if(items.isEmpty()) return;
+		int idx = overviewSelectedIndex(items);
+		WindowDisplay display = items.get(idx);
+		if(display == null || display.window == null || display.window.getHandle() == 0) return;
+		if(sharedKeyboardCapture != null) disableKeyboardCapture();
+		if(isLocalCaptureMode()) {
+			takeovers.clearKind(WindowTakeoverPolicy.Kind.BIND);
+			bindKeyboardToDisplay(display);
+			setCoreWindowDisplay(display);
+		} else {
+			setCoreWindowDisplay(display);
+			if(bridge != null && display.window instanceof WLCToplevel t) {
+				focusToplevelImmediately(t, "overview-confirm");
+			}
+		}
+		WaylandCraftCommon.LOGGER.info("[overview] 确认窗口 {} ({})", idx + 1, windowDisplayLabel(display.window));
+	}
+
+	private static double overviewMouseGuiX() {
+		Minecraft mc = Minecraft.getInstance();
+		Window win = mc.getWindow();
+		double[] x = new double[1];
+		double[] y = new double[1];
+		GLFW.glfwGetCursorPos(win.handle(), x, y);
+		int sw = win.getScreenWidth();
+		return sw > 0 ? x[0] * win.getGuiScaledWidth() / (double) sw : 0.0;
+	}
+
+	private static double overviewMouseGuiY() {
+		Minecraft mc = Minecraft.getInstance();
+		Window win = mc.getWindow();
+		double[] x = new double[1];
+		double[] y = new double[1];
+		GLFW.glfwGetCursorPos(win.handle(), x, y);
+		int sh = win.getScreenHeight();
+		return sh > 0 ? y[0] * win.getGuiScaledHeight() / (double) sh : 0.0;
+	}
+
+	private boolean handleOverviewScroll(double scrollX, double scrollY) {
+		Minecraft mc = Minecraft.getInstance();
+		if(mc == null || mc.level == null || mc.screen != null) return false;
+		boolean superKeyHeld = GLFW.glfwGetKey(mc.getWindow().handle(), GLFW.GLFW_KEY_LEFT_SUPER) == GLFW.GLFW_PRESS
+				|| GLFW.glfwGetKey(mc.getWindow().handle(), GLFW.GLFW_KEY_RIGHT_SUPER) == GLFW.GLFW_PRESS;
+		boolean superHeld = superDown || superKeyHeld;
+		if(!overviewOpen && !superHeld) return false;
+		if(superDown) {
+			superChordUsed = true;
+			superGestureScrolled = true;
+		}
+		if(!overviewOpen) {
+			openOverview();
+			if(overviewOpen) superScrollQuickSwitch = superDown;
+		}
+		if(overviewOpen) {
+			int step = WindowOverviewLayout.stepForScroll(scrollX, scrollY);
+			if(step != 0) cycleOverview(step);
+		}
+		return true;
+	}
+
+	private boolean handleOverviewClick(int button, int action) {
+		if(button == GLFW.GLFW_MOUSE_BUTTON_RIGHT) {
+			if(action == GLFW.GLFW_PRESS) closeOverview();
+			return true;
+		}
+		if(button == GLFW.GLFW_MOUSE_BUTTON_LEFT) {
+			if(action == GLFW.GLFW_PRESS) {
+				Minecraft mc = Minecraft.getInstance();
+				List<WindowDisplay> items = overviewDisplays();
+				if(items.isEmpty()) {
+					closeOverview();
+					return true;
+				}
+				int idx = overviewSelectedIndex(items);
+				int guiW = mc.getWindow().getGuiScaledWidth();
+				int guiH = mc.getWindow().getGuiScaledHeight();
+				double mx = overviewMouseGuiX();
+				double my = overviewMouseGuiY();
+				int hit = WindowOverviewLayout.hitThumbnail(guiW, guiH, mx, my, idx, items.size());
+				if(hit >= 0) {
+					overviewHandle = items.get(hit).window.getHandle();
+					overviewLastIndex = hit;
+					activateOverviewSelection();
+					closeOverview();
+					return true;
+				}
+				WindowDisplay sel = items.get(idx);
+				Rect card = WindowOverviewLayout.mainCardRect(guiW, guiH, sel.overviewAspect());
+				if(card.contains(mx, my)) {
+					activateOverviewSelection();
+				}
+				closeOverview();
+			}
+			return true;
+		}
+		return true;
+	}
+
 	/**
 	 * B5 纯函数（可单测）：hover 的 motion/focus 每帧重发是否需要照发。
 	 * 输入全是原始值（对象身份由调用方折成 sameTarget），判定：
@@ -2438,9 +2953,20 @@ public class WaylandCraft implements ClientModInitializer {
 
 	private void processPointerMotion(Camera camera) {
 		this.cursorShape = null;
+		localDesktopCursorActive = false;
 		// B5：渲染帧序号（updateWorld 每帧恰好调本方法一次，同帧后续 ensureKeyboardFocus("tick")
 		// 共用该序号做"连续帧"去重判定）
 		long frame = ++pointerFrameSeq;
+
+		// v1.6.15：GNOME 风格窗口总览——背景遮罩 + 相机冻结 + 真实系统光标可见
+		if(overviewOpen) {
+			this.hoveredDisplay = null;
+			this.hoveredSharedDisplay = null;
+			this.overridePickBlock = false;
+			this.cursorShape = CursorShape.HIDE;
+			syncNativeCursorMode();
+			return;
+		}
 		
 		// 共享窗口"游戏模式"：指针已锁定到绑定窗口，跳过 hover 检测（视角不转、鼠标全进窗口）
 		if(sharedPointerCapture != null) {
@@ -2452,6 +2978,16 @@ public class WaylandCraft implements ClientModInitializer {
 			return;
 		}
 		
+		// v1.6.15：本地绑定窗口——真实 OS 光标 + 仅绑定窗口的桌面鼠标模式
+		if(isLocalDesktopPointerMode()) {
+			this.hoveredDisplay = null;
+			this.hoveredSharedDisplay = null;
+			this.overridePickBlock = false;
+			this.cursorShape = CursorShape.HIDE;
+			updateLocalDesktopPointer(camera, frame);
+			return;
+		}
+
 		if(pointerCapture != null) {
 			if(!pointerCapture.surface.isAlive()) {
 				pointerCapture = null;
@@ -2459,6 +2995,7 @@ public class WaylandCraft implements ClientModInitializer {
 			}
 			
 			this.cursorShape = controlCursor();
+			syncNativeCursorMode();
 			
 			// 修复：不再因 maybeLockPointer 失败就解除捕获（浏览器从未申请指针锁）。
 			// 捕获是否激活由 onMouseTurn 里的 relativeLocked 决定相对/绝对光标，
@@ -2692,6 +3229,15 @@ public class WaylandCraft implements ClientModInitializer {
 	}
 
 	public boolean onButtonPress(long windowHandle, int button, int action, int modifiers) {
+		// v1.6.15：总览打开时点击卡片/缩略图确认窗口，右键/Esc/点空处取消。
+		if(overviewOpen) return handleOverviewClick(button, action);
+
+		// 绑定窗口真实桌面光标：点击前按真实光标位置刷新绑定窗口命中（帧间点击不丢）。
+		boolean desktopBound = isLocalDesktopPointerMode();
+		if(desktopBound) {
+			updateLocalDesktopPointer(Minecraft.getInstance().gameRenderer.getMainCamera(), pointerFrameSeq);
+		}
+
 		// IME 候选窗 overlay 优先拦截（Phase 3）：仅在 overlay 显示期间且点在
 		// 其区域内才消费——事件经 imePopupClick 回传嵌套 fcitx5 的 popup
 		// surface（引擎自绘命中，waylandpointer.cpp 取证）。不满足则整段跳过，
@@ -2707,6 +3253,16 @@ public class WaylandCraft implements ClientModInitializer {
 		// 时不抢。press/release 配对由 ImeCandidateWorld 内部跟踪。
 		if(!pointerGrabs.isExclusiveGrabActive()
 				&& dev.evvie.waylandcraft.ime.ImeCandidateWorld.handleClick(button, action != 0)) {
+			return true;
+		}
+
+		if(desktopBound && (pointerCapture == null || pointerCapture.surface == null || !pointerCapture.surface.isAlive())) {
+			return true; // 绑定窗口暂无可用 surface：吞掉按钮，避免落到 Minecraft 世界
+		}
+		if(desktopBound && !desktopPointerOverWindow && pointerCapture != null && !pointerCapture.relativeLocked
+				&& !(action == 0 && pointerCapture.pressedButtons.contains(button))) {
+			// 真实光标不在绑定窗口上：不操控其它窗口，也不穿透到游戏；
+			// 但已按下的按键释放仍必须送达窗口，避免卡住按住状态。
 			return true;
 		}
 
@@ -2733,8 +3289,9 @@ public class WaylandCraft implements ClientModInitializer {
 				pointerCapture.pressedButtons.remove(button);
 			}
 			else if(action == 0) {
-				// Forward release to minecraft if it wasn't part of this pointer capture
-				return false;
+				// Forward release to minecraft only if it wasn't part of this pointer capture
+				// and we are not in desktop-bound mode (bound mode consumes all mouse input).
+				return desktopBound;
 			}
 			return true;
 		}
@@ -2833,6 +3390,17 @@ public class WaylandCraft implements ClientModInitializer {
 	 * Returns true when the mouse move has been consumed
 	 */
 	public boolean onMouseTurn(double dx, double dy) {
+		// 总览打开：冻结视角（真实光标由 HUD 点击/滚轮选择使用）
+		if(overviewOpen) return true;
+
+		// 本地绑定窗口真实桌面鼠标：冻结玩家视角；仅 pointer-lock 应用继续走相对位移
+		if(isLocalDesktopPointerMode()) {
+			if(pointerCapture != null && pointerCapture.relativeLocked && bridge != null) {
+				bridge.sendRelativeMotion(dx, dy);
+			}
+			return true;
+		}
+
 		// 共享窗口"游戏模式"：鼠标移动 → 绑定窗口内虚拟光标移动（视角不再转动）
 		if(sharedPointerCapture != null) {
 			SharedWindowDisplay d = sharedPointerCapture.display;
@@ -2881,6 +3449,14 @@ public class WaylandCraft implements ClientModInitializer {
 	 * Returns true when the mouse scroll action has been consumed
 	 */
 	public boolean onScroll(long windowHandle, double scrollX, double scrollY) {
+		// v1.6.15：Win/Super + 滚轮（或总览已打开）水平切换窗口总览；消费滚动
+		if(handleOverviewScroll(scrollX, scrollY)) return true;
+
+		boolean desktopBound = isLocalDesktopPointerMode();
+		if(desktopBound) {
+			updateLocalDesktopPointer(Minecraft.getInstance().gameRenderer.getMainCamera(), pointerFrameSeq);
+		}
+
 		// IME 候选窗 overlay 优先拦截（Phase 3，与 onButtonPress 同规则：
 		// 仅 overlay 区域内消费；窗外滚轮维持窗口缩放/聊天历史等既有语义）。
 		if(dev.evvie.waylandcraft.ime.ImeCandidateOverlay.handleScroll(
@@ -2892,6 +3468,18 @@ public class WaylandCraft implements ClientModInitializer {
 		// 仅候选显示中且输入点命中 quad 才消费，与 onButtonPress 同款规则。
 		if(!pointerGrabs.isExclusiveGrabActive()
 				&& dev.evvie.waylandcraft.ime.ImeCandidateWorld.handleScroll(scrollY)) {
+			return true;
+		}
+
+		// v1.6.15：绑定窗口真实桌面模式独占滚轮——只滚绑定窗口；游标不在窗上/无 surface 时吞掉
+		if(desktopBound) {
+			if(pointerCapture != null && pointerCapture.surface != null && pointerCapture.surface.isAlive()) {
+				if(!desktopPointerOverWindow && !pointerCapture.relativeLocked) return true;
+				bridge.sendMotionRefocus(pointerCapture.surface, pointerCapture.x, pointerCapture.y);
+				bridge.sendScroll(0, -scrollY);
+				bridge.sendScroll(1, -scrollX);
+				return true;
+			}
 			return true;
 		}
 
@@ -2916,11 +3504,15 @@ public class WaylandCraft implements ClientModInitializer {
 		// 不能滚"，下一次 hover/点击重建焦点后又"自己恢复"。此分支把 J 模式
 		// 的滚轮按最后虚拟光标位强制 refocus 后再发，滚动从此自足。
 		if(pointerCapture != null && pointerCapture.surface.isAlive()) {
+			if(desktopBound && !desktopPointerOverWindow && !pointerCapture.relativeLocked) {
+				return true; // 真实光标不在绑定窗口：不滚动其它窗口/物品
+			}
 			bridge.sendMotionRefocus(pointerCapture.surface, pointerCapture.x, pointerCapture.y);
 			bridge.sendScroll(0, -scrollY);
 			bridge.sendScroll(1, -scrollX);
 			return true;
 		}
+		if(desktopBound) return true;
 
 		// 共享窗口"游戏模式"：滚轮发往绑定窗口（即使不 hover）
 		if(sharedPointerCapture != null) {
@@ -3010,6 +3602,79 @@ public class WaylandCraft implements ClientModInitializer {
 
 	// Ctrl + 方向键：调整面前的窗口（优先 hover 的窗口，否则视线中心最近的窗口）
 	public boolean onKeyPress(long windowHandle, int key, int scancode, int action, int modifiers) {
+		// v1.6.15：Win/Super 总览控制键（在捕获转发/ESC 序列之前拦截）
+		boolean superKey = key == GLFW.GLFW_KEY_LEFT_SUPER || key == GLFW.GLFW_KEY_RIGHT_SUPER;
+		if(superKey) {
+			if(action == GLFW.GLFW_PRESS) {
+				if(!superDown) {
+					superDown = true;
+					superChordUsed = false;
+					superGestureScrolled = false;
+					superScrollQuickSwitch = false;
+				}
+				return true;
+			}
+			if(action == GLFW.GLFW_RELEASE) {
+				boolean wasDown = superDown;
+				boolean quick = superScrollQuickSwitch && overviewOpen && wasDown;
+				boolean tap = wasDown && !superChordUsed && !superGestureScrolled;
+				superDown = false;
+				superChordUsed = false;
+				superGestureScrolled = false;
+				superScrollQuickSwitch = false;
+				if(quick) {
+					// Win+滚轮快速切换：松开 Win 立即确认选中窗口并关闭总览
+					activateOverviewSelection();
+					closeOverview();
+				} else if(tap) {
+					// 点按 Win 打开/关闭总览
+					if(overviewOpen) closeOverview();
+					else openOverview();
+				}
+				return true;
+			}
+			return true;
+		}
+		if(superDown && action == GLFW.GLFW_PRESS && (key == GLFW.GLFW_KEY_DOWN || key == GLFW.GLFW_KEY_UP)) {
+			// Win+↑/↓（或滚轮）快速打开总览并左右切换：松开 Win 确认选中窗口
+			superChordUsed = true;
+			superGestureScrolled = true;
+			if(!overviewOpen) {
+				openOverview();
+				if(overviewOpen) superScrollQuickSwitch = true;
+			}
+			if(overviewOpen) cycleOverview(key == GLFW.GLFW_KEY_DOWN ? 1 : -1);
+			return true;
+		}
+		if(superDown && action == GLFW.GLFW_PRESS) {
+			superChordUsed = true;
+			superScrollQuickSwitch = false;
+		}
+		if(overviewOpen) {
+			if(action == GLFW.GLFW_PRESS || action == GLFW.GLFW_REPEAT) {
+				if(key == GLFW.GLFW_KEY_ESCAPE) {
+					if(action == GLFW.GLFW_PRESS) closeOverview();
+					return true;
+				}
+				if(key == GLFW.GLFW_KEY_ENTER || key == GLFW.GLFW_KEY_KP_ENTER || key == GLFW.GLFW_KEY_SPACE) {
+					if(action == GLFW.GLFW_PRESS) {
+						activateOverviewSelection();
+						closeOverview();
+					}
+					return true;
+				}
+				if(key == GLFW.GLFW_KEY_LEFT || key == GLFW.GLFW_KEY_UP || key == GLFW.GLFW_KEY_PAGE_UP) {
+					cycleOverview(-1);
+					return true;
+				}
+				if(key == GLFW.GLFW_KEY_RIGHT || key == GLFW.GLFW_KEY_DOWN || key == GLFW.GLFW_KEY_PAGE_DOWN || key == GLFW.GLFW_KEY_TAB) {
+					cycleOverview(1);
+					return true;
+				}
+			}
+			return true; // 总览期间吞掉全部按键，避免误输入到窗口/游戏
+		}
+
 		// [kb-debug] onKeyPress 入口：P2-13 每键刷屏 → debug（发布模式默认 INFO 不再逐键打）
 		WaylandCraftCommon.LOGGER.debug("[kb-debug] onKeyPress 入口 key={} scancode={} action={} mode={} bridge={} sharedCap={} hoveredLocal={} hoveredShared={}",
 			key, scancode, action, keyboardCaptureMode,
@@ -3486,7 +4151,7 @@ public class WaylandCraft implements ClientModInitializer {
 	
 	public static class PointerCapture {
 		
-		public final WLCSurface surface;
+		public WLCSurface surface;
 		
 		// Pointer capture entry surface-local coordinates
 		public double x;

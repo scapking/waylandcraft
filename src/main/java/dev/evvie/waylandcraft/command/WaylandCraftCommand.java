@@ -712,6 +712,7 @@ public class WaylandCraftCommand {
 			"§b模板§r  template save|savep <名> · apply|applyp <名> · list · remove|removep <名>",
 			"§b共享§r  share start/stop/info <窗|all> · share grant/revoke/acl <窗> <玩家> · share default · permission ...",
 			"§b设置§r  settings list [all] · settings set <键> <值> · escpress [2-20] · ime info · status",
+			"§b桌面§r  G/J 绑定真实鼠标（视角冻结/系统光标/逐窗独立）· Super+滚轮 窗口总览左右切换§r",
 			"§8示例§r  /wl autolaunch chrome zcode · /wl layout init · /wl layout cube · /wl resize terminal 800 600",
 			"§8说明§r  <窗> = 0x短句柄 / 4位实例别名 / 应用别名；/wl help all 查看全部命令与示例§r"
 		);
@@ -741,6 +742,8 @@ public class WaylandCraftCommand {
 			" §e/wl launch <应用>§7 — 启动应用（如 chrome / zcode / visual_studio_code / terminal）§r",
 			" §e/wl autolaunch [列表|set <列表>|add <项>|remove <项>|clear|on|off|run]§7 — 进入世界自动建窗列表（默认 4 应用，持久化）§r",
 			" §e/wl target <窗> bind|core§7 · 别名 §e/wl bind <窗>§7/§e/wl core <窗>§7 — 切键盘鼠标绑定/核心窗口§r",
+			" §eG/J 绑定§7 — 绑定后使用真实桌面光标：玩家视角冻结、隐藏模拟十字准星，只操控绑定窗口，各窗独立光标记忆；Esc 连按退出§r",
+			" §eSuper/Win + 滚轮§7（或点按 Super）— GNOME 风格窗口总览：实时内容大卡片+缩略条，左右循环切换，Enter/点击打开，Esc 取消§r",
 			" §e/wl childlayout [above|left|right|auto]§7 — 兼容设置（新子窗现默认直接替换主窗槽位、旧窗有序后移保持可见）§r",
 			" §e/wl template save|savep <名>§7 · §e/wl template apply|applyp <名>§7 · §e/wl template list|remove|removep§7 — 布局模板§r",
 			"§b▍自动布局§r",
@@ -3226,7 +3229,7 @@ public class WaylandCraftCommand {
 			return 0;
 		}
 		String mode = wlc.keyboardCaptureMode == WaylandCraft.KeyboardCaptureMode.HARD_CAPTURE
-				? "键盘+鼠标（J/HARD_CAPTURE）" : "纯键盘（G/CAPTURE，鼠标自由）";
+				? "键盘+真实鼠标（J/HARD_CAPTURE，视角冻结）" : "键盘+真实鼠标（G/CAPTURE，视角冻结）";
 		source.sendFeedback(Component.literal("§a✔ 已绑定到 §f" + target.name() + "§r §7[" + shortHex(target.handle()) + " · "
 				+ mode + (wasCapturing ? " · 已重定向焦点/指针" : " · 已激活键盘捕获") + "]§r"));
 		return 1;

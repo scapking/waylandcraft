@@ -199,6 +199,45 @@ public class WindowDisplay {
 	 * v1.6.7：逻辑覆盖是否实际生效（目标有效且与 physical geometry
 	 * 不同——目标等于 geometry 视为无覆盖，避免身份缩放）。
 	 */
+	/** 窗口总览 2D 缩略图：geometry 裁切 UV（无有效裁切返回 null 回退整 buffer）。 */
+	public @Nullable float[] cropUvFor2D() {
+		WindowFramebuffer fb = window.framebuffer;
+		if(fb == null || !fb.isValid()) return null;
+		return geometryCropUv(geomX(), geomY(), geomW(), geomH(),
+				fb.getXOff(), fb.getYOff(), fb.getWidth(), fb.getHeight());
+	}
+
+	/** 窗口总览 2D 缩略图宽高比（按可见 geometry 内容；退化回退显示逻辑尺寸）。 */
+	public double overviewAspect() {
+		int gw = geomW();
+		int gh = geomH();
+		if(gw > 0 && gh > 0) return gw / (double) gh;
+		if(width > 0 && height > 0) return width / (double) height;
+		return 16.0 / 9.0;
+	}
+
+	/** 投影像素对应的窗口归一化坐标（按可见 geometry 全幅，用于每窗独立光标记忆）。 */
+	public double[] normalizedFromHit(DisplayHitResult hit) {
+		int gw = geomW();
+		int gh = geomH();
+		double u = gw > 0 ? WindowCursorMath.clamp01(hit.geometryLocal.x() / gw) : 0.5;
+		double v = gh > 0 ? WindowCursorMath.clamp01(hit.geometryLocal.y() / gh) : 0.5;
+		return new double[] { u, v };
+	}
+
+	/** 窗口总览 2D 实时内容预览（裁掉 CSD 阴影；缓冲无效时静默跳过）。 */
+	public void renderOverview2D(net.minecraft.client.gui.GuiGraphicsExtractor context, int x, int y, int w, int h) {
+		WindowFramebuffer fb = window.framebuffer;
+		if(fb == null || !fb.isValid() || w <= 0 || h <= 0) return;
+		float[] crop = cropUvFor2D();
+		if(crop != null) {
+			RenderUtils.renderFramebuffer2D(context, fb, x, y, w, h, crop[0], crop[1], crop[2], crop[3]);
+		}
+		else {
+			RenderUtils.renderFramebuffer2D(context, fb, x, y, w, h);
+		}
+	}
+
 	boolean logicalOverrideActive() {
 		if(logicalWidth <= 0 || logicalHeight <= 0) return false;
 		int geometryWidth = geomW();

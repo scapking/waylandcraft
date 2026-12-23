@@ -185,8 +185,8 @@ class WindowDebandPipelineTest {
 		String java = read(RENDER_UTILS);
 		assertFalse(java.contains("IrisCompat.isIrisLoaded()"),
 				"RenderUtils 不得再以 isIrisLoaded() 作为回退门（装 Iris 关光影会误回退、DEBAND 失效）");
-		assertEquals(5, count(java, "IrisCompat.shaderPackActive()"),
-				"4 个世界窗口路径 + 2D GUI 路径都须用 shaderPackActive()");
+		assertEquals(6, count(java, "IrisCompat.shaderPackActive()"),
+				"4 个世界窗口路径 + 2D GUI 路径（含总览 UV 裁切重载）都须用 shaderPackActive()");
 		assertEquals(4, count(java, "if(IrisCompat.shaderPackActive())"),
 				"4 个世界窗口方法的回退门须为 if(IrisCompat.shaderPackActive())");
 		assertTrue(java.contains("IrisCompat.shaderPackActive() ? RenderPipelines.GUI_TEXTURED : WINDOW_BLIT"),

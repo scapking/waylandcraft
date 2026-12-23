@@ -44,6 +44,7 @@ public class WaylandHudRenderer {
 
 	private static final Identifier IME_BUILTIN = Identifier.fromNamespaceAndPath(WaylandCraftCommon.MOD_ID, "ime-builtin-panel");
 	private static final Identifier SMALL_CROSSHAIR = Identifier.fromNamespaceAndPath(WaylandCraftCommon.MOD_ID, "small-crosshair");
+	private static final Identifier WINDOW_OVERVIEW = Identifier.fromNamespaceAndPath(WaylandCraftCommon.MOD_ID, "window-overview");
 
 	public void register() {
 		HudElementRegistry.attachElementAfter(VanillaHudElements.BOSS_BAR, APP_LIST, this::extractAppListRenderState);
@@ -56,6 +57,8 @@ public class WaylandHudRenderer {
 		// 挂在同层意味着继承原版的调用门（F1 隐藏 HUD / 加载屏下整个层不会被调起）。
 		HudElementRegistry.attachElementAfter(VanillaHudElements.CROSSHAIR, SMALL_CROSSHAIR,
 				this::extractSmallCrosshair);
+		// v1.6.15：GNOME 风格窗口总览（Super/Win+滚轮）——追加到最后，盖住全部 HUD
+		HudElementRegistry.addLast(WINDOW_OVERVIEW, this::extractWindowOverview);
 	}
 
 	private void extractAppListRenderState(GuiGraphicsExtractor context, DeltaTracker deltaTracker) {
@@ -161,6 +164,8 @@ public class WaylandHudRenderer {
 	private void extractSmallCrosshair(GuiGraphicsExtractor context, DeltaTracker tracker) {
 		WaylandCraft w = WaylandCraft.instance;
 		if(w == null) return;
+		// 绑定窗口真实桌面鼠标 / 窗口总览期间不画模拟准星（真实 OS 光标可见）
+		if(w.isOverviewOpen() || w.isLocalDesktopCursorActive()) return;
 		// B3v2：常画——判定与 GuiMixin.crosshairExtractCancel 的取消条件共用同一个
 		// useSmallCrosshair（取消大准星 ⇔ 画小准星，HIDE/grab 期 sprite 两边同时
 		// 放行原版语义）。B3v3（v1.5.5）：默认全取消——悬停窗口的应用自有光标
@@ -224,6 +229,12 @@ public class WaylandHudRenderer {
 		return new int[] { cx - arm, cy, cx + arm, cy + 1, cx, cy - arm, cx + 1, cy + arm };
 	}
 	
+	private void extractWindowOverview(GuiGraphicsExtractor context, DeltaTracker tracker) {
+		WaylandCraft w = WaylandCraft.instance;
+		if(w == null || !w.isOverviewOpen()) return;
+		WindowOverviewRenderer.render(w, context);
+	}
+
 	private void extractDNDIconRenderState(GuiGraphicsExtractor context, DeltaTracker tracker) {
 		if(wlc == null || wlc.bridge == null) return; // native disabled: no DND icon
 		int guiScale = (int) Minecraft.getInstance().getWindow().getGuiScale();
