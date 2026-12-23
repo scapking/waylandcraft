@@ -225,6 +225,19 @@ public class WindowDisplay {
 		return new double[] { u, v };
 	}
 
+	/**
+	 * J 模式隐藏限定光标用：按窗口归一化坐标 (u,v∈[0,1]) 直接命中当前 surface 树并
+	 * 换算出 surface-local 坐标（不依赖相机/真实屏幕光标，窗口在视野外也可操作）。
+	 */
+	public @Nullable DisplayHitResult hitAtNormalized(double u, double v) {
+		if(width <= 0 || height <= 0) return null;
+		double cu = Math.max(0.0, Math.min(1.0, u));
+		double cv = Math.max(0.0, Math.min(1.0, v));
+		Vec3 displayLocal = new Vec3(cu * width, cv * height, 0.0);
+		Vec3 hitPos = localToWorld(displayLocal.x(), displayLocal.y(), 0.05);
+		return hitResult(hitPos, displayLocal, 0.0);
+	}
+
 	/** 窗口总览 2D 实时内容预览（裁掉 CSD 阴影；缓冲无效时静默跳过）。 */
 	public void renderOverview2D(net.minecraft.client.gui.GuiGraphicsExtractor context, int x, int y, int w, int h) {
 		WindowFramebuffer fb = window.framebuffer;

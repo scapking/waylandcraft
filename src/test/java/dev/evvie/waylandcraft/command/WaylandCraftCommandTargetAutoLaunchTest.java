@@ -54,6 +54,20 @@ class WaylandCraftCommandTargetAutoLaunchTest {
 	}
 
 	@Test
+	@DisplayName("v1.6.18 /wl select：两个/一个/不指定 + none")
+	void selectFormsParse() {
+		assertTrue(executable("wl select"));
+		assertTrue(executable("wl select 0x1"));
+		assertTrue(executable("wl select 0x1 0x2"));
+		assertTrue(executable("wl select none"));
+		assertTrue(executable("wl select none none"));
+		assertTrue(executable("wl select 0x1 none"));
+		assertTrue(executable("wl select none 0x2"));
+		assertFalse(executable("wl select 0x1 0x2 extra"));
+		assertFalse(executable("wl select 0x1 0x2 0x3"));
+	}
+
+	@Test
 	@DisplayName("target/bind/core 非法形态拒收：缺参/未知动作/多余参数")
 	void invalidTargetFormsRejected() {
 		assertFalse(executable("wl target"));

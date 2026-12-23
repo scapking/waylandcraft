@@ -27,10 +27,10 @@ class WaylandHudEscProgressTest {
 	}
 
 	@Test
-	@DisplayName("未计数时恢复原文字：CAPTURE=ESC / HARD_CAPTURE=ALT+Q")
+	@DisplayName("未计数时恢复原文字：CAPTURE/HARD 均为 ESC（J 单次退出无进度）")
 	void idleRestoresOriginalTags() {
 		assertEquals("[键鼠捕获] ESC", WaylandHudRenderer.captureTagText(KeyboardCaptureMode.CAPTURE, 0));
-		assertEquals("[键鼠捕获] ALT+Q", WaylandHudRenderer.captureTagText(KeyboardCaptureMode.HARD_CAPTURE, 0));
+		assertEquals("[键鼠捕获] ESC", WaylandHudRenderer.captureTagText(KeyboardCaptureMode.HARD_CAPTURE, 0));
 		assertEquals("[键鼠捕获] ESC", WaylandHudRenderer.captureTagText(KeyboardCaptureMode.CAPTURE, 4),
 				"4 已触发退出/越界值不显示进度，回退原文字");
 		assertEquals("[键鼠捕获] ESC", WaylandHudRenderer.captureTagText(KeyboardCaptureMode.CAPTURE, -1));
@@ -39,13 +39,14 @@ class WaylandHudEscProgressTest {
 	}
 
 	@Test
-	@DisplayName("默认次数 4：两种捕获模式统一显示 [键鼠捕获] ESC n/4（n=1..3）")
+	@DisplayName("默认次数 4：仅 CAPTURE 显示进度；HARD_CAPTURE 单次 ESC 固定显示 ESC")
 	void defaultFourProgressShows() {
 		assertEquals(4, EscExitSequence.DEFAULT_PRESSES);
 		for(int n = 1; n <= 3; n++) {
 			String expected = "[键鼠捕获] ESC " + n + "/4";
 			assertEquals(expected, WaylandHudRenderer.captureTagText(KeyboardCaptureMode.CAPTURE, n));
-			assertEquals(expected, WaylandHudRenderer.captureTagText(KeyboardCaptureMode.HARD_CAPTURE, n));
+			assertEquals("[键鼠捕获] ESC", WaylandHudRenderer.captureTagText(KeyboardCaptureMode.HARD_CAPTURE, n),
+				"HARD_CAPTURE(J) 单次 ESC 退出，不显示进度");
 			assertEquals(expected, WaylandHudRenderer.captureTagText(KeyboardCaptureMode.CAPTURE, n, 4));
 			assertTrue(WaylandHudRenderer.showsEscProgress(n));
 			assertTrue(WaylandHudRenderer.showsEscProgress(n, 4));

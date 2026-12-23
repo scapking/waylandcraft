@@ -25,7 +25,7 @@ class WaylandCraftKeyLogicTest {
 	private static final int REPEAT = 2;
 
 	@Test
-	@DisplayName("P1-1 核心修复：CAPTURE 模式下 J 的 press/repeat/release 全部转发（不本地消费）")
+	@DisplayName("CAPTURE 模式下 J 的 press/repeat/release 全部转发（窗口普通键）")
 	void captureModeForwardsAllJActions() {
 		assertFalse(WaylandCraft.consumeJKeyLocally(KeyboardCaptureMode.CAPTURE, PRESS),
 			"G 模式下 J 是窗口普通键，press 必须转发");
@@ -43,10 +43,12 @@ class WaylandCraftKeyLogicTest {
 	}
 
 	@Test
-	@DisplayName("HARD_CAPTURE 模式下 J 全部本地消费（J 是控制键，press 从未转发给窗口）")
+	@DisplayName("HARD_CAPTURE 模式下 J 全部转发（v1.6.18 修复 J 键不可用/循环提示）")
 	void hardCaptureConsumesAll() {
-		assertTrue(WaylandCraft.consumeJKeyLocally(KeyboardCaptureMode.HARD_CAPTURE, PRESS));
-		assertTrue(WaylandCraft.consumeJKeyLocally(KeyboardCaptureMode.HARD_CAPTURE, REPEAT));
-		assertTrue(WaylandCraft.consumeJKeyLocally(KeyboardCaptureMode.HARD_CAPTURE, RELEASE));
+		assertFalse(WaylandCraft.consumeJKeyLocally(KeyboardCaptureMode.HARD_CAPTURE, PRESS),
+			"J 绑定后 J 是窗口普通键，press 必须转发");
+		assertFalse(WaylandCraft.consumeJKeyLocally(KeyboardCaptureMode.HARD_CAPTURE, REPEAT));
+		assertFalse(WaylandCraft.consumeJKeyLocally(KeyboardCaptureMode.HARD_CAPTURE, RELEASE),
+			"release 必须配对转发，避免卡键");
 	}
 }

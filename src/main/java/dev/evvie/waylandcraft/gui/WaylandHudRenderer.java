@@ -93,11 +93,13 @@ public class WaylandHudRenderer {
 	 */
 	static String captureTagText(KeyboardCaptureMode mode, int escProgress, int totalPresses) {
 		if(mode == null || mode == KeyboardCaptureMode.NONE) return null;
+		// J（HARD_CAPTURE）单次 ESC 立即退出，不显示连续计数进度
+		if(mode == KeyboardCaptureMode.HARD_CAPTURE) return "[键鼠捕获] ESC";
 		int total = dev.evvie.waylandcraft.EscExitSequence.clampRequiredPresses(totalPresses);
 		if(showsEscProgress(escProgress, total)) {
 			return "[键鼠捕获] ESC " + escProgress + "/" + total;
 		}
-		return mode == KeyboardCaptureMode.CAPTURE ? "[键鼠捕获] ESC" : "[键鼠捕获] ALT+Q";
+		return "[键鼠捕获] ESC";
 	}
 
 	/** 兼容重载：默认次数的进度区间判定（1..DEFAULT_PRESSES-1）。 */

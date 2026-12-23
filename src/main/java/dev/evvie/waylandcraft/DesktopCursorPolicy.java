@@ -35,17 +35,17 @@ public final class DesktopCursorPolicy {
 	/**
 	 * 选择当前应施加的 GLFW 光标模式。
 	 * - 总览：始终可见（真实光标用于点击卡片）。
-	 * - 绑定窗口：相对指针锁应用用 DISABLED（隐藏+相对移动）；普通桌面应用用
-	 *   NORMAL/HIDDEN，绝对光标轮询真实位置并换算成窗口内射线。
+	 * - 绑定窗口：J 隐藏限定模式或 pointer-lock 应用用 DISABLED（隐藏+相对移动）；
+	 *   G 自由模式普通桌面应用用 NORMAL/HIDDEN，真实绝对光标轮询位置并换算成窗口内射线。
 	 * - 未绑定：交还原版；屏幕打开或未 grab 时 NORMAL，游戏内 grab 时 DISABLED。
 	 */
-	public static GlfwCursorMode desiredMode(boolean overviewOpen, boolean desktopBound, boolean relativeLocked,
+	public static GlfwCursorMode desiredMode(boolean overviewOpen, boolean desktopBound, boolean relativeLockedOrConfined,
 			boolean cursorHidden, boolean screenOpen, boolean gameMouseGrabbed) {
 		if(overviewOpen) return GlfwCursorMode.NORMAL;
 		// 游戏内界面（聊天/背包/暂停等）打开时让原版拥有光标，桌面绑定暂挂。
 		if(screenOpen) return GlfwCursorMode.NORMAL;
 		if(desktopBound) {
-			if(relativeLocked) return GlfwCursorMode.DISABLED;
+			if(relativeLockedOrConfined) return GlfwCursorMode.DISABLED;
 			return cursorHidden ? GlfwCursorMode.HIDDEN : GlfwCursorMode.NORMAL;
 		}
 		if(!gameMouseGrabbed) return GlfwCursorMode.NORMAL;

@@ -259,6 +259,19 @@ public class WindowLayoutManager {
 		reindexAlt();
 	}
 
+	/** 交换任意两个布局窗口的槽位/排序（只交换位置，不改核心；供 G 点击换窗/双击换位用）。 */
+	public boolean swapDisplays(WindowDisplay a, WindowDisplay b) {
+		if(a == null || b == null || a == b) return false;
+		int ia = ordered.indexOf(a);
+		int ib = ordered.indexOf(b);
+		if(ia < 0 || ib < 0 || ia == ib) return false;
+		Collections.swap(ordered, ia, ib);
+		int tmpAlt = a.layoutAltIndex;
+		a.layoutAltIndex = b.layoutAltIndex;
+		b.layoutAltIndex = tmpAlt;
+		return true;
+	}
+
 	/** 该窗口当前是否在布局顺序中。 */
 	public boolean containsOrdered(WindowDisplay display) {
 		return display != null && ordered.contains(display);
@@ -334,7 +347,7 @@ public class WindowLayoutManager {
 	 * 交换 = ordered 顺序 + layoutAltIndex 同时交换：
 	 *  - cube 模板按 layoutAltIndex 算槽位 → altIndex 互换即位置互换；
 	 *  - sphere 模板按 ordered 顺序连续排布 → 顺序互换即位置互换。
-	 * 核心身份跟随核心窗口（coreHandle 不变），交换后下一 tick 按新排序重排生效。
+	 * 核心标记移动到换入原核心槽位的窗口（coreHandle 跟随新核心），下一 tick 重排生效。
 	 * 返回是否交换成功。
 	 */
 	public boolean swapCore(int dir) {
@@ -389,10 +402,13 @@ public class WindowLayoutManager {
 		int tmpAlt = a.layoutAltIndex;
 		a.layoutAltIndex = b.layoutAltIndex;
 		b.layoutAltIndex = tmpAlt;
+		// 被换进原核心槽位（idx）的窗口成为新核心：Ctrl+方向键=切换到该方向相邻窗口，
+		// 绑定/鼠标随后跟随新核心（v1.6.18 用户要求自动更新绑定）。
+		coreHandle = ordered.get(idx).window.getHandle();
 
-		WaylandCraftCommon.LOGGER.info("[swap] 核心 {} <-> {} (dir={}, alt {}<->{})",
-			windowDisplayName(a.window), windowDisplayName(b.window), dir,
-			b.layoutAltIndex, a.layoutAltIndex);
+		WaylandCraftCommon.LOGGER.info("[swap] 核心窗口切换 {} <- {} (dir={}, newAlt={})",
+			windowDisplayName(ordered.get(idx).window), windowDisplayName(a.window), dir,
+			ordered.get(idx).layoutAltIndex);
 		return true;
 	}
 

@@ -95,6 +95,14 @@ public class WaylandCraftCommand {
 						.executes(WaylandCraftCommand::launchWindow)
 					)
 				)
+				// v1.6.18：一条命令指定绑定窗口和/或核心窗口（可两个、一个、none/不指定）
+				.then(ClientCommands.literal("select")
+					.executes(WaylandCraftCommand::selectNone)
+					.then(ClientCommands.argument("bind", StringArgumentType.word())
+						.executes(WaylandCraftCommand::selectSingle)
+						.then(ClientCommands.argument("core", StringArgumentType.word())
+							.executes(WaylandCraftCommand::selectPair)))
+				)
 				// v1.6.7 任务2：把指定窗口设为键盘绑定/核心窗口（支持 hovered/core/bound 关键词）
 				.then(ClientCommands.literal("target")
 					.then(ClientCommands.argument("window", StringArgumentType.word())
@@ -712,7 +720,7 @@ public class WaylandCraftCommand {
 			"§b模板§r  template save|savep <名> · apply|applyp <名> · list · remove|removep <名>",
 			"§b共享§r  share start/stop/info <窗|all> · share grant/revoke/acl <窗> <玩家> · share default · permission ...",
 			"§b设置§r  settings list [all] · settings set <键> <值> · escpress [2-20] · ime info · status",
-			"§b桌面§r  G/J 绑定真实鼠标 · Super/Alt+滚轮 实时窗口总览左右切换（宿主抢占 Win 时用 Alt）§r",
+			"§b桌面§r  G 自由鼠标/点击换窗 · J 隐藏锁定(ESC退出) · select <窗|none> [核心窗] · Super/Alt+滚轮 总览§r",
 			"§8示例§r  /wl autolaunch chrome zcode · /wl layout init · /wl layout cube · /wl resize terminal 800 600",
 			"§8说明§r  <窗> = 0x短句柄 / 4位实例别名 / 应用别名；/wl help all 查看全部命令与示例§r"
 		);
@@ -742,7 +750,9 @@ public class WaylandCraftCommand {
 			" §e/wl launch <应用>§7 — 启动应用（如 chrome / zcode / visual_studio_code / terminal）§r",
 			" §e/wl autolaunch [列表|set <列表>|add <项>|remove <项>|clear|on|off|run]§7 — 进入世界自动建窗列表（默认 4 应用，持久化）§r",
 			" §e/wl target <窗> bind|core§7 · 别名 §e/wl bind <窗>§7/§e/wl core <窗>§7 — 切键盘鼠标绑定/核心窗口§r",
-			" §eG/J 绑定§7 — 绑定后使用真实桌面光标：玩家视角冻结、隐藏模拟十字准星，只操控绑定窗口，各窗独立光标记忆；Esc 连按退出§r",
+			" §eG 绑定§7 — 真实光标自由移动可离开窗口；点击其它窗口 → 该窗口与绑定窗换位并成为新绑定/核心；再次按 G 退出到准星模式§r",
+			" §eJ 绑定§7 — 隐藏并锁定鼠标在绑定窗口内（游戏模式）；J 键作为普通按键输入窗口；单次 ESC 退出§r",
+			" §e/wl select [绑定窗|none] [核心窗|none]§7 — 一次指定绑定/核心（两个、一个或 none；select <窗> 同时指定两者；select 清空）§r",
 			" §eSuper/Win + 滚轮§7（或点按 Super / §eAlt+滚轮§7）— GNOME 风格窗口总览：实时内容大卡片+缩略条，左右循环切换，Enter/点击打开，Esc 取消；宿主 GNOME 抢占 Super 时用 Alt+滚轮§r",
 			" §e/wl childlayout [above|left|right|auto]§7 — 兼容设置（新子窗现默认直接替换主窗槽位、旧窗有序后移保持可见）§r",
 			" §e/wl template save|savep <名>§7 · §e/wl template apply|applyp <名>§7 · §e/wl template list|remove|removep§7 — 布局模板§r",
@@ -758,7 +768,7 @@ public class WaylandCraftCommand {
 			"§b▍坐标与设置§r",
 			" §e/wl pos <窗>§7 · §e/wl move <窗> <x> <y> <z>§7 · §e/wl rotate <窗> <角度>§7 — 查看/移动/旋转窗口（~ 相对坐标）§r",
 			" §e/wl settings list [all]§7 · §e/wl settings set <键> <值>§7 — 查看/修改设置（list 精简，all 含说明）§r",
-			" §e/wl escpress [2-20]§7 — 连续 ESC 退出键盘捕获次数（默认 4，立即生效并持久化）§r",
+			" §e/wl escpress [2-20]§7 — G 模式连续 ESC 退出次数（默认 4；J 模式固定单次 ESC 退出）§r",
 			" §e/wl localitems [auto|items|display]§7 — 无 mod 服显示模式（auto 默认本地直显；items 客户端物品）§r",
 			" §e/wl ime info§7 · §e/wl status§7 — 输入法/整体状态排查§r",
 			"§b▍示例§r",
@@ -3209,6 +3219,97 @@ public class WaylandCraftCommand {
 				d.window != null ? d.window.getClass().getSimpleName() : "?");
 	}
 
+	// ===== v1.6.18：/wl select 指定绑定/核心窗口 =====
+	private static boolean isNoneToken(String token) {
+		if(token == null) return true;
+		String t = token.trim().toLowerCase(java.util.Locale.ROOT);
+		return t.equals("none") || t.equals("off") || t.equals("-") || t.equals("null");
+	}
+
+	private static int selectNone(CommandContext<FabricClientCommandSource> context) {
+		return applySelection(context.getSource(), null, null, false, false);
+	}
+
+	private static int selectSingle(CommandContext<FabricClientCommandSource> context) {
+		String token = StringArgumentType.getString(context, "bind");
+		// 一个参数：同时指定绑定与核心为同一窗口；none → 两个都不指定（清除）
+		return applySelection(context.getSource(), token, token, true, true);
+	}
+
+	private static int selectPair(CommandContext<FabricClientCommandSource> context) {
+		String bind = StringArgumentType.getString(context, "bind");
+		String core = StringArgumentType.getString(context, "core");
+		return applySelection(context.getSource(), bind, core, true, true);
+	}
+
+	/**
+	 * 统一执行 /wl select：bind 可指定窗口/none/不指定（bindSpecified=false）；
+	 * core 同理（coreSpecified=false 表示保持不变）。先全部解析校验再落状态。
+	 */
+	private static int applySelection(FabricClientCommandSource source, @Nullable String bindToken,
+			@Nullable String coreToken, boolean coreSpecified, boolean bindSpecified) {
+		WaylandCraft wlc = WaylandCraft.instance;
+		if(wlc == null || wlc.bridge == null) {
+			source.sendError(Component.literal("§c✘ WaylandCraft not initialized§r"));
+			return 0;
+		}
+		boolean clearAll = !bindSpecified && !coreSpecified;
+		boolean bindClear = clearAll || (bindSpecified && isNoneToken(bindToken));
+		boolean coreClear = clearAll || (coreSpecified && isNoneToken(coreToken));
+		// resolve first
+		TargetDisplay bindTarget = null;
+		if(bindSpecified && !bindClear) {
+			bindTarget = resolveTargetDisplay(source, bindToken, true);
+			if(bindTarget == null) return 0;
+			if(bindTarget.toplevel() == null || bindTarget.display() == null) {
+				source.sendError(Component.literal("§c✘ 该窗口无真实可注入 surface，不能绑定键盘/鼠标§r"));
+				return 0;
+			}
+		}
+		TargetDisplay coreTarget = null;
+		if(coreSpecified && !coreClear) {
+			coreTarget = resolveTargetDisplay(source, coreToken, false);
+			if(coreTarget == null) return 0;
+		}
+		// apply core
+		if(coreClear) {
+			wlc.clearCoreSelection();
+		} else if(coreTarget != null) {
+			if(coreTarget.display() != null) {
+				if(!wlc.setCoreWindowDisplay(coreTarget.display())) {
+					source.sendError(Component.literal("§c✘ 无法设为核心窗口: " + coreTarget.name() + "§r"));
+					return 0;
+				}
+			} else if(wlc.layoutManager != null) {
+				wlc.layoutManager.setCoreHandle(coreTarget.handle());
+			}
+		}
+		// apply bind (after core so single target becomes core+bind)
+		if(bindClear) {
+			if(wlc.keyboardCaptureMode != WaylandCraft.KeyboardCaptureMode.NONE) {
+				wlc.disableKeyboardCapture();
+			}
+		} else if(bindTarget != null) {
+			if(!wlc.bindKeyboardToDisplay(bindTarget.display())) {
+				source.sendError(Component.literal("§c✘ Failed to bind window: " + bindTarget.name() + "§r"));
+				return 0;
+			}
+		}
+		// feedback
+		StringBuilder sb = new StringBuilder("§a✔ 已指定：");
+		if(bindSpecified) {
+			sb.append("§7绑定=§f").append(bindClear ? "无" : bindTarget.name());
+		}
+		if(coreSpecified) {
+			if(bindSpecified) sb.append("§7, ");
+			sb.append("§7核心=§f").append(coreClear ? "自动" : coreTarget.name());
+		}
+		if(clearAll) sb.append("§7绑定=§f无§7, §7核心=§f自动");
+		if(coreSpecified && !coreClear && coreTarget != null) sb.append("§7 [").append(shortHex(coreTarget.handle())).append("]");
+		source.sendFeedback(Component.literal(sb.toString()));
+		return 1;
+	}
+
 	private static int targetBind(CommandContext<FabricClientCommandSource> context) {
 		FabricClientCommandSource source = context.getSource();
 		WaylandCraft wlc = WaylandCraft.instance;
@@ -3229,7 +3330,7 @@ public class WaylandCraftCommand {
 			return 0;
 		}
 		String mode = wlc.keyboardCaptureMode == WaylandCraft.KeyboardCaptureMode.HARD_CAPTURE
-				? "键盘+真实鼠标（J/HARD_CAPTURE，视角冻结）" : "键盘+真实鼠标（G/CAPTURE，视角冻结）";
+				? "键盘+隐藏锁定鼠标（J/HARD_CAPTURE，ESC 单次退出）" : "键盘+自由真实鼠标（G/CAPTURE，G 退出/ESC 连按退出）";
 		source.sendFeedback(Component.literal("§a✔ 已绑定到 §f" + target.name() + "§r §7[" + shortHex(target.handle()) + " · "
 				+ mode + (wasCapturing ? " · 已重定向焦点/指针" : " · 已激活键盘捕获") + "]§r"));
 		return 1;
