@@ -2842,7 +2842,14 @@ public class WaylandCraft implements ClientModInitializer {
 		if(mc == null || mc.level == null || mc.screen != null) return false;
 		boolean superKeyHeld = GLFW.glfwGetKey(mc.getWindow().handle(), GLFW.GLFW_KEY_LEFT_SUPER) == GLFW.GLFW_PRESS
 				|| GLFW.glfwGetKey(mc.getWindow().handle(), GLFW.GLFW_KEY_RIGHT_SUPER) == GLFW.GLFW_PRESS;
-		boolean superHeld = superDown || superKeyHeld;
+		// 备用入口：宿主 GNOME 通常会把 Super 键抢占为宿主总览快捷键，导致游戏收不到 Win。
+		// Alt+滚轮（不与 Ctrl+Alt+滚轮缩放冲突）同样打开/驱动游戏内总览。
+		boolean altHeld = GLFW.glfwGetKey(mc.getWindow().handle(), GLFW.GLFW_KEY_LEFT_ALT) == GLFW.GLFW_PRESS
+				|| GLFW.glfwGetKey(mc.getWindow().handle(), GLFW.GLFW_KEY_RIGHT_ALT) == GLFW.GLFW_PRESS;
+		boolean ctrlHeld = GLFW.glfwGetKey(mc.getWindow().handle(), GLFW.GLFW_KEY_LEFT_CONTROL) == GLFW.GLFW_PRESS
+				|| GLFW.glfwGetKey(mc.getWindow().handle(), GLFW.GLFW_KEY_RIGHT_CONTROL) == GLFW.GLFW_PRESS;
+		boolean altNav = altHeld && !ctrlHeld;
+		boolean superHeld = superDown || superKeyHeld || altNav;
 		if(!overviewOpen && !superHeld) return false;
 		if(superDown) {
 			superChordUsed = true;
