@@ -210,7 +210,7 @@ public class WaylandCraft implements ClientModInitializer {
 	
 	public KeyboardCaptureMode keyboardCaptureMode = KeyboardCaptureMode.NONE;
 	
-	/** v1.6.4 任务1 / v1.6.5：ESC 连续按 N 次退出捕获的进度/状态机（默认 4，随 escExitPresses 同步；HUD 同线程读取）。 */
+	/** v1.6.4 任务1 / v1.6.5 / v1.6.19：ESC 连续按 N 次退出 G 绑定的状态机（默认 3，随 escExitPresses 同步；J 单次；HUD 同线程读取）。 */
 	public final EscExitSequence escExit = new EscExitSequence();
 	
 	public PointerCapture pointerCapture = null;
@@ -2007,7 +2007,7 @@ public class WaylandCraft implements ClientModInitializer {
 		chat.handleSystemMessage(Component.literal(" §e1) 启动：§f/wl launch <应用>"), false);
 		chat.handleSystemMessage(Component.literal(" §e2) 摆位：§f窗口出现即自动进世界；§f/wl place <handle> [距离1-6] §e重摆到面前"), false);
 		chat.handleSystemMessage(Component.literal(" §7（布局开启时以布局槽位为准，place 为临时偏移会被布局重排覆盖；位置/朝向按本服务器记忆，重进自动回位）"), false);
-		chat.handleSystemMessage(Component.literal(" §e3) 交互：§7看向窗口按 §fG §7绑定键盘（ESC 退出）；按 §fB §7开窗口管理屏（TAB 切换窗口）"), false);
+		chat.handleSystemMessage(Component.literal(" §e3) 交互：§7看向窗口按 §fG §7绑定键盘（ESC 连按退出）；按 §fB §7开窗口管理屏（TAB 切换窗口）"), false);
 		chat.handleSystemMessage(Component.literal(" §7默认不碰背包物品（反作弊安全）。可信服可用 §f/wl localitems items §7启用客户端物品手感——反作弊服开启可能被判定刷物品，风险自负。"), false);
 		WindowPlacementMemory.mark(settings.localModeTutorialShown(), key);
 		settingsManager.writeSettings();
@@ -3934,17 +3934,8 @@ public class WaylandCraft implements ClientModInitializer {
 			escExit.onKey(action, false, true, escNowMs);
 		}
 
-		// G 模式：再次按 G（无修饰键）退出绑定 → 回到未绑定准星模式，不把 g 打进窗口。
-		if(key == GLFW.GLFW_KEY_G && action == GLFW.GLFW_PRESS
-				&& keyboardCaptureMode == KeyboardCaptureMode.CAPTURE && sharedKeyboardCapture == null
-				&& (modifiers & (GLFW.GLFW_MOD_CONTROL | GLFW.GLFW_MOD_ALT | GLFW.GLFW_MOD_SUPER | GLFW.GLFW_MOD_SHIFT)) == 0) {
-			disableKeyboardCapture();
-			Minecraft.getInstance().getChatListener().handleSystemMessage(Component.literal("WaylandCraft: 已退出 G 绑定（自由准星模式）"), false);
-			return true;
-		}
-
-		// J 键：未绑定时进入 J 隐藏限定鼠标游戏模式；绑定后 J 是窗口普通键（修复历史遗留：
-		// 以前 HARD_CAPTURE 把 J 吞成重复提示，导致绑定键盘鼠标模式不能用 j 键）。
+		// J 键：仅未绑定时作为进入 J 隐藏限定鼠标游戏模式的按键；绑定后 J（以及 G）
+		// 都是绑定窗口的普通按键（不再用作取消绑定；统一由 ESC 退出：J 1 次 / G 3 次）。
 		if(key == GLFW.GLFW_KEY_J) {
 			if(keyboardCaptureMode == KeyboardCaptureMode.NONE) {
 				if(action == GLFW.GLFW_PRESS) {
@@ -3974,7 +3965,7 @@ public class WaylandCraft implements ClientModInitializer {
 		}
 
 		// ESC（v1.6.4 任务1 / v1.6.5）：捕获中照常转发给当前窗口（VSCode 等应用继续用 ESC 取消/关菜单），
-		// 仅连续按 N 次（默认 4，可由 /wl escpress 2-20 配置；间隔 ≤1500ms、中间无其他键 press/repeat）
+		// G 模式连续按 N 次（默认 3，可由 /wl escpress 2-20 配置；J 模式单次 ESC 立即退出；间隔 ≤1500ms、中间无其他键 press/repeat）
 		// 才退出捕获（键盘+鼠标全部解绑）。
 		// 第 N 次触发退出后的配对 ESC release 由状态机 pending 标记消费，不漏给游戏菜单或 hover 的共享窗口。
 		// 未捕获且无 pending 时 ESC 照常转发给 hover 的共享窗口或漏给游戏（打开游戏菜单，旧语义不动）。

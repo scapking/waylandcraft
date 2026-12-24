@@ -13,7 +13,7 @@ import dev.evvie.waylandcraft.WaylandCraft.KeyboardCaptureMode;
 
 /**
  * v1.6.4 任务1 / v1.6.5：左下角 ESC 进度提示的纯函数单测
- * （默认 n/4、自定义次数 n/N、显示区间 + 不增大提示条高度）。
+ * （默认 n/3、自定义次数 n/N、显示区间 + 不增大提示条高度；J 单次无进度）。
  */
 class WaylandHudEscProgressTest {
 
@@ -39,18 +39,18 @@ class WaylandHudEscProgressTest {
 	}
 
 	@Test
-	@DisplayName("默认次数 4：仅 CAPTURE 显示进度；HARD_CAPTURE 单次 ESC 固定显示 ESC")
-	void defaultFourProgressShows() {
-		assertEquals(4, EscExitSequence.DEFAULT_PRESSES);
-		for(int n = 1; n <= 3; n++) {
-			String expected = "[键鼠捕获] ESC " + n + "/4";
+	@DisplayName("默认次数 3：仅 CAPTURE 显示进度；HARD_CAPTURE 单次 ESC 固定显示 ESC")
+	void defaultThreeProgressShows() {
+		assertEquals(3, EscExitSequence.DEFAULT_PRESSES);
+		for(int n = 1; n <= 2; n++) {
+			String expected = "[键鼠捕获] ESC " + n + "/3";
 			assertEquals(expected, WaylandHudRenderer.captureTagText(KeyboardCaptureMode.CAPTURE, n));
 			assertEquals("[键鼠捕获] ESC", WaylandHudRenderer.captureTagText(KeyboardCaptureMode.HARD_CAPTURE, n),
 				"HARD_CAPTURE(J) 单次 ESC 退出，不显示进度");
-			assertEquals(expected, WaylandHudRenderer.captureTagText(KeyboardCaptureMode.CAPTURE, n, 4));
 			assertTrue(WaylandHudRenderer.showsEscProgress(n));
-			assertTrue(WaylandHudRenderer.showsEscProgress(n, 4));
+			assertTrue(WaylandHudRenderer.showsEscProgress(n, 3));
 		}
+		assertEquals("[键鼠捕获] ESC 1/4", WaylandHudRenderer.captureTagText(KeyboardCaptureMode.CAPTURE, 1, 4));
 	}
 
 	@Test
@@ -74,7 +74,8 @@ class WaylandHudEscProgressTest {
 		assertFalse(WaylandHudRenderer.showsEscProgress(-1));
 		assertFalse(WaylandHudRenderer.showsEscProgress(0));
 		assertTrue(WaylandHudRenderer.showsEscProgress(1));
-		assertTrue(WaylandHudRenderer.showsEscProgress(3));
+		assertTrue(WaylandHudRenderer.showsEscProgress(2));
+		assertFalse(WaylandHudRenderer.showsEscProgress(3));
 		assertFalse(WaylandHudRenderer.showsEscProgress(4));
 		assertFalse(WaylandHudRenderer.showsEscProgress(99));
 

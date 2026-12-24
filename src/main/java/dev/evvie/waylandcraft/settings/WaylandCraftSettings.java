@@ -171,14 +171,18 @@ public class WaylandCraftSettings {
 	 * /wl deband。旧 settings.json 缺键 → Gson 保留字段初始化默认 true。
 	 */
 	boolean windowDeband = true;
-	/* ---- v1.6.5：连续 ESC 退出键盘捕获次数（escExitPresses）---- */
+	/* ---- v1.6.5 / v1.6.19：连续 ESC 退出 G 绑定次数（escExitPresses）---- */
 	/**
-	 * 连续按 ESC 退出键盘捕获所需次数（int，默认 4，范围 2..20，越界读入/设置
-	 * 均 clamp；旧 settings.json 缺键时 Gson 保留字段初始化默认 4）。CLI 入口
+	 * 连续按 ESC 退出 G（CAPTURE）绑定所需次数（int，默认 3，范围 2..20，越界读入/设置
+	 * 均 clamp；J/HARD_CAPTURE 固定单次 ESC 立即退出）。旧 settings.json 缺键时 Gson
+	 * 保留字段初始化默认 3；v1.6.19 旧默认 4 由 {@link #escExitPressesDefault3Migrated}
+	 * 在 readSettings 一次性迁移为 3（之后用户显式设置的 4 保留）。CLI 入口
 	 * {@code /wl escpress [2-20]} 与 {@code /wl settings set escExitPresses <n>}；
 	 * 生效值同步到 {@link dev.evvie.waylandcraft.EscExitSequence#requiredPresses()}。
 	 */
-	int escExitPresses = 4;
+	int escExitPresses = 3;
+	/** v1.6.19 迁移标记：旧默认 4→3 只做一次，避免覆盖用户之后显式设置。 */
+	boolean escExitPressesDefault3Migrated = false;
 	/* ---- v1.6.8：进入世界自动创建窗口的应用列表（/wl autolaunch 命令维护）---- */
 	/**
 	 * 进入世界自动启动的应用 token 列表（逗号分隔，支持别名/通配，默认
@@ -387,7 +391,7 @@ public class WaylandCraftSettings {
 		return windowDeband;
 	}
 
-	/** 连续 ESC 退出捕获次数（默认 4；读取时 clamp 到 2..20）。 */
+	/** 连续 ESC 退出 G 绑定次数（默认 3；读取时 clamp 到 2..20；J 固定单次）。 */
 	public int getEscExitPresses() {
 		return dev.evvie.waylandcraft.EscExitSequence.clampRequiredPresses(escExitPresses);
 	}

@@ -83,14 +83,14 @@ class WaylandCraftCommandHelpTest {
 	void settingsListIsConcise() {
 		List<WaylandCraftCommand.SettingView> views = List.of(
 				new WaylandCraftCommand.SettingView("globalResolution", "1024x648"),
-				new WaylandCraftCommand.SettingView("escExitPresses", "4"),
+				new WaylandCraftCommand.SettingView("escExitPresses", "3"),
 				new WaylandCraftCommand.SettingView("windowBrightness", "1.0"));
 		List<String> lines = WaylandCraftCommand.conciseSettingsLines(views);
 		String joined = String.join("\n", lines);
 		assertTrue(joined.contains("globalResolution"));
 		assertTrue(joined.contains("1024x648"));
 		assertTrue(joined.contains("escExitPresses"));
-		assertTrue(joined.contains("4"));
+		assertTrue(joined.contains("3"));
 		for(String line : lines) {
 			assertTrue(line.length() <= 80, "settings list 每行应简短(" + line.length() + "): " + line);
 			assertFalse(line.contains("（"), "精简列表不得含长括号说明: " + line);

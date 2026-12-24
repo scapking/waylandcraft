@@ -11,7 +11,7 @@ import com.google.gson.Gson;
 import dev.evvie.waylandcraft.EscExitSequence;
 
 /**
- * v1.6.5 任务1：escExitPresses 设置持久化/默认 4/旧档缺键/clamp 2..20 单测
+ * v1.6.5/v1.6.19：escExitPresses 设置持久化/默认 3/旧档缺键/clamp 2..20 单测
  * （Gson 往返，与 WaylandCraftSettingsManager.settings.json 同格式同 API，纯 JVM）。
  */
 class EscExitPressesSettingsTest {
@@ -19,10 +19,10 @@ class EscExitPressesSettingsTest {
 	private final Gson gson = new Gson();
 
 	@Test
-	@DisplayName("默认 4（与 EscExitSequence.DEFAULT_PRESSES 对齐）")
-	void defaultIsFour() {
+	@DisplayName("默认 3（与 EscExitSequence.DEFAULT_PRESSES 对齐；J 固定单次）")
+	void defaultIsThree() {
 		WaylandCraftSettings s = new WaylandCraftSettings();
-		assertEquals(4, s.getEscExitPresses());
+		assertEquals(3, s.getEscExitPresses());
 		assertEquals(EscExitSequence.DEFAULT_PRESSES, s.getEscExitPresses());
 	}
 
@@ -31,7 +31,7 @@ class EscExitPressesSettingsTest {
 	void roundTripsThroughJson() {
 		WaylandCraftSettings s = new WaylandCraftSettings();
 		String defaultJson = gson.toJson(s, WaylandCraftSettings.class);
-		assertTrue(defaultJson.contains("\"escExitPresses\":4"), "默认 4 按字段名写入 settings.json: " + defaultJson);
+		assertTrue(defaultJson.contains("\"escExitPresses\":3"), "默认 3 按字段名写入 settings.json: " + defaultJson);
 
 		s.setEscExitPresses(8);
 		String json = gson.toJson(s, WaylandCraftSettings.class);
@@ -47,12 +47,12 @@ class EscExitPressesSettingsTest {
 	}
 
 	@Test
-	@DisplayName("旧 settings.json 无该键：保持字段初始化默认 4，其余既有键不受影响")
-	void oldSettingsWithoutKeyDefaultsToFour() {
+	@DisplayName("旧 settings.json 无该键：保持字段初始化默认 3，其余既有键不受影响")
+	void oldSettingsWithoutKeyDefaultsToThree() {
 		WaylandCraftSettings back = gson.fromJson(
 				"{\"pixelsPerBlock\":500,\"screenCurveAngle\":45.0,\"windowBrightness\":1.5,\"globalResolution\":\"1024x648\"}",
 				WaylandCraftSettings.class);
-		assertEquals(4, back.getEscExitPresses());
+		assertEquals(3, back.getEscExitPresses());
 		assertEquals(500, (int) back.getIntSetting(WaylandCraftSettings.PIXELS_PER_BLOCK));
 		assertEquals(45.0, back.getScreenCurveAngle(), 0.0);
 		assertEquals(1.5, back.getWindowBrightness(), 0.0);

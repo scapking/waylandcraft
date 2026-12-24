@@ -67,7 +67,7 @@ public class WaylandHudRenderer {
 		// ⑨ v1.4.9：捕获提示移到左下角、常规小字号（用户裁定：不要超大横条，能看清即可）
 		// B2（v1.5.3, issue7）：用户仍嫌大——整条（底色+文字）再缩到 ~62%，文本精简。
 		// v1.6.4 任务1 / v1.6.5：ESC 连续退出计数进行中（1..N-1）显示 [键鼠捕获] ESC n/N；
-		// N 取当前 EscExitSequence 的 requiredPresses（默认 4，可由 /wl escpress 改）。
+		// N 取当前 EscExitSequence 的 requiredPresses（默认 3，可由 /wl escpress 改）。
 		// 未在计数时恢复原文字。渲染线程读取（onKeyPress 同线程），无跨线程状态。
 		WaylandCraft w = WaylandCraft.instance;
 		if(w == null) return;
@@ -88,8 +88,8 @@ public class WaylandHudRenderer {
 	 * v1.6.4 任务1 / v1.6.5 纯函数（可单测）：左下角捕获提示文本判定。
 	 * - 非捕获态（NONE/null）不显示 → null；
 	 * - 计数进行中（1..N-1）：无论 CAPTURE/HARD_CAPTURE 均显示
-	 *   {@code [键鼠捕获] ESC n/N}（N 为当前配置的连续次数，默认 4）；
-	 * - 未在计数：恢复既有模式文案（CAPTURE=ESC / HARD_CAPTURE=ALT+Q）。
+	 *   {@code [键鼠捕获] ESC n/N}（N 为当前配置的连续次数，默认 3；J 单次无进度）；
+	 * - 未在计数：恢复模式文案（CAPTURE/HARD_CAPTURE 均为 ESC；HARD 不显示进度）。
 	 */
 	static String captureTagText(KeyboardCaptureMode mode, int escProgress, int totalPresses) {
 		if(mode == null || mode == KeyboardCaptureMode.NONE) return null;
@@ -102,7 +102,7 @@ public class WaylandHudRenderer {
 		return "[键鼠捕获] ESC";
 	}
 
-	/** 兼容重载：默认次数的进度区间判定（1..DEFAULT_PRESSES-1）。 */
+	/** 兼容重载：默认次数 3 的进度区间判定（1..DEFAULT_PRESSES-1）。 */
 	static boolean showsEscProgress(int escProgress) {
 		return showsEscProgress(escProgress, dev.evvie.waylandcraft.EscExitSequence.DEFAULT_PRESSES);
 	}

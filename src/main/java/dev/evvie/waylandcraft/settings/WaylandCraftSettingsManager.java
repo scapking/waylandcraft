@@ -149,7 +149,12 @@ public class WaylandCraftSettingsManager {
 				loaded.autoLaunchApps = dev.evvie.waylandcraft.applaunch.AutoLaunchResolver.normalizeSetting(loaded.autoLaunchApps);
 				// v1.6.4 追加：windowDeband 为新增 boolean 键，旧 settings.json 缺键时
 				// Gson 保留字段初始化默认 true（无需迁移；writeSettings 会补写该键）。
-				// v1.6.5：escExitPresses 旧档缺键默认 4；读入越界 clamp 到 2..20。
+				// v1.6.19：G 模式 ESC 次数默认 4→3（J 固定 1）。旧默认 4 一次性迁移为 3
+				//（迁移标记落盘后，用户显式设置的 4 不再被覆盖）；旧档缺键用字段默认 3。
+				if(!loaded.escExitPressesDefault3Migrated) {
+					if(loaded.escExitPresses == 4) loaded.escExitPresses = 3;
+					loaded.escExitPressesDefault3Migrated = true;
+				}
 				loaded.escExitPresses = EscExitSequence.clampRequiredPresses(loaded.escExitPresses);
 				wlc.settings = loaded;
 				syncEscExitPresses();

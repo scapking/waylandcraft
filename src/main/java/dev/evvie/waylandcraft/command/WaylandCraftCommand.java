@@ -297,7 +297,7 @@ public class WaylandCraftCommand {
 						.executes(ctx -> applyChildLayout(ctx, ChildWindowPolicy.Placement.AUTO))
 					)
 				)
-				// v1.6.5：连续 ESC 退出键盘捕获次数（默认 4，范围 2..20，持久化 escExitPresses）
+				// v1.6.5/v1.6.19：连续 ESC 退出 G 绑定次数（默认 3，范围 2..20，持久化 escExitPresses；J 固定单次）
 				.then(ClientCommands.literal("escpress")
 					.executes(WaylandCraftCommand::showEscExitPresses)
 					.then(ClientCommands.argument("presses", IntegerArgumentType.integer(EscExitSequence.MIN_PRESSES, EscExitSequence.MAX_PRESSES))
@@ -720,7 +720,7 @@ public class WaylandCraftCommand {
 			"§b模板§r  template save|savep <名> · apply|applyp <名> · list · remove|removep <名>",
 			"§b共享§r  share start/stop/info <窗|all> · share grant/revoke/acl <窗> <玩家> · share default · permission ...",
 			"§b设置§r  settings list [all] · settings set <键> <值> · escpress [2-20] · ime info · status",
-			"§b桌面§r  G 自由鼠标/点击换窗 · J 隐藏锁定(ESC退出) · select <窗|none> [核心窗] · Super/Alt+滚轮 总览§r",
+			"§b桌面§r  G 自由鼠标/点击换窗 · J 隐藏锁定 · ESC退出(G 3次/J 1次) · select <窗|none> [核心窗] · Super/Alt+滚轮 总览§r",
 			"§8示例§r  /wl autolaunch chrome zcode · /wl layout init · /wl layout cube · /wl resize terminal 800 600",
 			"§8说明§r  <窗> = 0x短句柄 / 4位实例别名 / 应用别名；/wl help all 查看全部命令与示例§r"
 		);
@@ -750,8 +750,8 @@ public class WaylandCraftCommand {
 			" §e/wl launch <应用>§7 — 启动应用（如 chrome / zcode / visual_studio_code / terminal）§r",
 			" §e/wl autolaunch [列表|set <列表>|add <项>|remove <项>|clear|on|off|run]§7 — 进入世界自动建窗列表（默认 4 应用，持久化）§r",
 			" §e/wl target <窗> bind|core§7 · 别名 §e/wl bind <窗>§7/§e/wl core <窗>§7 — 切键盘鼠标绑定/核心窗口§r",
-			" §eG 绑定§7 — 真实光标自由移动可离开窗口；点击其它窗口 → 该窗口与绑定窗换位并成为新绑定/核心；再次按 G 退出到准星模式§r",
-			" §eJ 绑定§7 — 隐藏并锁定鼠标在绑定窗口内（游戏模式）；J 键作为普通按键输入窗口；单次 ESC 退出§r",
+			" §eG 绑定§7 — 真实光标自由移动可离开窗口；点击其它窗口 → 该窗口与绑定窗换位并成为新绑定/核心；G 键作为普通按键输入窗口；连续 3 次 ESC 退出（G/J 键均不再取消绑定）§r",
+			" §eJ 绑定§7 — 隐藏并锁定鼠标在绑定窗口内（游戏模式）；J 键作为普通按键输入窗口；单次 ESC 立即退出§r",
 			" §e/wl select [绑定窗|none] [核心窗|none]§7 — 一次指定绑定/核心（两个、一个或 none；select <窗> 同时指定两者；select 清空）§r",
 			" §eSuper/Win + 滚轮§7（或点按 Super / §eAlt+滚轮§7）— GNOME 风格窗口总览：实时内容大卡片+缩略条，左右循环切换，Enter/点击打开，Esc 取消；宿主 GNOME 抢占 Super 时用 Alt+滚轮§r",
 			" §e/wl childlayout [above|left|right|auto]§7 — 兼容设置（新子窗现默认直接替换主窗槽位、旧窗有序后移保持可见）§r",
@@ -768,7 +768,7 @@ public class WaylandCraftCommand {
 			"§b▍坐标与设置§r",
 			" §e/wl pos <窗>§7 · §e/wl move <窗> <x> <y> <z>§7 · §e/wl rotate <窗> <角度>§7 — 查看/移动/旋转窗口（~ 相对坐标）§r",
 			" §e/wl settings list [all]§7 · §e/wl settings set <键> <值>§7 — 查看/修改设置（list 精简，all 含说明）§r",
-			" §e/wl escpress [2-20]§7 — G 模式连续 ESC 退出次数（默认 4；J 模式固定单次 ESC 退出）§r",
+			" §e/wl escpress [2-20]§7 — G 模式连续 ESC 退出次数（默认 3；J 模式固定单次 ESC 退出；G/J 绑定键不取消绑定）§r",
 			" §e/wl localitems [auto|items|display]§7 — 无 mod 服显示模式（auto 默认本地直显；items 客户端物品）§r",
 			" §e/wl ime info§7 · §e/wl status§7 — 输入法/整体状态排查§r",
 			"§b▍示例§r",
@@ -1688,7 +1688,7 @@ public class WaylandCraftCommand {
 		source.sendFeedback(Component.literal(" §ewindowDeband§7 = §e" + wlc.settingsManager.getBooleanSetting(WaylandCraftSettings.WINDOW_DEBAND) + "§r  §8(bool, 默认 true；最终显示分辨率去色带：屏幕空间13-tap低对比邻域平滑+梯度区 TPDF ±1 LSB 白噪抖动；纯平区不加噪；文字/图标高对比区零改动；false=逐 bit 旧行为；/wl deband [on|off])§r"));
 		source.sendFeedback(Component.literal(" §eglobalResolution§7 = §e" + wlc.settings.getGlobalResolution() + "§r  §8(string auto|WxH 1–10000, 默认 1024x648；全局分辨率：auto=跟随 MC 窗口；显式档作为新窗口默认尺寸，并立即应用到未单独 resize 的既有窗口；/wl resolution [auto|<宽> <高>]；/wl resize 单窗尺寸不受它限制)§r"));
 		source.sendFeedback(Component.literal(" §echildWindowPlacement§7 = §e" + wlc.settings.getChildWindowPlacement() + "§r  §8(string above|left|right|auto, 子窗口新开摆位：above=父窗正上方(默认，同 x/z，间距 0.4 格)；overlay=旧版兼容别名(同 above)；left/right=左/右侧同高(含曲面矢高余量)；auto=子宽≥父宽×0.6 取右否则上(父窗曲面核心优先上，启发式)；仅新子窗生效，/wl childlayout [above|left|right|auto])§r"));
-		source.sendFeedback(Component.literal(" §eescExitPresses§7 = §e" + wlc.settings.getEscExitPresses() + "§r  §8(int 2–20, 默认 4；连续按 ESC 退出键盘捕获的次数；/wl escpress [2-20] 立即生效并持久化；捕获中修改会重置进度；/wl settings set escExitPresses <n> 同键)§r"));
+		source.sendFeedback(Component.literal(" §eescExitPresses§7 = §e" + wlc.settings.getEscExitPresses() + "§r  §8(int 2–20, 默认 3；连续按 ESC 退出 G 绑定（J 单次）的次数；/wl escpress [2-20] 立即生效并持久化；捕获中修改会重置进度；/wl settings set escExitPresses <n> 同键)§r"));
 		source.sendFeedback(Component.literal(" §eautoLaunchEnabled§7 = §e" + wlc.settings.getAutoLaunchEnabled() + "§r  §8(bool, 默认 true；进入世界自动创建窗口总开关；/wl autolaunch off|on)§r"));
 		source.sendFeedback(Component.literal(" §eautoLaunchApps§7 = §e" + (wlc.settings.getAutoLaunchApps().isEmpty() ? "空" : wlc.settings.getAutoLaunchApps()) + "§r  §8(string 逗号分隔 token, 默认 chrome,zcode,visual_studio_code,terminal；/wl autolaunch [set|add|remove|clear] ...)§r"));
 		// v0.14 嵌套输入法守护进程
@@ -2051,7 +2051,7 @@ public class WaylandCraftCommand {
 			return 0;
 		}
 		int current = wlc.settings.getEscExitPresses();
-		source.sendFeedback(Component.literal(" §eESC 退出次数§7 = §e" + current + "§r  §7（默认 4；连续按 " + current + " 次 ESC 退出键盘捕获）§r"));
+		source.sendFeedback(Component.literal(" §eESC 退出次数§7 = §e" + current + "§r  §7（默认 3；J 单次 ESC，G 连续按 " + current + " 次 ESC 退出绑定）§r"));
 		source.sendFeedback(Component.literal(" §7用法：§e/wl escpress <2-20>§7 设置（立即生效并持久化；捕获中修改会重置当前进度）§r"));
 		return 1;
 	}
@@ -3330,7 +3330,7 @@ public class WaylandCraftCommand {
 			return 0;
 		}
 		String mode = wlc.keyboardCaptureMode == WaylandCraft.KeyboardCaptureMode.HARD_CAPTURE
-				? "键盘+隐藏锁定鼠标（J/HARD_CAPTURE，ESC 单次退出）" : "键盘+自由真实鼠标（G/CAPTURE，G 退出/ESC 连按退出）";
+				? "键盘+隐藏锁定鼠标（J/HARD_CAPTURE，ESC 单次退出）" : "键盘+自由真实鼠标（G/CAPTURE，ESC 连按 3 次退出）";
 		source.sendFeedback(Component.literal("§a✔ 已绑定到 §f" + target.name() + "§r §7[" + shortHex(target.handle()) + " · "
 				+ mode + (wasCapturing ? " · 已重定向焦点/指针" : " · 已激活键盘捕获") + "]§r"));
 		return 1;

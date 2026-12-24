@@ -3,12 +3,12 @@ package dev.evvie.waylandcraft;
 import java.util.function.LongSupplier;
 
 /**
- * v1.6.4/v1.6.5 ESC 连续按 N 次退出键盘捕获的纯 Java 状态机（零 MC/GLFW 运行时依赖）。
+ * v1.6.4/v1.6.5/v1.6.19 ESC 连续按 N 次退出键盘捕获的纯 Java 状态机（零 MC/GLFW 运行时依赖）。
  *
  * <p>用户需求：VSCode 里按 ESC 做取消/关菜单时不应立即退出捕获；改为
  * <b>连续按 N 次 ESC 才解绑</b>，并在左下角 HUD 显示当前进度（n/N）。
- * v1.6.5 起 N 可配置（默认 {@link #DEFAULT_PRESSES}=4，范围 2..20，越界 clamp），
- * 持久化设置键 {@code escExitPresses}，CLI {@code /wl escpress <2-20>} 即时生效。
+ * v1.6.19 起 G 模式默认 3 次（{@link #DEFAULT_PRESSES}=3；J 模式固定单次 ESC 由调用方直接处理）；
+ * 范围 2..20 可配置，持久化设置键 {@code escExitPresses}，CLI {@code /wl escpress <2-20>} 即时生效。
  *
  * <p>行为契约（与 {@link WaylandCraft#onKeyPress} 的 ESC 分支一致）：
  * <ul>
@@ -36,8 +36,8 @@ import java.util.function.LongSupplier;
  */
 public final class EscExitSequence {
 
-	/** 连续 ESC press 默认达到该次数触发退出捕获（v1.6.5：8 → 4）。 */
-	public static final int DEFAULT_PRESSES = 4;
+	/** 连续 ESC press 默认达到该次数触发退出 G 捕获（v1.6.5：8 → 4；v1.6.19：4 → 3；J 固定 1 次）。 */
+	public static final int DEFAULT_PRESSES = 3;
 
 	/** 可配置次数下限 / 上限。 */
 	public static final int MIN_PRESSES = 2;

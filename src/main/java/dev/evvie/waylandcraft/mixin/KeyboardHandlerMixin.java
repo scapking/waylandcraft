@@ -35,7 +35,7 @@ public class KeyboardHandlerMixin {
 	//
 	// 修复（v1.4.6 syncCapsLock 同款"GLFW 真值校准"模式）：
 	//  1) 跟踪所有被 WaylandCraft 转发进窗口的 press（scancode → 记录）。
-	//     v1.6.4 起 ESC 也照常转发（连续按 N 次才退出，v1.6.5 默认 4 次可配），故一并纳入跟踪；
+	//     v1.6.4 起 ESC 也照常转发（连续按 N 次才退出，v1.6.19 G 默认 3 次可配），故一并纳入跟踪；
 	//     退出触发后的配对 ESC release 由 EscExitSequence pending 消费，
 	//     forwardLostRelease 路由到 onKeyPress 时返回 consumed=true 并被 cancel，
 	//     既不泄漏到游戏菜单/hover 共享窗口，也不与退出逻辑打架；
@@ -199,7 +199,7 @@ public class KeyboardHandlerMixin {
 		// 且 mode!=NONE（本地 bridge / 共享键盘捕获）或 NONE+hover（共享窗口）"的 press。
 		// v1.6.4：ESC 现在也会被转发，纳入跟踪以覆盖失焦/切屏丢 release；其释放修复
 		// 经 forwardLostRelease 回到 onKeyPress（退出后 pending 消费 / 捕获中配对转发），
-		// 不会与"连续 N 次退出"逻辑冲突（默认 4 次可配）。非捕获无 hover 的 ESC 未被拦截（intercepted=false）
+		// 不会与"连续 N 次退出"逻辑冲突（G 默认 3 次可配，J 单次）。非捕获无 hover 的 ESC 未被拦截（intercepted=false）
 		// 不会进入跟踪表，原版菜单语义不变。
 		if(action == GLFW.GLFW_PRESS && intercepted) {
 			FORWARDED_WINDOW_KEYS.put(scancode, new ForwardedPress(event.key(),

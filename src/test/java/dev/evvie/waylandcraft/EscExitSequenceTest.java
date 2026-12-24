@@ -13,8 +13,8 @@ import org.junit.jupiter.params.provider.ValueSource;
 
 /**
  * v1.6.4 任务1 / v1.6.5：ESC 连续按 N 次退出捕获状态机单测（纯 JVM，零 MC/GLFW 依赖）。
- * 默认 4 次；自定义次数（如 8）与边界 2/20 可用；越界 clamp；既有超时/其他键/
- * REPEAT/模式重置/release 消费不泄漏/非捕获态不介入断言全部保留并适配默认 4。
+ * v1.6.19 默认 3 次（G 模式；J 单次由调用方处理）；自定义次数（如 8）与边界 2/20 可用；
+ * 越界 clamp；既有超时/其他键/REPEAT/模式重置/release 消费不泄漏/非捕获态不介入断言全部保留并适配默认 3。
  */
 class EscExitSequenceTest {
 
@@ -40,31 +40,31 @@ class EscExitSequenceTest {
 	}
 
 	@Test
-	@DisplayName("默认次数为 4（常量/默认构造）；边界常量为 2..20")
-	void defaultIsFour() {
-		assertEquals(4, EscExitSequence.DEFAULT_PRESSES);
-		assertEquals(4, EscExitSequence.REQUIRED_PRESSES, "旧别名与默认值同步");
+	@DisplayName("默认次数为 3（常量/默认构造）；边界常量为 2..20")
+	void defaultIsThree() {
+		assertEquals(3, EscExitSequence.DEFAULT_PRESSES);
+		assertEquals(3, EscExitSequence.REQUIRED_PRESSES, "旧别名与默认值同步");
 		assertEquals(2, EscExitSequence.MIN_PRESSES);
 		assertEquals(20, EscExitSequence.MAX_PRESSES);
-		assertEquals(4, new EscExitSequence().requiredPresses());
+		assertEquals(3, new EscExitSequence().requiredPresses());
 	}
 
 	@Test
-	@DisplayName("默认 4 次：第 1..3 次 stay 不退出、计数递增、HUD 进度同步；第 4 次 EXIT")
-	void defaultFourPressesExit() {
+	@DisplayName("默认 3 次：第 1..2 次 stay 不退出、计数递增、HUD 进度同步；第 3 次 EXIT")
+	void defaultThreePressesExit() {
 		EscExitSequence s = active();
-		for(int i = 1; i <= 3; i++) {
+		for(int i = 1; i <= 2; i++) {
 			EscExitSequence.Result r = escPress(s, T0 + i * 200L);
 			assertTrue(r.consumed(), "捕获态 ESC press 必须被消费（转发+不落菜单）");
 			assertFalse(r.exitTriggered(), "第 " + i + " 次不得退出");
 			assertEquals(i, r.count(), "第 " + i + " 次计数");
 			assertEquals(i, s.progress(T0 + i * 200L), "HUD 进度");
 		}
-		EscExitSequence.Result last = escPress(s, T0 + 4 * 200L);
+		EscExitSequence.Result last = escPress(s, T0 + 3 * 200L);
 		assertTrue(last.consumed());
-		assertTrue(last.exitTriggered(), "第 4 次必须触发退出");
+		assertTrue(last.exitTriggered(), "第 3 次必须触发退出");
 		assertEquals(0, last.count(), "触发后进度归零");
-		assertEquals(0, s.progress(T0 + 4 * 200L), "退出后不再显示进度");
+		assertEquals(0, s.progress(T0 + 3 * 200L), "退出后不再显示进度");
 		assertTrue(s.hasPendingExitRelease(), "等待配对 release 消费");
 	}
 
@@ -88,7 +88,7 @@ class EscExitSequenceTest {
 	}
 
 	@ParameterizedTest(name = "total={0}")
-	@ValueSource(ints = {2, 4, 8, 20})
+	@ValueSource(ints = {2, 3, 4, 8, 20})
 	@DisplayName("参数化：任意合法 total 第 total 次退出，前面均不退出")
 	void exitsAtConfiguredTotal(int total) {
 		EscExitSequence s = active(total);
@@ -129,7 +129,7 @@ class EscExitSequenceTest {
 	@Test
 	@DisplayName("setRequiredPresses/reset 立即切换 total 并清空捕获中已积累的进度")
 	void changingTotalResetsProgress() {
-		EscExitSequence s = active();
+		EscExitSequence s = active(4);
 		escPress(s, T0);
 		escPress(s, T0 + 100);
 		escPress(s, T0 + 200);
@@ -224,8 +224,8 @@ class EscExitSequenceTest {
 		assertEquals(0, s.progress(T0 + 100), "重新进入捕获清零");
 		assertEquals(1, escPress(s, T0 + 200).count(), "模式重置后从 1 重新计数");
 
-		// 第 4 次触发退出后进入新一轮捕获：pending 清掉、计数从 1 开始
-		for(int i = 2; i <= 4; i++) escPress(s, T0 + 200 + i * 10L);
+		// 第 3 次触发退出后进入新一轮捕获：pending 清掉、计数从 1 开始
+		for(int i = 2; i <= 3; i++) escPress(s, T0 + 200 + i * 10L);
 		assertTrue(s.hasPendingExitRelease());
 		s.setCaptureActive(false);
 		assertTrue(s.hasPendingExitRelease(), "解除捕获保留 pending（供退出 release 消费）");
@@ -235,10 +235,10 @@ class EscExitSequenceTest {
 	}
 
 	@Test
-	@DisplayName("第 4 次触发退出后：其随后的 ESC release 被消费、不泄漏、不二次退出")
+	@DisplayName("第 3 次触发退出后：其随后的 ESC release 被消费、不泄漏、不二次退出")
 	void releaseAfterExitIsConsumedNotLeaked() {
 		EscExitSequence s = active();
-		for(int i = 1; i <= 3; i++) escPress(s, T0 + i * 10L);
+		for(int i = 1; i <= 2; i++) escPress(s, T0 + i * 10L);
 		EscExitSequence.Result exit = escPress(s, T0 + 40L);
 		assertTrue(exit.exitTriggered());
 
@@ -258,10 +258,10 @@ class EscExitSequenceTest {
 	}
 
 	@Test
-	@DisplayName("第 4 次触发退出后按住 ESC 的 REPEAT 也被吞掉，不泄漏")
+	@DisplayName("第 3 次触发退出后按住 ESC 的 REPEAT 也被吞掉，不泄漏")
 	void repeatAfterExitIsConsumed() {
 		EscExitSequence s = active();
-		for(int i = 1; i <= 4; i++) escPress(s, T0 + i * 10L);
+		for(int i = 1; i <= 3; i++) escPress(s, T0 + i * 10L);
 		s.setCaptureActive(false);
 		EscExitSequence.Result rep = s.onKey(REPEAT, true, false, T0 + 100L);
 		assertTrue(rep.consumed(), "退出后残留 ESC repeat 不应漏给共享 hover/菜单");
@@ -289,7 +289,7 @@ class EscExitSequenceTest {
 		AtomicLong now = new AtomicLong(T0);
 		EscExitSequence s = new EscExitSequence(1500L, now::get);
 		s.setCaptureActive(true);
-		assertEquals(4, s.requiredPresses(), "两参构造仍用默认 4 次");
+		assertEquals(3, s.requiredPresses(), "两参构造仍用默认 3 次");
 		assertEquals(1, s.onKey(PRESS, true, false).count());
 		now.set(T0 + 1499L);
 		assertEquals(1, s.progress(), "未超时");
