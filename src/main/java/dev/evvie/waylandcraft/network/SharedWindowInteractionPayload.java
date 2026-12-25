@@ -22,7 +22,13 @@ public record SharedWindowInteractionPayload(long windowHandle, InteractionType 
 		 * X11 owner 降级为重复 down——与 v1.4.x REPEAT 透传需求一致）。
 		 * 旧 owner 收到未知 id 回落 MOUSE_MOVE（fromId）安全忽略。
 		 */
-		KEY_REPEAT(6);
+		KEY_REPEAT(6),
+		/** v1.6.20 远程控制会话边界（x/y=进入时的窗口图像坐标）：owner 激活/释放指针锁。 */
+		CONTROL_START(7),
+		/** 退出远程控制（只释放 owner 侧远程指针锁，不发送按键/鼠标）。 */
+		CONTROL_END(8),
+		/** J 隐藏限定模式附加相对位移（x=dx, y=dy；仅 owner 指针锁应用消费）。 */
+		RELATIVE_MOVE(9);
 		
 		private final int id;
 		

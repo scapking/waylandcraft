@@ -800,7 +800,14 @@ impl WLCSeatState {
     /// Lock 位 → `serialize_mods(STATE_MODS_LOCKED)` 上报 LockMask，客户端据此
     /// 切换大小写；Shift/Ctrl/Alt 按下 → `serialize_mods(STATE_MODS_DEPRESSED)`。
     fn send_modifiers(&self, keyboard: &WlKeyboard, serial: u32) {
-        if !self.kb_active {
+        self.send_modifiers_active(keyboard, serial, self.kb_active);
+    }
+
+    /// `active=false` 时发全 0 修饰位（本地未捕获键盘时保持旧协议行为）；
+    /// 远程控制注入（v1.6.20）绕过 owner 本地 kb_active 门，传 true 以输出
+    /// 与 xkb_state 一致的修饰键位（Ctrl/Shift/Alt/Caps 组合键才能生效）。
+    fn send_modifiers_active(&self, keyboard: &WlKeyboard, serial: u32, active: bool) {
+        if !active {
             keyboard.modifiers(
                 serial,
                 0, // MODS_DEPRESSED
@@ -879,14 +886,33 @@ impl WLCSeatState {
     /// 中更新 xkb_state 所用的键码完全一致），保证 modifiers 序列化
     /// （MODS_DEPRESSED / MODS_LOCKED）与 key 事件一一对应。
     pub fn keyboard_key(&self, key: u32, action: KeyboardAction) {
+        self.send_key_event(key, action, true);
+    }
+
+    /// v1.6.20 远程控制：把远端玩家的按键注入到当前键盘焦点 surface。
+    /// - 不依赖 owner 本地 keyboard capture（kb_active 可为 false）；
+    /// - 完全绕过 owner 的 IME / host_bridge 路由（远端按键不能进房主输入法）；
+    /// - Press/Release 同步更新 xkb_state 与 pressed_keys，Repeat 不重复更新；
+    ///   事件后 modifiers 用真实 xkb_state 序列化（send_modifiers_active(true)）。
+    pub fn keyboard_remote_key(&mut self, key: u32, action: KeyboardAction) {
+        match action {
+            KeyboardAction::Press => self.keyboard_update_xkb(key, true),
+            KeyboardAction::Release => self.keyboard_update_xkb(key, false),
+            KeyboardAction::Repeat => {}
+        }
+        self.send_key_event(key, action, false);
+    }
+
+    fn send_key_event(&self, key: u32, action: KeyboardAction, require_active: bool) {
         let wire_key = key.saturating_sub(8);
-        if !self.kb_active {
+        if require_active && !self.kb_active {
             kb_log!(
                 "[kb-debug] keyboard_key: DROPPED —— kb_active=false (key={} wire={} action={:?})",
                 key, wire_key, action
             );
             return;
         }
+        let include_mods = self.kb_active || !require_active;
         let serial = new_serial();
         let state = action.key_state();
         let mut any_focus = false;
@@ -901,7 +927,7 @@ impl WLCSeatState {
                     focus_descs.push_str(&format!(" kb{}:focused", keyboard.id()));
                 }
                 keyboard.key(serial, get_time(), wire_key, state);
-                self.send_modifiers(keyboard, serial);
+                self.send_modifiers_active(keyboard, serial, include_mods);
             } else if verbose {
                 focus_descs.push_str(&format!(" kb{}:NO_FOCUS", keyboard.id()));
             }
@@ -914,8 +940,8 @@ impl WLCSeatState {
             let depressed = self.xkb_state.serialize_mods(xkb::STATE_MODS_DEPRESSED);
             let locked = self.xkb_state.serialize_mods(xkb::STATE_MODS_LOCKED);
             kb_log!(
-                "[kb-debug] keyboard_key: key={} wire={} action={:?} kb_active=true mods(depressed={} locked={}) |{}{}",
-                key, wire_key, action, depressed, locked, focus_descs,
+                "[kb-debug] keyboard_key: key={} wire={} action={:?} kb_active={} mods(depressed={} locked={}) |{}{}",
+                key, wire_key, action, include_mods, depressed, locked, focus_descs,
                 if any_focus { " -> SENT" } else { " -> DROPPED(no focus)" }
             );
         }
@@ -924,8 +950,8 @@ impl WLCSeatState {
         if !any_focus && !self.no_focus_warned.get() {
             self.no_focus_warned.set(true);
             kb_log!(
-                "[kb] WARN: kb_active=true 但无任何 keyboard focus（key={}）——按键被丢弃！Java 侧应 focusSurface 一个窗口",
-                wire_key
+                "[kb] WARN: kb_active={} 但无任何 keyboard focus（key={}）——按键被丢弃！Java 侧应 focusSurface 一个窗口",
+                include_mods, wire_key
             );
         }
     }

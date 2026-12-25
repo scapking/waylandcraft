@@ -168,20 +168,10 @@ public class WaylandCraftNetworking {
 		ServerPlayNetworking.registerGlobalReceiver(SharedWindowInteractionPayload.TYPE, (payload, ctx) ->
 			runSafely(ctx, "window_interaction", () -> {
 				ServerPlayer player = ctx.player();
-				UUID playerUUID = player.getUUID();
 
-				SharedWindowManager manager = WaylandCraftCommon.instance.sharedWindowManager;
-
-				// 检查权限
-				if (!manager.canInteract(playerUUID, payload.windowHandle())) {
-					if (ServerWarnThrottle.allow("interact-denied:" + playerUUID, 5000)) {
-						LOGGER.warn("Player {} failed interaction permission check for window 0x{} (spam-guarded)",
-							playerUUID, Long.toHexString(payload.windowHandle()));
-					}
-					return;
-				}
-
-				// 转发交互给窗口所有者
+				// 转发交互给窗口所有者。权限/审计/拒绝回执统一由 InteractionForwarder
+				// 负责（v1.6.20：删除这里的重复 canInteract 早退，否则 VIEW-only 观众
+				// 永远收不到拒绝原因，deniedInteract 审计计数也永远不增）。
 				InteractionForwarder.forwardInteraction(payload, player);
 			}));
 

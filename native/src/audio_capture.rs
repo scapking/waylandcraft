@@ -159,8 +159,10 @@
 //   - stop：Java 置 active=false → 发 Quit → 唤醒 → join owner 线程。
 //     join 返回即 owner 线程已完成全部 pw 对象释放——不存在旧实现
 //     "sleep(150ms) 赌线程已退出"的竞态。
-//   - start/stop 全程被 SESSION_LIFECYCLE 互斥量串行化：任意时刻最多一个
-//     owner 线程活着，两个会话不可能并存。
+//   - start/stop 全程被 SESSION_LIFECYCLE 互斥量串行化：多个共享窗口各自
+//     拥有独立的捕获会话/owner 线程/mainloop/PipeWire 连接（key=共享窗口
+//     handle），互不干扰；仅 start/stop 元操作串行化，保证同 key 替换与
+//     join 不发生交错。
 //   - poll 的 pcm 交换经 Mutex 原子完成；共享状态里只有纯数据（Vec<u8> +
 //     数值/字符串，PCM 带 PCM_BUFFER_CAP_BYTES 环形上限防 poll 停摆 OOM），
 //     Send+Sync 由类型系统保证（静态测试断言）。
@@ -197,12 +199,13 @@ macro_rules! audio_log_v {
     }};
 }
 
-/// 全局捕获会话（native 侧单例，一次只允许一个音频捕获会话）。
-/// 只在 SESSION_LIFECYCLE 锁内替换；其中没有任何 pw 对象。
-static AUDIO_CAPTURE: Mutex<Option<Arc<RunningSession>>> = Mutex::new(None);
+/// 多窗口音频捕获会话表：key = 共享窗口 handle（0 = 兼容旧单会话测试入口）。
+/// 每个 key 对应一条独立 owner 线程 + PipeWire mainloop/context/stream，可
+/// 多窗口同时捕获；只在 SESSION_LIFECYCLE 锁内替换。
+static AUDIO_CAPTURES: Mutex<Vec<(u64, Arc<RunningSession>)>> = Mutex::new(Vec::new());
 
-/// start/stop 串行化：保证"同一时刻至多一个 owner 线程"，并且 stop 的 join
-/// 与下一个 start 的 spawn 之间不会交错（旧实现此处靠 sleep 150ms 兜底）。
+/// start/stop 元操作串行化：保证同一 key 的 stop join 与下一次 start spawn
+/// 之间不会交错（不同 key 的会话本身并存，旧实现靠 sleep 150ms 兜底）。
 static SESSION_LIFECYCLE: Mutex<()> = Mutex::new(());
 
 /// owner 线程名（hs_err 线程列表 / ps 定位用）。
@@ -526,7 +529,7 @@ enum Command {
     Quit,
 }
 
-/// 已启动会话的线程安全句柄（存在 AUDIO_CAPTURE 全局里；不含 pw 对象）。
+/// 已启动会话的线程安全句柄（存在 AUDIO_CAPTURES 全局表里；不含 pw 对象）。
 struct RunningSession {
     shared: Arc<Mutex<AudioCaptureState>>,
     cmd_tx: Sender<Command>,
@@ -1903,23 +1906,53 @@ fn ppid_chain<P: Fn(u32) -> Option<u32>>(pid: u32, parent_of: P) -> Vec<u32> {
 
 // ── 对外 JNI 入口（Java 线程）：只投递命令 / join，绝不碰 pw 对象 ────
 
-/// 启动音频捕获：优先 per-app 直连共享窗口应用的播放流节点；
-/// 找不到（应用没出声 / PID 未知）→ mode=waiting 等出声即绑
-/// （用户裁定 2026-11-30：绝不自动退避整机录音）。start 对 waiting 返回 Ok——
-/// 会话存活、watchdog 周期重扫，没有声音就是没有声音。
-/// 全程被 SESSION_LIFECYCLE 串行化（与 stop 互斥）。
-pub fn start_audio_capture(pid: u32) -> Result<(), String> {
+/// 从会话表按 key 取会话句柄（cloned Arc，锁外操作互不阻塞其它 key）。
+fn find_audio_session(key: u64) -> Option<Arc<RunningSession>> {
+    let guard = AUDIO_CAPTURES.lock().unwrap_or_else(|e| e.into_inner());
+    guard.iter().find(|(k, _)| *k == key).map(|(_, s)| s.clone())
+}
+
+fn take_audio_session(key: u64) -> Option<Arc<RunningSession>> {
+    let mut guard = AUDIO_CAPTURES.lock().unwrap_or_else(|e| e.into_inner());
+    let pos = guard.iter().position(|(k, _)| *k == key)?;
+    Some(guard.remove(pos).1)
+}
+
+fn deactivate_session(session: &Arc<RunningSession>) {
+    let mut s = session.shared.lock().unwrap_or_else(|e| e.into_inner());
+    s.active = false;
+    s.pcm.clear();
+    s.pcm_overflow_logged = false;
+}
+
+/// 启动指定窗口 key 的音频捕获：每个共享窗口独立一条 PipeWire 会话
+/// （独立 owner 线程/mainloop/context/core/stream），多窗口互不抢占。
+/// 只替换同 key 的旧会话；其它窗口的捕获继续运行。
+/// 优先 per-app 直连共享窗口应用的播放流节点；找不到（应用没出声 / PID
+/// 未知）→ mode=waiting 等出声即绑（用户裁定 2026-11-30：绝不自动退避
+/// 整机录音）。start 对 waiting 返回 Ok——会话存活、watchdog 周期重扫，
+/// 没有声音就是没有声音。
+/// 全程被 SESSION_LIFECYCLE 串行化（同 key stop/下一次 start 不交错）。
+pub fn start_audio_capture_keyed(key: u64, pid: u32) -> Result<(), String> {
     let _lifecycle = SESSION_LIFECYCLE
         .lock()
         .unwrap_or_else(|e| e.into_inner());
 
-    // 确保没有正在运行的捕获：stop_locked join 完上一个 owner 线程后才继续。
-    stop_locked();
+    // 只停同 key 的旧会话（join 完它的 owner 线程后才继续）；其它窗口会话保留。
+    stop_locked_key(key);
 
-    audio_log!(
-        "[audio] ===== start_audio_capture (per-app 优先; 未出声窗口 → waiting 重扫, 绝不整机录音; 窗口 pid={}) =====",
-        pid
-    );
+    if key == 0 {
+        audio_log!(
+            "[audio] ===== start_audio_capture (per-app 优先; 未出声窗口 → waiting 重扫, 绝不整机录音; 窗口 pid={}) =====",
+            pid
+        );
+    } else {
+        audio_log!(
+            "[audio] ===== start_audio_capture key=0x{:x} (per-app 优先; 未出声窗口 → waiting 重扫, 绝不整机录音; 窗口 pid={}) =====",
+            key,
+            pid
+        );
+    }
 
     // eventfd：读端进 pw_loop（WakeFd），两个写端 dup——一个给外部命令通道
     // （RunningSession.wake_tx），一个给 owner 线程自唤醒（done 事件）。
@@ -1934,8 +1967,17 @@ pub fn start_audio_capture(pid: u32) -> Result<(), String> {
     let (boot_tx, boot_rx) = mpsc::channel::<Result<(), String>>();
 
     let thread_shared = shared.clone();
+    let thread_name = if key == 0 {
+        SESSION_THREAD_NAME.to_string()
+    } else {
+        // Linux pthread 名上限 15 字节；保留前缀便于 ps/hs_err 区分窗口。
+        format!("wc-audio-{:x}", key)
+            .chars()
+            .take(15)
+            .collect::<String>()
+    };
     let join = std::thread::Builder::new()
-        .name(SESSION_THREAD_NAME.to_string())
+        .name(thread_name)
         .spawn(move || {
             session_main(
                 cmd_rx,
@@ -1982,8 +2024,12 @@ pub fn start_audio_capture(pid: u32) -> Result<(), String> {
     let result = ack_rx.recv_timeout(Duration::from_millis(START_ACK_BUDGET_MS));
     match result {
         Ok(Ok(())) => {
-            let mut guard = AUDIO_CAPTURE.lock().unwrap_or_else(|e| e.into_inner());
-            *guard = Some(session.clone());
+            let mut guard = AUDIO_CAPTURES.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(slot) = guard.iter_mut().find(|(k, _)| *k == key) {
+                slot.1 = session.clone();
+            } else {
+                guard.push((key, session.clone()));
+            }
             Ok(())
         }
         Ok(Err(e)) => {
@@ -2000,32 +2046,60 @@ pub fn start_audio_capture(pid: u32) -> Result<(), String> {
     }
 }
 
-/// 停止音频捕获（对外）：lifecycle 锁内走 stop_locked。
-pub fn stop_audio_capture() {
+/// 兼容旧单会话/测试入口（key=0）。
+pub fn start_audio_capture(pid: u32) -> Result<(), String> {
+    start_audio_capture_keyed(0, pid)
+}
+
+/// 停止指定窗口 key 的音频捕获（只停该窗口；其它共享窗口会话不受影响）。
+pub fn stop_audio_capture_keyed(key: u64) {
     let _lifecycle = SESSION_LIFECYCLE
         .lock()
         .unwrap_or_else(|e| e.into_inner());
-    stop_locked();
+    stop_locked_key(key);
+}
+
+/// 兼容旧入口（key=0）。
+pub fn stop_audio_capture() {
+    stop_audio_capture_keyed(0);
+}
+
+/// 停止全部窗口的音频捕获（断线/退出清理）：逐个置 inactive + Quit + join。
+pub fn stop_all_audio_captures() {
+    let _lifecycle = SESSION_LIFECYCLE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let sessions: Vec<(u64, Arc<RunningSession>)> = {
+        let mut guard = AUDIO_CAPTURES.lock().unwrap_or_else(|e| e.into_inner());
+        std::mem::take(&mut *guard)
+    };
+    if sessions.is_empty() {
+        return;
+    }
+    for (key, session) in sessions {
+        deactivate_session(&session);
+        join_owner(&session);
+        if key == 0 {
+            audio_log!("[audio] capture stopped");
+        } else {
+            audio_log!("[audio] capture stopped (key=0x{:x})", key);
+        }
+    }
 }
 
 /// stop 主体（**必须持 SESSION_LIFECYCLE 调用**）：
-/// 摘全局 → active=false/clear pcm → Quit 命令 → 唤醒 → join owner 线程。
-fn stop_locked() {
-    let session = AUDIO_CAPTURE
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .take();
-    let Some(session) = session else {
+/// 摘同 key 会话 → active=false/clear pcm → Quit 命令 → 唤醒 → join owner 线程。
+fn stop_locked_key(key: u64) {
+    let Some(session) = take_audio_session(key) else {
         return;
     };
-    {
-        let mut s = session.shared.lock().unwrap_or_else(|e| e.into_inner());
-        s.active = false;
-        s.pcm.clear();
-        s.pcm_overflow_logged = false;
-    }
+    deactivate_session(&session);
     join_owner(&session);
-    audio_log!("[audio] capture stopped");
+    if key == 0 {
+        audio_log!("[audio] capture stopped");
+    } else {
+        audio_log!("[audio] capture stopped (key=0x{:x})", key);
+    }
 }
 
 /// 发 Quit、唤醒、join owner 线程回收。join 返回 = 该线程已释放全部
@@ -2062,12 +2136,11 @@ fn join_timeout(h: std::thread::JoinHandle<()>, budget: Duration) -> bool {
     }
 }
 
-/// 取走累积的 PCM（返回 [sampleRate(4), channels(4), pcm...]）。
+/// 取走指定窗口累积的 PCM（返回 [sampleRate(4), channels(4), pcm...]）。
 /// 与 process 回调的互斥只在 memcpy 级别——owner 线程回调等锁最长
 /// 一个缓冲拷贝的时间，poll 调用方（Java 渲染线程）同理。
-pub fn poll_audio_capture() -> Option<Vec<u8>> {
-    let guard = AUDIO_CAPTURE.lock().ok()?;
-    let session = guard.as_ref()?;
+pub fn poll_audio_capture_keyed(key: u64) -> Option<Vec<u8>> {
+    let session = find_audio_session(key)?;
     let mut s = session.shared.lock().ok()?;
     if s.pcm.is_empty() {
         return None;
@@ -2082,17 +2155,27 @@ pub fn poll_audio_capture() -> Option<Vec<u8>> {
     Some(out)
 }
 
-/// 返回当前音频捕获链路状态（JSON 字符串），供 Java /wl audio status 查询。
+/// 兼容旧入口（key=0）。
+pub fn poll_audio_capture() -> Option<Vec<u8>> {
+    poll_audio_capture_keyed(0)
+}
+
+/// 返回指定窗口音频捕获链路状态（JSON 字符串），供 Java /wl audio status 查询。
 /// 覆盖全链路：是否有会话 → PID/mode → 目标节点 → 是否已 link → 回调/字节统计。
-pub fn get_audio_capture_status() -> String {
-    let guard = match AUDIO_CAPTURE.lock() {
-        Ok(g) => g,
-        Err(e) => e.into_inner(),
-    };
-    let Some(session) = guard.as_ref() else {
+pub fn get_audio_capture_status_keyed(key: u64) -> String {
+    let Some(session) = find_audio_session(key) else {
         return r#"{"active":false,"stage":"idle","mode":"none","note":"no capture session"}"#
             .to_string();
     };
+    status_json_for_session(&session)
+}
+
+/// 兼容旧入口（key=0）。
+pub fn get_audio_capture_status() -> String {
+    get_audio_capture_status_keyed(0)
+}
+
+fn status_json_for_session(session: &Arc<RunningSession>) -> String {
     let s = match session.shared.lock() {
         Ok(s) => s,
         Err(e) => e.into_inner(),
@@ -2186,7 +2269,7 @@ pub fn get_audio_capture_status() -> String {
 
 /// ⑥ 状态快照（status.rs audio_capture 子系统）用的轻量摘要。
 /// try_lock：status 采集绝不与 mainloop/watchdog 抢锁阻塞帧循环，
-/// 锁忙按 idle 处理（下一次采集再报）。
+/// 锁忙按 idle 处理（下一次采集再报）。多窗口时汇总所有会话。
 pub enum CaptureBrief {
     Idle(String),
     PerApp(String),
@@ -2197,54 +2280,99 @@ pub enum CaptureBrief {
 }
 
 pub fn audio_capture_brief() -> CaptureBrief {
-    let Ok(guard) = AUDIO_CAPTURE.try_lock() else {
-        return CaptureBrief::Idle("status busy".to_string());
+    let sessions: Vec<(u64, Arc<RunningSession>)> = {
+        let Ok(guard) = AUDIO_CAPTURES.try_lock() else {
+            return CaptureBrief::Idle("status busy".to_string());
+        };
+        guard.iter().map(|(k, s)| (*k, s.clone())).collect()
     };
-    let Some(session) = guard.as_ref() else {
+    if sessions.is_empty() {
         return CaptureBrief::Idle("no capture session; see waylandcraft-audio.log".to_string());
-    };
-    let Ok(s) = session.shared.try_lock() else {
-        return CaptureBrief::Idle("status busy".to_string());
-    };
-    if !s.active {
-        return CaptureBrief::Idle(format!(
-            "stopped (mode was {}, bytes={})",
-            s.mode.as_str(),
-            s.total_bytes
-        ));
     }
-    let common = format!(
-        "node {} \"{}\" events={} bytes={} reconnects={}",
-        s.target_node, s.target_name, s.capture_events, s.total_bytes, s.total_reconnects
-    );
-    match s.mode {
-        // v1.7.0：per-app 摘要带链路证据（link=方式 verified=yes/no——
-        // /wl audio status 一眼可辨"连的是不是窗口自己"）。v1.6.2：
-        // 瞬态等再现窗与 PCM 门控态显式可见。
-        CaptureMode::PerApp => CaptureBrief::PerApp(format!(
-            "{} link={} verified={}{}{}",
-            common,
-            s.link_method.as_deref().unwrap_or("port-link(pending)"),
-            if s.link_verified { "yes" } else { "no" },
-            if s.target_node == 0 { " [目标流瞬态消失，等再现重绑]" } else { "" },
-            if !s.link_verified && s.gated_bytes > 0 {
-                format!(" [gated {}B 未验证不外发]", s.gated_bytes)
-            } else {
-                String::new()
+    let mut any_per = false;
+    let mut any_wait = false;
+    let mut any_mon = false;
+    let mut busy = false;
+    let mut parts: Vec<String> = Vec::new();
+    for (key, session) in sessions {
+        let Ok(s) = session.shared.try_lock() else {
+            busy = true;
+            continue;
+        };
+        let prefix = if key == 0 {
+            String::new()
+        } else {
+            format!("[0x{:x}] ", key)
+        };
+        if !s.active {
+            parts.push(format!(
+                "{}stopped (mode was {}, bytes={})",
+                prefix,
+                s.mode.as_str(),
+                s.total_bytes
+            ));
+            continue;
+        }
+        let common = format!(
+            "{}node {} \"{}\" events={} bytes={} reconnects={}",
+            prefix, s.target_node, s.target_name, s.capture_events, s.total_bytes, s.total_reconnects
+        );
+        match s.mode {
+            // v1.7.0：per-app 摘要带链路证据（link=方式 verified=yes/no——
+            // /wl audio status 一眼可辨"连的是不是窗口自己"）。v1.6.2：
+            // 瞬态等再现窗与 PCM 门控态显式可见。
+            CaptureMode::PerApp => {
+                any_per = true;
+                parts.push(format!(
+                    "{} link={} verified={}{}{}",
+                    common,
+                    s.link_method.as_deref().unwrap_or("port-link(pending)"),
+                    if s.link_verified { "yes" } else { "no" },
+                    if s.target_node == 0 { " [目标流瞬态消失，等再现重绑]" } else { "" },
+                    if !s.link_verified && s.gated_bytes > 0 {
+                        format!(" [gated {}B 未验证不外发]", s.gated_bytes)
+                    } else {
+                        String::new()
+                    }
+                ));
             }
-        )),
-        // kept: unused per user ruling 2026-11-30——monitor 仅手动通道可达
-        CaptureMode::MonitorFallback => CaptureBrief::MonitorFallback(match &s.fallback_reason {
-            Some(r) => format!("{} reason={}", common, r),
-            None => common,
-        }),
-        CaptureMode::Waiting => CaptureBrief::Waiting(format!(
-            "pid {} waited={}s reason={} last_scan={}",
-            s.pid,
-            s.waiting_since.map(|w| w.elapsed().as_secs()).unwrap_or(0),
-            s.fallback_reason.as_deref().unwrap_or("?"),
-            s.last_scan.as_deref().unwrap_or("(no scan yet)")
-        )),
+            // kept: unused per user ruling 2026-11-30——monitor 仅手动通道可达
+            CaptureMode::MonitorFallback => {
+                any_mon = true;
+                parts.push(match &s.fallback_reason {
+                    Some(r) => format!("{} reason={}", common, r),
+                    None => common,
+                });
+            }
+            CaptureMode::Waiting => {
+                any_wait = true;
+                parts.push(format!(
+                    "{}pid {} waited={}s reason={} last_scan={}",
+                    prefix,
+                    s.pid,
+                    s.waiting_since.map(|w| w.elapsed().as_secs()).unwrap_or(0),
+                    s.fallback_reason.as_deref().unwrap_or("?"),
+                    s.last_scan.as_deref().unwrap_or("(no scan yet)")
+                ));
+            }
+        }
+    }
+    if parts.is_empty() {
+        return if busy {
+            CaptureBrief::Idle("status busy".to_string())
+        } else {
+            CaptureBrief::Idle("no capture session; see waylandcraft-audio.log".to_string())
+        };
+    }
+    let joined = parts.join(" | ");
+    if any_per {
+        CaptureBrief::PerApp(joined)
+    } else if any_wait {
+        CaptureBrief::Waiting(joined)
+    } else if any_mon {
+        CaptureBrief::MonitorFallback(joined)
+    } else {
+        CaptureBrief::Idle(joined)
     }
 }
 

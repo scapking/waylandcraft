@@ -59,7 +59,11 @@ public class InteractionForwarder {
 					"§7[WLC] §fInteraction denied for window 0x" + Long.toHexString(payload.windowHandle())));
 			}
 			dev.evvie.waylandcraft.shared.ShareAclAudit.deniedInteract.incrementAndGet();
-			return;
+			// v1.6.20：权限被撤销/断线时仍放行 release/control-end 清理包，避免房主窗口卡键卡鼠标；
+			// 其它交互（move/click/key-press/scroll 等）继续严格拒绝。
+			if(!isReleaseCleanupType(payload.interactionType())) {
+				return;
+			}
 		}
 
 		// 获取窗口所有者
@@ -81,6 +85,17 @@ public class InteractionForwarder {
 
 		LOGGER.debug("Forwarded interaction from player {} to window owner {} for window 0x{}",
 			senderUUID, ownerUUID, Long.toHexString(payload.windowHandle()));
+	}
+
+	/**
+	 * 纯函数（可单测）：拒绝路径也允许转发给 owner 的"释放清理"类型——
+	 * 松键/松鼠标/结束控制会话不会产生新操作，只用于解除远端残留按下状态。
+	 */
+	static boolean isReleaseCleanupType(SharedWindowInteractionPayload.InteractionType type) {
+		if(type == null) return false;
+		return type == SharedWindowInteractionPayload.InteractionType.MOUSE_RELEASE
+			|| type == SharedWindowInteractionPayload.InteractionType.KEY_RELEASE
+			|| type == SharedWindowInteractionPayload.InteractionType.CONTROL_END;
 	}
 
 	/** P2-5：会话停止清本子系统的限频状态（全量 reset 由 clearSessionState 兜底） */

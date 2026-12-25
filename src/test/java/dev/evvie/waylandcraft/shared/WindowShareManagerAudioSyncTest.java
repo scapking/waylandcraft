@@ -1,42 +1,45 @@
 package dev.evvie.waylandcraft.shared;
 
-import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 
-import dev.evvie.waylandcraft.shared.WindowShareManager.AudioSyncAction;
-
 /**
- * ⑧ v1.4.8 音频意图合并 reconcile 纯函数测试。
- * 红线：/wl share start all 连发 N 个 start 意图，只允许发生**一次**真实
- * PipeWire 会话建立（旧实现 N 次同步"停旧起新"全套阻塞在命令线程，
- * native 预算最坏 10+15s/次 = "瞬间卡一下"的主病灶）。
+ * 多窗口音频启动语义（v1.6.20）：
+ * 每个共享窗口独立启动自己的捕获轨，不再只允许"最近一个窗口"出声；
+ * 过期任务（窗口已停止共享/意图撤销）和已存在的轨仍要幂等跳过。
  */
 class WindowShareManagerAudioSyncTest {
-	
+
 	@Test
-	void staleIntentTasksAreSkipped() {
-		// 意图已推进到 3；1/2 的任务迟到执行 → 全部 SKIP，绝不 boot
-		assertEquals(AudioSyncAction.SKIP, WindowShareManager.decideAudioSync(3, 1, 0, false));
-		assertEquals(AudioSyncAction.SKIP, WindowShareManager.decideAudioSync(3, 2, 0, false));
+	@DisplayName("多个共享窗口各自独立通过启动判断（不再合并/抢占）")
+	void everySharedWindowStartsIndependently() {
+		for(long handle = 1; handle <= 5; handle++) {
+			assertTrue(WindowShareManager.shouldStartAudioForHandle(handle, true, true, false),
+				"窗口 0x" + Long.toHexString(handle) + " 应独立启动音频捕获");
+		}
 	}
-	
+
 	@Test
-	void onlyLatestIntentTaskBootsOnce() {
-		// 最新意图任务 START；重复提交（同意图已应用）→ ALREADY 幂等
-		assertEquals(AudioSyncAction.START, WindowShareManager.decideAudioSync(3, 3, 0, false));
-		assertEquals(AudioSyncAction.ALREADY, WindowShareManager.decideAudioSync(3, 3, 3, true));
+	@DisplayName("窗口停止共享或意图撤销后，过期 start 任务跳过")
+	void staleStartIntentIsSkipped() {
+		assertFalse(WindowShareManager.shouldStartAudioForHandle(7L, false, true, false));
+		assertFalse(WindowShareManager.shouldStartAudioForHandle(7L, true, false, false));
+		assertFalse(WindowShareManager.shouldStartAudioForHandle(7L, false, false, false));
 	}
-	
+
 	@Test
-	void stopIntentResolvesToStopOrAlready() {
-		assertEquals(AudioSyncAction.STOP, WindowShareManager.decideAudioSync(0, 0, 7, true));
-		assertEquals(AudioSyncAction.ALREADY, WindowShareManager.decideAudioSync(0, 0, 0, false));
+	@DisplayName("同一窗口已有捕获轨时幂等跳过，不影响其它窗口")
+	void alreadyStartedHandleIsIdempotent() {
+		assertFalse(WindowShareManager.shouldStartAudioForHandle(9L, true, true, true));
+		assertTrue(WindowShareManager.shouldStartAudioForHandle(10L, true, true, false));
 	}
-	
+
 	@Test
-	void failedStartRetriesOnNextReconcile() {
-		// start 失败后 applied 归 0 且捕获未运行：下一次同意图任务必须重新 START（幂等≠躺平）
-		assertEquals(AudioSyncAction.START, WindowShareManager.decideAudioSync(5, 5, 5, false));
+	@DisplayName("handle=0 非法")
+	void zeroHandleNeverStarts() {
+		assertFalse(WindowShareManager.shouldStartAudioForHandle(0L, true, true, false));
 	}
 }

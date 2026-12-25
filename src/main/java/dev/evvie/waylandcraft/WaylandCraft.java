@@ -169,6 +169,25 @@ public class WaylandCraft implements ClientModInitializer {
 	public SharedWindowDisplay sharedKeyboardCapture = null;
 	// 共享窗口"游戏模式"指针捕获：J 绑定共享窗口后，鼠标事件全部转发该窗口（即使不 hover）
 	public SharedPointerCapture sharedPointerCapture = null;
+	// v1.6.20 远程控制 G 模式（共享窗口 CAPTURE）：真实系统光标自由模式（与本地 G 对齐）
+	private boolean sharedDesktopCursorActive = false;
+	private boolean sharedDesktopPointerOverWindow = false;
+	private long sharedDesktopBoundHandle = 0;
+	private double sharedDesktopX = 0;
+	private double sharedDesktopY = 0;
+	private long lastSharedDesktopMotionFrame = Long.MIN_VALUE;
+	private long lastSharedDesktopMotionMs = 0;
+	private double lastSharedDesktopMotionX = Double.NaN;
+	private double lastSharedDesktopMotionY = Double.NaN;
+	private final Map<Long, DesktopCursorMemory> sharedCursorMemory = new HashMap<>();
+	private final java.util.HashSet<Integer> sharedDesktopPressedButtons = new java.util.HashSet<>();
+	// 共享 hover 模式按住的按钮（hover 离开/权限撤销/断线时补发 release，防远端卡按键）
+	private final java.util.HashSet<Integer> sharedHoverPressedButtons = new java.util.HashSet<>();
+	private long sharedHoverButtonHandle = -1;
+	private double sharedHoverButtonX = 0;
+	private double sharedHoverButtonY = 0;
+	private long lastNoSharedControlHintMs = 0;
+	private long lastNoSharedControlHintHandle = -1;
 	// 共享窗口键盘转发配对跟踪：press 记入、release 移除；hover/绑定窗口切换或退出绑定时
 	// 向旧窗口补发 release——防止远端窗口一直维持 Shift/CapsLock 等按键状态（"卡住大小写"）
 	private long lastKeyForwardHandle = -1;
@@ -245,6 +264,8 @@ public class WaylandCraft implements ClientModInitializer {
 	private long lastGSwapMs = 0;
 	/** 未绑定按 J 激活绑定时，吞掉该次 J 的配对 release/repeat。 */
 	private boolean jBindPressHeldLocal = false;
+	/** 共享窗口 G 绑定按键吞掉配对 release（进入捕获后避免 G release 漏进远端窗口）。 */
+	private boolean gSharedBindPressHeld = false;
 	private long lastDesktopMotionFrame = Long.MIN_VALUE;
 	private long lastDesktopMotionMs = 0;
 	private @Nullable WLCSurface lastDesktopMotionSurface = null;
@@ -744,15 +765,40 @@ public class WaylandCraft implements ClientModInitializer {
 			hoveredDisplay != null ? (hoveredDisplay.dist >= 0 ? "hit" : "miss") : "none",
 			bridge != null ? "yes" : "no");
 		
-		// 共享窗口优先：hover 共享窗口时绑定到共享窗口（网络转发模型不变）。
+		// 共享窗口优先：hover 共享窗口时绑定到共享窗口（网络转发，与本地 G/J 对齐）。
 		if(hoveredSharedDisplay != null) {
+			SharedWindowDisplay shared = hoveredSharedDisplay;
+			if(!canControlShared(shared)) {
+				notifyNoSharedControl(shared);
+				return;
+			}
+			// 若 hover 点击仍有按住按钮，进入绑定前先补发 release（避免切换瞬间残留）
+			releaseHoverSharedButtons();
 			keyboardCaptureMode = hardCapture ? KeyboardCaptureMode.HARD_CAPTURE : KeyboardCaptureMode.CAPTURE;
 			escExit.setCaptureActive(true);
-			sharedKeyboardCapture = hoveredSharedDisplay;
+			sharedKeyboardCapture = shared;
+			long sharedHandle = shared.getWindowHandle();
 			if(hardCapture) {
+				// J：隐藏限定鼠标，虚拟光标用窗口内归一化记忆（钳制在窗口内）
 				sharedPointerCapture = new SharedPointerCapture(
-					hoveredSharedDisplay.getWindowHandle(), hoveredSharedDisplay, hoveredSharedX, hoveredSharedY);
+					sharedHandle, shared, hoveredSharedX, hoveredSharedY);
+				sharedDesktopCursorActive = false;
+				sharedDesktopPointerOverWindow = false;
+				sharedDesktopBoundHandle = 0;
 			}
+			else {
+				// G：真实系统光标自由可见（可离开窗口）；视角冻结；点击其它共享窗口切换控制
+				sharedPointerCapture = null;
+				sharedDesktopCursorActive = true;
+				sharedDesktopPointerOverWindow = false;
+				sharedDesktopBoundHandle = 0;
+				sharedCursorMemory.putIfAbsent(sharedHandle, sharedInitialMemory(shared));
+				sharedDesktopPressedButtons.clear();
+				lastNoSharedControlHintMs = 0;
+			}
+			// 通知 owner 进入远程控制会话（可激活应用请求的指针锁）
+			sendSharedControlStart(shared, hoveredSharedX, hoveredSharedY, hardCapture);
+			syncNativeCursorMode();
 			return;
 		}
 		
@@ -994,6 +1040,22 @@ public class WaylandCraft implements ClientModInitializer {
 		lastHostClipboard = null;
 		// v1.6.4 任务1：序列随模式同步清零（保留第 N 次退出后的 pending release 消费标记）。
 		escExit.setCaptureActive(false);
+		// 先记住 hover 的共享窗口再清引用：后面补发 hover 按住键/按钮 release 需要它。
+		long hoverSharedHandle = hoveredSharedDisplay != null ? hoveredSharedDisplay.getWindowHandle() : -1;
+		// v1.6.20：先补发远端按住按钮的 release（含共享 J/G 指针捕获与 hover 点击），
+		// 再解除绑定——避免退出控制/断线后远端窗口卡住鼠标按键。
+		releaseAllSharedPointerButtons();
+		releaseAllSharedDesktopButtons();
+		releaseHoverSharedButtons();
+		sharedDesktopCursorActive = false;
+		sharedDesktopPointerOverWindow = false;
+		sharedDesktopBoundHandle = 0;
+		hoveredSharedDisplay = null;
+		lastSharedMouseHandle = -1;
+		lastSharedDesktopMotionFrame = Long.MIN_VALUE;
+		lastSharedDesktopMotionMs = 0;
+		lastSharedDesktopMotionX = Double.NaN;
+		lastSharedDesktopMotionY = Double.NaN;
 		// v1.6.7 任务1：退出捕获清理 BIND 接管栈（被接管窗口恢复普通窗口）；核心栈按需恢复。
 		// 放在 NONE 早退前：断线/未绑定状态下的调用也能清理残留状态。
 		if(!takeovers.isEmpty()) {
@@ -1008,10 +1070,12 @@ public class WaylandCraft implements ClientModInitializer {
 			}
 		}
 		if(keyboardCaptureMode == KeyboardCaptureMode.NONE) {
+			releaseAllForwardedKeys(hoverSharedHandle);
 			localDesktopCursorActive = false;
 			desktopBoundHandle = 0;
 			desktopPointerOverWindow = false;
 			jBindPressHeldLocal = false;
+			gSharedBindPressHeld = false;
 			lastUnboundClickHandle = 0;
 			lastUnboundClickMs = 0;
 			syncNativeCursorMode();
@@ -1022,9 +1086,13 @@ public class WaylandCraft implements ClientModInitializer {
 			keyboardCaptureMode, sharedKeyboardCapture != null ? "yes" : "no");
 		
 		// 第零步：补发所有仍按住的共享键 release（防止退出绑定后远端窗口卡 Shift/CapsLock）
-		long fwd = sharedKeyboardCapture != null ? sharedKeyboardCapture.getWindowHandle() : -1;
-		if(fwd < 0 && hoveredSharedDisplay != null) fwd = hoveredSharedDisplay.getWindowHandle();
+		long fwd = sharedKeyboardCapture != null ? sharedKeyboardCapture.getWindowHandle() : hoverSharedHandle;
 		releaseAllForwardedKeys(fwd);
+		if(sharedKeyboardCapture != null) {
+			double ex = sharedPointerCapture != null ? sharedPointerCapture.x : sharedDesktopX;
+			double ey = sharedPointerCapture != null ? sharedPointerCapture.y : sharedDesktopY;
+			sendSharedControlEnd(sharedKeyboardCapture.getWindowHandle(), ex, ey);
+		}
 		
 		// 第一步：解除键盘绑定（恢复 Minecraft 角色控制）
 		keyboardCaptureMode = KeyboardCaptureMode.NONE;
@@ -1040,6 +1108,7 @@ public class WaylandCraft implements ClientModInitializer {
 		desktopBoundHandle = 0;
 		desktopPointerOverWindow = false;
 		jBindPressHeldLocal = false;
+		gSharedBindPressHeld = false;
 		lastUnboundClickHandle = 0;
 		lastUnboundClickMs = 0;
 		lastDesktopMotionFrame = Long.MIN_VALUE;
@@ -2802,6 +2871,320 @@ public class WaylandCraft implements ClientModInitializer {
 		}
 	}
 
+	// ═══ v1.6.20 远端共享窗口控制：权限门、共享 G 自由光标、归一化 J 记忆、清理 ═══
+
+	/** 纯函数（可单测）：共享窗口交互权限门（VIEW 不足，至少 INTERACT）。 */
+	static boolean allowsSharedInteraction(@org.jetbrains.annotations.Nullable dev.evvie.waylandcraft.shared.WindowPermission permission) {
+		return permission != null && permission.hasPermission(dev.evvie.waylandcraft.shared.WindowPermission.INTERACT);
+	}
+
+	/** 当前观众是否可控制该共享窗口（viewer 本地权限门，避免无权限时吞键/刷包）。 */
+	public boolean canControlShared(@Nullable SharedWindowDisplay display) {
+		return display != null && allowsSharedInteraction(display.getPermission());
+	}
+
+	/** 纯函数（可单测）：共享 J 归一化虚拟光标移动并钳制在窗口内 [0.002, 0.998]。 */
+	static double clampSharedCursorNormalized(double value) {
+		if(!Double.isFinite(value)) return 0.5;
+		return Math.max(0.002, Math.min(0.998, value));
+	}
+
+	private void notifyNoSharedControl(SharedWindowDisplay display) {
+		if(display == null) return;
+		long now = System.currentTimeMillis();
+		long handle = display.getWindowHandle();
+		if(handle == lastNoSharedControlHintHandle && now - lastNoSharedControlHintMs < 2500) return;
+		lastNoSharedControlHintHandle = handle;
+		lastNoSharedControlHintMs = now;
+		Minecraft mc = Minecraft.getInstance();
+		if(mc != null && mc.getChatListener() != null) {
+			mc.getChatListener().handleSystemMessage(Component.literal(
+				"§c[WaylandCraft] 该共享窗口当前仅观看权限（需要房主执行 §f/wl share grant 0x"
+					+ Long.toHexString(handle) + " <你> INTERACT§c 才能远程控制）"), false);
+		}
+	}
+
+	private void sendSharedControlStart(SharedWindowDisplay display, double x, double y, boolean allowPointerLock) {
+		if(display == null) return;
+		SharedWindowClientHandler.sendInteraction(display.getWindowHandle(),
+			SharedWindowInteractionPayload.InteractionType.CONTROL_START, x, y, allowPointerLock ? 1 : 0, 0);
+	}
+
+	private void sendSharedControlEnd(long handle, double x, double y) {
+		if(handle == 0) return;
+		SharedWindowClientHandler.sendInteraction(handle,
+			SharedWindowInteractionPayload.InteractionType.CONTROL_END, x, y, 0, 0);
+	}
+
+	private DesktopCursorMemory sharedInitialMemory(SharedWindowDisplay display) {
+		double w = Math.max(1.0, display.getWidth());
+		double h = Math.max(1.0, display.getHeight());
+		if(display == hoveredSharedDisplay) {
+			return new DesktopCursorMemory(
+				Math.max(0.0, Math.min(1.0, hoveredSharedX / w)),
+				Math.max(0.0, Math.min(1.0, hoveredSharedY / h)));
+		}
+		return new DesktopCursorMemory(0.5, 0.5);
+	}
+
+	private boolean isSharedDesktopPointerMode() {
+		if(sharedKeyboardCapture == null || keyboardCaptureMode != KeyboardCaptureMode.CAPTURE) return false;
+		Minecraft mc = Minecraft.getInstance();
+		return mc != null && mc.screen == null && mc.level != null;
+	}
+
+	private double[] projectSharedDisplayPointToScreen(SharedWindowDisplay display, double u, double v) {
+		Minecraft mc = Minecraft.getInstance();
+		Window win = mc.getWindow();
+		double w = Math.max(1.0, display.getWidth());
+		double h = Math.max(1.0, display.getHeight());
+		Vec3 world = display.imagePixelToWorld(
+			Math.max(0.0, Math.min(1.0, u)) * w,
+			Math.max(0.0, Math.min(1.0, v)) * h);
+		Vec3 ndc = mc.gameRenderer.projectPointToScreen(world);
+		double sw = win.getScreenWidth();
+		double sh = win.getScreenHeight();
+		double[] out = WindowCursorMath.screenFromNdc(ndc.x, ndc.y, sw, sh);
+		if(!Double.isFinite(out[0]) || !Double.isFinite(out[1])) {
+			return new double[] { sw / 2.0, sh / 2.0 };
+		}
+		return out;
+	}
+
+	private void warpCursorToSharedDisplayMemory(SharedWindowDisplay display, DesktopCursorMemory mem) {
+		Minecraft mc = Minecraft.getInstance();
+		if(mc == null || mc.getWindow() == null || mc.level == null) return;
+		double[] screen = projectSharedDisplayPointToScreen(display, mem.u(), mem.v());
+		Window win = mc.getWindow();
+		double[] clamped = WindowCursorMath.clampToScreen(screen[0], screen[1], win.getScreenWidth(), win.getScreenHeight());
+		GLFW.glfwSetCursorPos(win.handle(), clamped[0], clamped[1]);
+	}
+
+	/**
+	 * 共享窗口 G 自由光标每帧逻辑（与本地 G 对齐）：真实系统光标可见可离开
+	 * 窗口，落在绑定共享窗口上时按相机射线换算图像坐标并转发 motion。
+	 */
+	private void updateSharedDesktopPointer(Camera camera, long frame) {
+		sharedDesktopCursorActive = true;
+		SharedWindowDisplay display = sharedKeyboardCapture;
+		if(display == null || !display.isValid() || !canControlShared(display)) {
+			if(sharedKeyboardCapture != null) {
+				disableKeyboardCapture();
+			}
+			sharedDesktopPointerOverWindow = false;
+			syncNativeCursorMode();
+			return;
+		}
+		long handle = display.getWindowHandle();
+		if(handle != sharedDesktopBoundHandle) {
+			sharedDesktopBoundHandle = handle;
+			sharedDesktopPointerOverWindow = false;
+			lastSharedDesktopMotionFrame = Long.MIN_VALUE;
+			lastSharedDesktopMotionMs = 0;
+			lastSharedDesktopMotionX = Double.NaN;
+			lastSharedDesktopMotionY = Double.NaN;
+			DesktopCursorMemory mem = sharedCursorMemory.computeIfAbsent(handle, h -> new DesktopCursorMemory(0.5, 0.5));
+			warpCursorToSharedDisplayMemory(display, mem);
+			syncNativeCursorMode();
+		}
+		Window win = Minecraft.getInstance().getWindow();
+		double[] cx = new double[1];
+		double[] cy = new double[1];
+		GLFW.glfwGetCursorPos(win.handle(), cx, cy);
+		Vec3 dir = WindowCursorMath.rayDirection(
+			new Vec3(camera.forwardVector()), new Vec3(camera.upVector()), new Vec3(camera.leftVector()),
+			cx[0], cy[0], win.getScreenWidth(), win.getScreenHeight(), camera.getFov());
+		SharedWindowDisplay.SharedHit hit = display.intersect(camera.position(), dir);
+		int dw = display.getWidth();
+		int dh = display.getHeight();
+		boolean over = hit != null && hit.dist() >= 0 && hit.x() >= 0 && hit.y() >= 0
+			&& (dw <= 0 || hit.x() <= dw) && (dh <= 0 || hit.y() <= dh);
+		sharedDesktopPointerOverWindow = over;
+		if(over) {
+			sharedDesktopX = hit.x();
+			sharedDesktopY = hit.y();
+			double u = Math.max(0.0, Math.min(1.0, hit.x() / Math.max(1.0, dw)));
+			double v = Math.max(0.0, Math.min(1.0, hit.y() / Math.max(1.0, dh)));
+			sharedCursorMemory.put(handle, new DesktopCursorMemory(u, v));
+			long now = System.currentTimeMillis();
+			boolean changed = Math.abs(hit.x() - lastSharedDesktopMotionX) > 0.01
+				|| Math.abs(hit.y() - lastSharedDesktopMotionY) > 0.01;
+			if(changed || hoverRepeatSendNeeded(frame, lastSharedDesktopMotionFrame, true,
+					now, lastSharedDesktopMotionMs, HOVER_HEARTBEAT_MS)) {
+				SharedWindowClientHandler.sendInteraction(handle,
+					SharedWindowInteractionPayload.InteractionType.MOUSE_MOVE, hit.x(), hit.y(), 0, 0);
+				lastSharedDesktopMotionFrame = frame;
+				lastSharedDesktopMotionMs = now;
+				lastSharedDesktopMotionX = hit.x();
+				lastSharedDesktopMotionY = hit.y();
+			}
+		}
+		cursorShape = CursorShape.HIDE;
+		syncNativeCursorMode();
+	}
+
+	private @Nullable SharedWindowDisplay pickSharedDisplayAtScreenCursor(Camera camera) {
+		Minecraft mc = Minecraft.getInstance();
+		if(mc == null || mc.getWindow() == null || camera == null) return null;
+		Window win = mc.getWindow();
+		double[] cx = new double[1];
+		double[] cy = new double[1];
+		GLFW.glfwGetCursorPos(win.handle(), cx, cy);
+		Vec3 dir = WindowCursorMath.rayDirection(
+			new Vec3(camera.forwardVector()), new Vec3(camera.upVector()), new Vec3(camera.leftVector()),
+			cx[0], cy[0], win.getScreenWidth(), win.getScreenHeight(), camera.getFov());
+		SharedWindowDisplay best = null;
+		double bestDist = Double.POSITIVE_INFINITY;
+		for(SharedWindowDisplay d : sharedDisplays) {
+			if(d == null || !d.isValid() || !canControlShared(d)) continue;
+			SharedWindowDisplay.SharedHit hit = d.intersect(camera.position(), dir);
+			if(hit == null || hit.dist() < 0) continue;
+			if(hit.dist() < bestDist) {
+				bestDist = hit.dist();
+				best = d;
+			}
+		}
+		return best;
+	}
+
+	/**
+	 * G 模式下点击其它共享窗口：切换远端控制对象（与本地 G 点击换窗体验对齐：
+	 * 先释放旧窗仍按住的键/按钮，再把新窗口设为绑定；房间内窗口位置由房主决定不改）。
+	 */
+	private void switchSharedControlTo(@Nullable SharedWindowDisplay next) {
+		if(next == null || !canControlShared(next)) return;
+		if(sharedKeyboardCapture != null && sharedKeyboardCapture.getWindowHandle() == next.getWindowHandle()) return;
+		long oldHandle = sharedKeyboardCapture != null ? sharedKeyboardCapture.getWindowHandle() : -1;
+		double oldX = sharedPointerCapture != null ? sharedPointerCapture.x : sharedDesktopX;
+		double oldY = sharedPointerCapture != null ? sharedPointerCapture.y : sharedDesktopY;
+		releaseAllForwardedKeys(oldHandle);
+		releaseAllSharedPointerButtons();
+		releaseAllSharedDesktopButtons();
+		if(oldHandle > 0) sendSharedControlEnd(oldHandle, oldX, oldY);
+		sharedKeyboardCapture = next;
+		long handle = next.getWindowHandle();
+		sharedDesktopBoundHandle = 0;
+		sharedDesktopPointerOverWindow = false;
+		lastSharedDesktopMotionFrame = Long.MIN_VALUE;
+		lastSharedDesktopMotionX = Double.NaN;
+		lastSharedDesktopMotionY = Double.NaN;
+		double startX, startY;
+		if(keyboardCaptureMode == KeyboardCaptureMode.HARD_CAPTURE) {
+			DesktopCursorMemory mem = sharedCursorMemory.computeIfAbsent(handle, h -> new DesktopCursorMemory(0.5, 0.5));
+			startX = mem.u() * Math.max(1, next.getWidth());
+			startY = mem.v() * Math.max(1, next.getHeight());
+			sharedPointerCapture = new SharedPointerCapture(handle, next, startX, startY);
+			sharedDesktopCursorActive = false;
+		}
+		else {
+			sharedPointerCapture = null;
+			sharedDesktopCursorActive = true;
+			DesktopCursorMemory mem = sharedCursorMemory.computeIfAbsent(handle, h -> new DesktopCursorMemory(0.5, 0.5));
+			sharedDesktopPressedButtons.clear();
+			startX = mem.u() * Math.max(1, next.getWidth());
+			startY = mem.v() * Math.max(1, next.getHeight());
+		}
+		hoveredSharedDisplay = null;
+		lastSharedMouseHandle = -1;
+		sendSharedControlStart(next, startX, startY, keyboardCaptureMode == KeyboardCaptureMode.HARD_CAPTURE);
+		syncNativeCursorMode();
+		WaylandCraftCommon.LOGGER.info("[remote] 切换远程控制窗口 -> 0x{} ({})",
+			Long.toHexString(handle), next.getWindowTitle());
+	}
+
+	private void releaseAllSharedPointerButtons() {
+		SharedPointerCapture cap = sharedPointerCapture;
+		if(cap == null || cap.pressedButtons.isEmpty()) return;
+		for(int b : new ArrayList<>(cap.pressedButtons)) {
+			SharedWindowClientHandler.sendInteraction(cap.windowHandle,
+				SharedWindowInteractionPayload.InteractionType.MOUSE_RELEASE,
+				cap.x, cap.y, glfwButtonToX11(b), 0);
+		}
+		cap.pressedButtons.clear();
+	}
+
+	private void releaseAllSharedDesktopButtons() {
+		if(sharedDesktopPressedButtons.isEmpty()) return;
+		if(sharedKeyboardCapture != null) {
+			long handle = sharedKeyboardCapture.getWindowHandle();
+			for(int b : new ArrayList<>(sharedDesktopPressedButtons)) {
+				SharedWindowClientHandler.sendInteraction(handle,
+					SharedWindowInteractionPayload.InteractionType.MOUSE_RELEASE,
+					sharedDesktopX, sharedDesktopY, glfwButtonToX11(b), 0);
+			}
+		}
+		sharedDesktopPressedButtons.clear();
+	}
+
+	private void releaseHoverSharedButtons() {
+		if(!sharedHoverPressedButtons.isEmpty() && sharedHoverButtonHandle >= 0) {
+			for(int b : new ArrayList<>(sharedHoverPressedButtons)) {
+				SharedWindowClientHandler.sendInteraction(sharedHoverButtonHandle,
+					SharedWindowInteractionPayload.InteractionType.MOUSE_RELEASE,
+					sharedHoverButtonX, sharedHoverButtonY, glfwButtonToX11(b), 0);
+			}
+		}
+		sharedHoverPressedButtons.clear();
+		sharedHoverButtonHandle = -1;
+	}
+
+	/** 共享窗口权限更新（allow/revoke）：失去 INTERACT 立即退出远程控制并释放按住输入。 */
+	public void onSharedWindowPermissionChanged(long handle, dev.evvie.waylandcraft.shared.WindowPermission permission) {
+		boolean canInteract = allowsSharedInteraction(permission);
+		if(sharedKeyboardCapture != null && sharedKeyboardCapture.getWindowHandle() == handle && !canInteract) {
+			disableKeyboardCapture();
+		}
+		if(sharedHoverButtonHandle == handle && !canInteract) {
+			releaseHoverSharedButtons();
+		}
+		if(hoveredSharedDisplay != null && hoveredSharedDisplay.getWindowHandle() == handle) {
+			hoveredSharedDisplay.setPermission(permission);
+		}
+	}
+
+	/** 共享窗口被拆除/列表移除：若正被控制则退出控制并清状态。 */
+	public void onSharedWindowRemoved(long handle) {
+		if(sharedKeyboardCapture != null && sharedKeyboardCapture.getWindowHandle() == handle) {
+			disableKeyboardCapture();
+		}
+		if(hoveredSharedDisplay != null && hoveredSharedDisplay.getWindowHandle() == handle) {
+			hoveredSharedDisplay = null;
+		}
+		sharedCursorMemory.remove(handle);
+		if(sharedHoverButtonHandle == handle) {
+			sharedHoverPressedButtons.clear();
+			sharedHoverButtonHandle = -1;
+		}
+	}
+
+	/** 共享窗口列表刷新后重新对齐绑定/命中对象到新 SharedWindowDisplay 实例。 */
+	public void onSharedDisplaysRebuilt() {
+		if(sharedKeyboardCapture != null) {
+			long h = sharedKeyboardCapture.getWindowHandle();
+			SharedWindowDisplay fresh = null;
+			for(SharedWindowDisplay d : sharedDisplays) {
+				if(d != null && d.getWindowHandle() == h) { fresh = d; break; }
+			}
+			if(fresh == null || !canControlShared(fresh)) {
+				disableKeyboardCapture();
+			}
+			else {
+				sharedKeyboardCapture = fresh;
+				if(sharedPointerCapture != null && sharedPointerCapture.windowHandle == h) {
+					sharedPointerCapture.display = fresh;
+				}
+			}
+		}
+		if(hoveredSharedDisplay != null) {
+			long h = hoveredSharedDisplay.getWindowHandle();
+			SharedWindowDisplay fresh = null;
+			for(SharedWindowDisplay d : sharedDisplays) {
+				if(d != null && d.getWindowHandle() == h) { fresh = d; break; }
+			}
+			hoveredSharedDisplay = fresh;
+		}
+	}
+
 	/** 按当前状态施加真实 OS 光标模式/形状；离开绑定/总览时把控制权还给 Minecraft。 */
 	private void syncNativeCursorMode() {
 		Minecraft mc = Minecraft.getInstance();
@@ -2811,11 +3194,16 @@ public class WaylandCraft implements ClientModInitializer {
 		boolean hidden = localDesktopCursorActive && desktopPointerOverWindow
 				&& DesktopCursorPolicy.cursorHidden(shape, hideCursorSetting);
 		boolean relative = localDesktopCursorActive && pointerCapture != null && pointerCapture.relativeLocked;
-		// J 模式整体为隐藏限定鼠标（DISABLED 相对模式），即使应用未申请指针锁
-		boolean confinedOrLocked = relative || (localDesktopCursorActive && isLocalJMode());
+		boolean sharedBound = sharedKeyboardCapture != null && keyboardCaptureMode != KeyboardCaptureMode.NONE;
+		// J 模式整体为隐藏限定鼠标（DISABLED 相对模式），即使应用未申请指针锁；
+		// 共享 J 同理（v1.6.20 远端控制与本地 1:1）。共享 G 为自由可见系统光标。
+		boolean confinedOrLocked = relative
+				|| (localDesktopCursorActive && isLocalJMode())
+				|| (sharedBound && keyboardCaptureMode == KeyboardCaptureMode.HARD_CAPTURE);
+		boolean desktopOwned = localDesktopCursorActive || sharedDesktopCursorActive || sharedBound;
 		boolean grabbed = mc.mouseHandler != null && mc.mouseHandler.isMouseGrabbed();
 		DesktopCursorPolicy.GlfwCursorMode desired = DesktopCursorPolicy.desiredMode(
-				overviewOpen, localDesktopCursorActive, confinedOrLocked, hidden, mc.screen != null, grabbed);
+				overviewOpen, desktopOwned, confinedOrLocked, hidden, mc.screen != null, grabbed);
 		applyGlfwCursorMode(mc, desired, shape);
 	}
 
@@ -2841,7 +3229,8 @@ public class WaylandCraft implements ClientModInitializer {
 				}
 			}
 		}
-		boolean ours = overviewOpen || (localDesktopCursorActive && mc.screen == null && mc.level != null);
+		boolean ours = overviewOpen || ((localDesktopCursorActive || sharedDesktopCursorActive)
+				&& mc.screen == null && mc.level != null);
 		if(ours && target == GLFW.GLFW_CURSOR_NORMAL) {
 			DesktopCursorPolicy.PointerKind kind = overviewOpen
 					? DesktopCursorPolicy.PointerKind.ARROW
@@ -3152,11 +3541,25 @@ public class WaylandCraft implements ClientModInitializer {
 		
 		// 共享窗口"游戏模式"：指针已锁定到绑定窗口，跳过 hover 检测（视角不转、鼠标全进窗口）
 		if(sharedPointerCapture != null) {
-			if(sharedPointerCapture.display == null || !sharedPointerCapture.display.isValid()) {
+			if(sharedPointerCapture.display == null || !sharedPointerCapture.display.isValid()
+					|| !canControlShared(sharedPointerCapture.display)) {
 				disableKeyboardCapture();
 				return;
 			}
+			this.hoveredDisplay = null;
+			this.hoveredSharedDisplay = null;
+			this.overridePickBlock = false;
 			this.cursorShape = CursorShape.HIDE;
+			return;
+		}
+		
+		// v1.6.20 共享窗口 G 模式：真实系统光标自由可见，命中绑定共享窗口时转发 motion
+		if(isSharedDesktopPointerMode()) {
+			this.hoveredDisplay = null;
+			this.hoveredSharedDisplay = null;
+			this.overridePickBlock = false;
+			this.cursorShape = CursorShape.HIDE;
+			updateSharedDesktopPointer(camera, frame);
 			return;
 		}
 		
@@ -3308,22 +3711,25 @@ public class WaylandCraft implements ClientModInitializer {
 		/* All of the following code will only be executed when there aren't any active pointer grabs */
 		
 		if(hoveredSharedDisplay != null) {
-			// 共享窗口 hover：拦截拾取，鼠标移动转发（节流，避免每帧发包）
+			// 共享窗口 hover：拦截拾取，鼠标移动转发（节流，避免每帧发包）；
+			// v1.6.20：仅有观看权限时不发任何交互包（本地权限门）。
 			this.overridePickBlock = true;
 			if(bridge != null) this.cursorShape = controlCursor();
 			
-			long now = System.currentTimeMillis();
-			long handle = hoveredSharedDisplay.getWindowHandle();
-			if(handle != lastSharedMouseHandle
-					|| Math.abs(hoveredSharedX - lastSharedMouseX) > 0.5
-					|| Math.abs(hoveredSharedY - lastSharedMouseY) > 0.5) {
-				if(now - lastSharedMouseSend >= 30) {
-					lastSharedMouseSend = now;
-					lastSharedMouseHandle = handle;
-					lastSharedMouseX = hoveredSharedX;
-					lastSharedMouseY = hoveredSharedY;
-					SharedWindowClientHandler.sendInteraction(handle, SharedWindowInteractionPayload.InteractionType.MOUSE_MOVE,
-							hoveredSharedX, hoveredSharedY, 0, 0);
+			if(canControlShared(hoveredSharedDisplay)) {
+				long now = System.currentTimeMillis();
+				long handle = hoveredSharedDisplay.getWindowHandle();
+				if(handle != lastSharedMouseHandle
+						|| Math.abs(hoveredSharedX - lastSharedMouseX) > 0.5
+						|| Math.abs(hoveredSharedY - lastSharedMouseY) > 0.5) {
+					if(now - lastSharedMouseSend >= 30) {
+						lastSharedMouseSend = now;
+						lastSharedMouseHandle = handle;
+						lastSharedMouseX = hoveredSharedX;
+						lastSharedMouseY = hoveredSharedY;
+						SharedWindowClientHandler.sendInteraction(handle, SharedWindowInteractionPayload.InteractionType.MOUSE_MOVE,
+								hoveredSharedX, hoveredSharedY, 0, 0);
+					}
 				}
 			}
 			return;
@@ -3419,6 +3825,10 @@ public class WaylandCraft implements ClientModInitializer {
 		if(desktopBound) {
 			updateLocalDesktopPointer(Minecraft.getInstance().gameRenderer.getMainCamera(), pointerFrameSeq);
 		}
+		// 共享 G 自由光标同样在点击前刷新命中（共享窗口射线）。
+		if(isSharedDesktopPointerMode()) {
+			updateSharedDesktopPointer(Minecraft.getInstance().gameRenderer.getMainCamera(), pointerFrameSeq);
+		}
 
 		// IME 候选窗 overlay 优先拦截（Phase 3）：仅在 overlay 显示期间且点在
 		// 其区域内才消费——事件经 imePopupClick 回传嵌套 fcitx5 的 popup
@@ -3495,6 +3905,10 @@ public class WaylandCraft implements ClientModInitializer {
 		
 		// 共享窗口"游戏模式"：点击/释放发往绑定窗口的虚拟光标位置（不再依赖 hover）
 		if(sharedPointerCapture != null) {
+			if(sharedPointerCapture.display == null || !canControlShared(sharedPointerCapture.display)) {
+				disableKeyboardCapture();
+				return true;
+			}
 			long handle = sharedPointerCapture.windowHandle;
 			if(action == 1) {
 				if(!sharedPointerCapture.pressedButtons.contains(button)) {
@@ -3509,6 +3923,44 @@ public class WaylandCraft implements ClientModInitializer {
 			}
 			return true;
 		}
+
+		// v1.6.20 共享窗口 G 模式：真实系统光标自由可见；点击绑定窗注入到光标位，
+		// 点击其它共享窗口切换控制对象（与本地 G 点击换窗体验对齐）。
+		if(sharedKeyboardCapture != null && keyboardCaptureMode == KeyboardCaptureMode.CAPTURE) {
+			SharedWindowDisplay bound = sharedKeyboardCapture;
+			if(bound == null || !canControlShared(bound)) {
+				disableKeyboardCapture();
+				return true;
+			}
+			long handle = bound.getWindowHandle();
+			if(action == GLFW.GLFW_PRESS && button == GLFW.GLFW_MOUSE_BUTTON_LEFT) {
+				SharedWindowDisplay other = pickSharedDisplayAtScreenCursor(
+					Minecraft.getInstance().gameRenderer.getMainCamera());
+				if(other != null && other != bound && canControlShared(other)) {
+					switchSharedControlTo(other);
+					return true;
+				}
+			}
+			if(action == GLFW.GLFW_RELEASE && sharedDesktopPressedButtons.contains(button)) {
+				SharedWindowClientHandler.sendInteraction(handle, SharedWindowInteractionPayload.InteractionType.MOUSE_RELEASE,
+						sharedDesktopX, sharedDesktopY, glfwButtonToX11(button), 0);
+				sharedDesktopPressedButtons.remove(button);
+				return true;
+			}
+			if(!sharedDesktopPointerOverWindow) return true;
+			if(action == GLFW.GLFW_PRESS) {
+				if(!sharedDesktopPressedButtons.contains(button)) {
+					SharedWindowClientHandler.sendInteraction(handle, SharedWindowInteractionPayload.InteractionType.MOUSE_CLICK,
+							sharedDesktopX, sharedDesktopY, glfwButtonToX11(button), 0);
+					sharedDesktopPressedButtons.add(button);
+				}
+			} else if(action == GLFW.GLFW_RELEASE && sharedDesktopPressedButtons.contains(button)) {
+				SharedWindowClientHandler.sendInteraction(handle, SharedWindowInteractionPayload.InteractionType.MOUSE_RELEASE,
+						sharedDesktopX, sharedDesktopY, glfwButtonToX11(button), 0);
+				sharedDesktopPressedButtons.remove(button);
+			}
+			return true;
+		}
 		
 		if(action == 0 && pointerGrabs.isGrabActive(button)) {
 			pointerGrabs.release(button);
@@ -3517,17 +3969,41 @@ public class WaylandCraft implements ClientModInitializer {
 		
 		if(pointerGrabs.isExclusiveGrabActive()) return true;
 
+		// hover 离开后补发仍按住的共享按钮 release（防止远端窗口卡住鼠标键）
+		if(action == GLFW.GLFW_RELEASE && sharedHoverButtonHandle >= 0
+				&& sharedHoverPressedButtons.remove(button)) {
+			SharedWindowClientHandler.sendInteraction(sharedHoverButtonHandle,
+					SharedWindowInteractionPayload.InteractionType.MOUSE_RELEASE,
+					sharedHoverButtonX, sharedHoverButtonY, glfwButtonToX11(button), 0);
+			if(sharedHoverPressedButtons.isEmpty()) sharedHoverButtonHandle = -1;
+			return true;
+		}
+
 		// 共享窗口点击：转发到发送端注入真实窗口（X11 XTest；wayland 注入待接入）。
 		// 手机端 viewer-only（bridge==null）本地窗口不可交互，共享窗口是唯一交互对象。
 		if(hoveredSharedDisplay != null && canStartInteracting()) {
+			if(!canControlShared(hoveredSharedDisplay)) {
+				if(action == GLFW.GLFW_PRESS) notifyNoSharedControl(hoveredSharedDisplay);
+				return true;
+			}
 			long handle = hoveredSharedDisplay.getWindowHandle();
 			if(action == 1) {
+				if(sharedHoverButtonHandle >= 0 && sharedHoverButtonHandle != handle) {
+					releaseHoverSharedButtons();
+				}
+				sharedHoverButtonHandle = handle;
+				sharedHoverButtonX = hoveredSharedX;
+				sharedHoverButtonY = hoveredSharedY;
+				sharedHoverPressedButtons.add(button);
 				SharedWindowClientHandler.sendInteraction(handle, SharedWindowInteractionPayload.InteractionType.MOUSE_CLICK,
 						hoveredSharedX, hoveredSharedY, glfwButtonToX11(button), 0);
 			}
 			else if(action == 0) {
-				SharedWindowClientHandler.sendInteraction(handle, SharedWindowInteractionPayload.InteractionType.MOUSE_RELEASE,
-						hoveredSharedX, hoveredSharedY, glfwButtonToX11(button), 0);
+				if(sharedHoverButtonHandle == handle && sharedHoverPressedButtons.remove(button)) {
+					SharedWindowClientHandler.sendInteraction(handle, SharedWindowInteractionPayload.InteractionType.MOUSE_RELEASE,
+							sharedHoverButtonX, sharedHoverButtonY, glfwButtonToX11(button), 0);
+					if(sharedHoverPressedButtons.isEmpty()) sharedHoverButtonHandle = -1;
+				}
 			}
 			return true;
 		}
@@ -3641,23 +4117,43 @@ public class WaylandCraft implements ClientModInitializer {
 			return true;
 		}
 
-		// 共享窗口"游戏模式"：鼠标移动 → 绑定窗口内虚拟光标移动（视角不再转动）
+		// 共享窗口"游戏模式"（J）：归一化虚拟光标 + 钳制在窗口内（与本地 J 1:1）
 		if(sharedPointerCapture != null) {
 			SharedWindowDisplay d = sharedPointerCapture.display;
-			if(d == null || !d.isValid()) {
+			if(d == null || !d.isValid() || !canControlShared(d)) {
 				disableKeyboardCapture();
 				return true;
 			}
+			long handle = sharedPointerCapture.windowHandle;
 			double w = d.getWidth() > 0 ? d.getWidth() : 1;
 			double h = d.getHeight() > 0 ? d.getHeight() : 1;
-			double nx = Math.max(0, Math.min(w, sharedPointerCapture.x + dx));
-			double ny = Math.max(0, Math.min(h, sharedPointerCapture.y + dy));
-			if(nx != sharedPointerCapture.x || ny != sharedPointerCapture.y) {
-				sharedPointerCapture.x = nx;
-				sharedPointerCapture.y = ny;
-				SharedWindowClientHandler.sendInteraction(sharedPointerCapture.windowHandle,
-						SharedWindowInteractionPayload.InteractionType.MOUSE_MOVE, nx, ny, 0, 0);
+			DesktopCursorMemory mem = sharedCursorMemory.get(handle);
+			if(mem == null) {
+				mem = new DesktopCursorMemory(
+					Math.max(0.0, Math.min(1.0, sharedPointerCapture.x / w)),
+					Math.max(0.0, Math.min(1.0, sharedPointerCapture.y / h)));
 			}
+			double nu = clampSharedCursorNormalized(mem.u() + dx / w);
+			double nv = clampSharedCursorNormalized(mem.v() + dy / h);
+			if(nu != mem.u() || nv != mem.v()) {
+				sharedCursorMemory.put(handle, new DesktopCursorMemory(nu, nv));
+				sharedPointerCapture.x = nu * w;
+				sharedPointerCapture.y = nv * h;
+				SharedWindowClientHandler.sendInteraction(handle,
+						SharedWindowInteractionPayload.InteractionType.MOUSE_MOVE,
+						sharedPointerCapture.x, sharedPointerCapture.y, 0, 0);
+			}
+			if(dx != 0.0 || dy != 0.0) {
+				// 远端应用若持有指针锁，owner 消费此相对位移（游戏视角/相对鼠标）；
+				// 普通桌面应用忽略它，仍走上面的绝对虚拟光标。
+				SharedWindowClientHandler.sendInteraction(handle,
+						SharedWindowInteractionPayload.InteractionType.RELATIVE_MOVE, dx, dy, 0, 0);
+			}
+			return true;
+		}
+
+		// 共享 G（自由真实光标）：位置由真实光标轮询更新，视角冻结不收相对位移
+		if(sharedKeyboardCapture != null) {
 			return true;
 		}
 		
@@ -3695,6 +4191,9 @@ public class WaylandCraft implements ClientModInitializer {
 		boolean desktopBound = isLocalDesktopPointerMode();
 		if(desktopBound) {
 			updateLocalDesktopPointer(Minecraft.getInstance().gameRenderer.getMainCamera(), pointerFrameSeq);
+		}
+		if(isSharedDesktopPointerMode()) {
+			updateSharedDesktopPointer(Minecraft.getInstance().gameRenderer.getMainCamera(), pointerFrameSeq);
 		}
 
 		// IME 候选窗 overlay 优先拦截（Phase 3，与 onButtonPress 同规则：
@@ -3756,15 +4255,35 @@ public class WaylandCraft implements ClientModInitializer {
 
 		// 共享窗口"游戏模式"：滚轮发往绑定窗口（即使不 hover）
 		if(sharedPointerCapture != null) {
+			if(sharedPointerCapture.display == null || !canControlShared(sharedPointerCapture.display)) {
+				disableKeyboardCapture();
+				return true;
+			}
 			int data = ((int) Math.round(scrollX * 100) & 0xFFFF) | (((int) Math.round(scrollY * 100) & 0xFFFF) << 16);
 			SharedWindowClientHandler.sendInteraction(sharedPointerCapture.windowHandle,
 					SharedWindowInteractionPayload.InteractionType.SCROLL,
 					sharedPointerCapture.x, sharedPointerCapture.y, data, 0);
 			return true;
 		}
+
+		// v1.6.20 共享 G 自由光标：光标在绑定窗口上时滚轮发往该窗口（与本地捕获一致）
+		if(sharedKeyboardCapture != null && keyboardCaptureMode == KeyboardCaptureMode.CAPTURE) {
+			if(!canControlShared(sharedKeyboardCapture)) {
+				disableKeyboardCapture();
+				return true;
+			}
+			if(sharedDesktopPointerOverWindow) {
+				int data = ((int) Math.round(scrollX * 100) & 0xFFFF) | (((int) Math.round(scrollY * 100) & 0xFFFF) << 16);
+				SharedWindowClientHandler.sendInteraction(sharedKeyboardCapture.getWindowHandle(),
+						SharedWindowInteractionPayload.InteractionType.SCROLL,
+						sharedDesktopX, sharedDesktopY, data, 0);
+			}
+			return true;
+		}
 		
 		// 共享窗口滚轮：转发到发送端（无修饰键时滚动内容；修饰键组合暂不支持共享窗口变换）
 		if(hoveredSharedDisplay != null) {
+			if(!canControlShared(hoveredSharedDisplay)) return true;
 			boolean ctrl = InputConstants.isKeyDown(Minecraft.getInstance().getWindow(), GLFW.GLFW_KEY_LEFT_CONTROL);
 			boolean alt = InputConstants.isKeyDown(Minecraft.getInstance().getWindow(), GLFW.GLFW_KEY_LEFT_ALT);
 			if(!ctrl && !alt) {
@@ -3934,6 +4453,22 @@ public class WaylandCraft implements ClientModInitializer {
 			escExit.onKey(action, false, true, escNowMs);
 		}
 
+		// 共享窗口 G 绑定配对 release 优先消费（必须早于下面 G 分支：权限拒绝等
+		// 未进入捕获时 release 仍会到达这里，否则 flag 不清会吞掉后续所有按键）。
+		if(gSharedBindPressHeld) {
+			if(action == GLFW.GLFW_RELEASE) gSharedBindPressHeld = false;
+			return true;
+		}
+		// 共享窗口 G 绑定：NONE + hover 共享窗口时进入 G 自由光标远程控制
+		// （本地窗口 hover 时 onKeyPress 不拦截 G，由 KeyMapping 走同样入口）。
+		if(key == GLFW.GLFW_KEY_G && action == GLFW.GLFW_PRESS
+				&& keyboardCaptureMode == KeyboardCaptureMode.NONE
+				&& hoveredSharedDisplay != null) {
+			enableKeyboardCapture(false);
+			gSharedBindPressHeld = true;
+			return true;
+		}
+
 		// J 键：仅未绑定时作为进入 J 隐藏限定鼠标游戏模式的按键；绑定后 J（以及 G）
 		// 都是绑定窗口的普通按键（不再用作取消绑定；统一由 ESC 退出：J 1 次 / G 3 次）。
 		if(key == GLFW.GLFW_KEY_J) {
@@ -3957,9 +4492,9 @@ public class WaylandCraft implements ClientModInitializer {
 			// CAPTURE / HARD_CAPTURE：J 作为普通键转发给绑定窗口
 		}
 
-		// J 隐藏限定模式：单次 ESC 立即退出绑定（不转发给应用/游戏）
+		// J 隐藏限定模式（本地与共享窗口 v1.6.20 一致）：单次 ESC 立即退出绑定（不转发）
 		if(key == GLFW.GLFW_KEY_ESCAPE && action == GLFW.GLFW_PRESS
-				&& keyboardCaptureMode == KeyboardCaptureMode.HARD_CAPTURE && sharedKeyboardCapture == null) {
+				&& keyboardCaptureMode == KeyboardCaptureMode.HARD_CAPTURE) {
 			disableKeyboardCapture();
 			return true;
 		}
@@ -4029,8 +4564,13 @@ public class WaylandCraft implements ClientModInitializer {
 		}
 
 		if(keyboardCaptureMode == KeyboardCaptureMode.NONE) {
-			// 未捕获：hover 共享窗口时按键直接转发（对准窗口即操作窗口，无需先绑定）
+			// 未捕获：hover 共享窗口时按键直接转发（对准窗口即操作窗口，无需先绑定）；
+			// 仅观看权限不发包并在按下时提示（本地权限门）。
 			if(hoveredSharedDisplay != null) {
+				if(!canControlShared(hoveredSharedDisplay)) {
+					if(action == GLFW.GLFW_PRESS) notifyNoSharedControl(hoveredSharedDisplay);
+					return true;
+				}
 				forwardSharedKey(hoveredSharedDisplay.getWindowHandle(), key, action, modifiers);
 				return true;
 			}
@@ -4043,6 +4583,10 @@ public class WaylandCraft implements ClientModInitializer {
 
 		// 共享键盘捕获：按键走网络转发到发送端注入真实窗口
 		if(sharedKeyboardCapture != null) {
+			if(!canControlShared(sharedKeyboardCapture)) {
+				disableKeyboardCapture();
+				return true;
+			}
 			forwardSharedKey(sharedKeyboardCapture.getWindowHandle(), key, action, modifiers);
 			return true;
 		}
@@ -4080,6 +4624,10 @@ public class WaylandCraft implements ClientModInitializer {
 	 */
 	private void forwardKeyInCapture(int key, int scancode, int action, int modifiers) {
 		if(sharedKeyboardCapture != null) {
+			if(!canControlShared(sharedKeyboardCapture)) {
+				disableKeyboardCapture();
+				return;
+			}
 			forwardSharedKey(sharedKeyboardCapture.getWindowHandle(), key, action, modifiers);
 			return;
 		}
@@ -4233,7 +4781,7 @@ public class WaylandCraft implements ClientModInitializer {
 		if(key >= GLFW.GLFW_KEY_0 && key <= GLFW.GLFW_KEY_9) {
 			return key; // '0'-'9' (0x30-0x39) 与 X11 数字 keysym 一致
 		}
-		if(key >= GLFW.GLFW_KEY_F1 && key <= GLFW.GLFW_KEY_F12) {
+		if(key >= GLFW.GLFW_KEY_F1 && key <= GLFW.GLFW_KEY_F25) {
 			return 0xFFBE + (key - GLFW.GLFW_KEY_F1); // XK_F1 = 0xFFBE
 		}
 		if(key >= GLFW.GLFW_KEY_KP_0 && key <= GLFW.GLFW_KEY_KP_9) {
@@ -4250,10 +4798,15 @@ public class WaylandCraft implements ClientModInitializer {
 			case GLFW.GLFW_KEY_LEFT_CONTROL -> 0xFFE3; // XK_Control_L
 			case GLFW.GLFW_KEY_RIGHT_CONTROL -> 0xFFE4; // XK_Control_R
 			case GLFW.GLFW_KEY_LEFT_ALT -> 0xFFE9;    // XK_Alt_L
-			case GLFW.GLFW_KEY_RIGHT_ALT -> 0xFFEA;   // XK_Alt_R
+			case GLFW.GLFW_KEY_RIGHT_ALT -> 0xFE03;   // ISO_Level3_Shift (AltGr)
 			case GLFW.GLFW_KEY_LEFT_SUPER -> 0xFFEB;  // XK_Super_L
 			case GLFW.GLFW_KEY_RIGHT_SUPER -> 0xFFEC; // XK_Super_R
 			case GLFW.GLFW_KEY_CAPS_LOCK -> 0xFFE5;   // XK_Caps_Lock
+			case GLFW.GLFW_KEY_PRINT_SCREEN -> 0xFF61; // XK_Print
+			case GLFW.GLFW_KEY_PAUSE -> 0xFF13;        // XK_Pause
+			case GLFW.GLFW_KEY_SCROLL_LOCK -> 0xFF14;  // XK_Scroll_Lock
+			case GLFW.GLFW_KEY_MENU -> 0xFF67;         // XK_Menu
+			case GLFW.GLFW_KEY_KP_DECIMAL -> 0xFFAE;   // XK_KP_Decimal
 			case GLFW.GLFW_KEY_UP -> 0xFF52;          // XK_Up
 			case GLFW.GLFW_KEY_DOWN -> 0xFF54;        // XK_Down
 			case GLFW.GLFW_KEY_LEFT -> 0xFF51;        // XK_Left
@@ -4284,14 +4837,17 @@ public class WaylandCraft implements ClientModInitializer {
 	}
 	
 	/**
-	 * GLFW 鼠标按钮 → X11 按钮号（XTest 用）：1=左 2=中 3=右
+	 * GLFW 鼠标按钮 → X11 按钮号（XTest / wire 协议用）：1=左 2=中 3=右，
+	 * 侧键 8/9（v1.6.20 修复旧默认 button+1 把侧键 3 映射成滚轮上 4 的 bug）。
 	 */
 	public static int glfwButtonToX11(int button) {
 		return switch(button) {
 			case 0 -> 1;  // 左键
 			case 1 -> 3;  // 右键
 			case 2 -> 2;  // 中键
-			default -> button + 1;
+			case 3 -> 8;  // 后退/侧键
+			case 4 -> 9;  // 前进
+			default -> button + 5;
 		};
 	}
 	
@@ -4422,7 +4978,7 @@ public class WaylandCraft implements ClientModInitializer {
 	public static class SharedPointerCapture {
 		
 		public final long windowHandle;
-		public final SharedWindowDisplay display;
+		public SharedWindowDisplay display;
 		
 		// 窗口内虚拟光标位置（像素，相对窗口左上角，含 xoff/yoff）
 		public double x;

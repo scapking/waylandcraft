@@ -721,6 +721,7 @@ public class WaylandCraftCommand {
 			"§b共享§r  share start/stop/info <窗|all> · share grant/revoke/acl <窗> <玩家> · share default · permission ...",
 			"§b设置§r  settings list [all] · settings set <键> <值> · escpress [2-20] · ime info · status",
 			"§b桌面§r  G 自由鼠标/点击换窗 · J 隐藏锁定 · ESC退出(G 3次/J 1次) · select <窗|none> [核心窗] · Super/Alt+滚轮 总览§r",
+			"§b远控§r  对准共享窗 G/J 远控（房主 /wl share grant <窗> <你> INTERACT）：G 自由鼠标 · J 隐藏锁定 · ESC G3/J1§r",
 			"§8示例§r  /wl autolaunch chrome zcode · /wl layout init · /wl layout cube · /wl resize terminal 800 600",
 			"§8说明§r  <窗> = 0x短句柄 / 4位实例别名 / 应用别名；/wl help all 查看全部命令与示例§r"
 		);
@@ -752,6 +753,7 @@ public class WaylandCraftCommand {
 			" §e/wl target <窗> bind|core§7 · 别名 §e/wl bind <窗>§7/§e/wl core <窗>§7 — 切键盘鼠标绑定/核心窗口§r",
 			" §eG 绑定§7 — 真实光标自由移动可离开窗口；点击其它窗口 → 该窗口与绑定窗换位并成为新绑定/核心；G 键作为普通按键输入窗口；连续 3 次 ESC 退出（G/J 键均不再取消绑定）§r",
 			" §eJ 绑定§7 — 隐藏并锁定鼠标在绑定窗口内（游戏模式）；J 键作为普通按键输入窗口；单次 ESC 立即退出§r",
+			" §e共享窗口远程控制§7 — 对准共享窗口按 G/J（需房主 §e/wl share grant <窗> <你> INTERACT§7；默认仅 VIEW）：G 真实光标可离开窗口、点击其它共享窗口切换控制；J 隐藏锁定在窗口内；键盘/鼠标/滚轮/拖拽/长按/组合键/指针锁游戏与本地同链路；ESC 退出 G 3 次 / J 1 次§r",
 			" §e/wl select [绑定窗|none] [核心窗|none]§7 — 一次指定绑定/核心（两个、一个或 none；select <窗> 同时指定两者；select 清空）§r",
 			" §eSuper/Win + 滚轮§7（或点按 Super / §eAlt+滚轮§7）— GNOME 风格窗口总览：实时内容大卡片+缩略条，左右循环切换，Enter/点击打开，Esc 取消；宿主 GNOME 抢占 Super 时用 Alt+滚轮§r",
 			" §e/wl childlayout [above|left|right|auto]§7 — 兼容设置（新子窗现默认直接替换主窗槽位、旧窗有序后移保持可见）§r",
@@ -763,7 +765,7 @@ public class WaylandCraftCommand {
 			" §e/wl layout list|add <窗>|remove <窗>|core <窗>§7 — 查看/手动指定布局窗口与核心窗口§r",
 			"§b▍共享与权限§r",
 			" §e/wl share start/stop/quality/preset/config/reset/info/resolution/stats <窗|all> [...]§7 — 窗口共享管理§r",
-			" §e/wl share grant <窗> <玩家> [权限] [时长]§7 · §e/wl share revoke <窗> <玩家>§7 · §e/wl share acl [窗]§7 · §e/wl share default ask|allow|deny§r",
+			" §e/wl share grant <窗> <玩家> [VIEW|INTERACT|CONTROL] [时长]§7（默认 VIEW；远程控制需 INTERACT）· §e/wl share revoke <窗> <玩家>§7 · §e/wl share acl [窗]§7 · §e/wl share default ask|allow|deny§r",
 			" §e/wl permission list|default|allow|deny|remove§7 — 共享权限管理（op ≥2）§r",
 			"§b▍坐标与设置§r",
 			" §e/wl pos <窗>§7 · §e/wl move <窗> <x> <y> <z>§7 · §e/wl rotate <窗> <角度>§7 — 查看/移动/旋转窗口（~ 相对坐标）§r",

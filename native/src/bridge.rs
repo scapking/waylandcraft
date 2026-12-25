@@ -781,6 +781,10 @@ bind_java_type! {
             sig = (instance: jlong, scancode: jint, action: jint),
             fn = keyboard_input,
         },
+        static extern fn keyboard_remote_input {
+            sig = (instance: jlong, scancode: jint, action: jint),
+            fn = keyboard_remote_input,
+        },
         static extern fn keyboard_update {
             sig = (instance: jlong, scancode: jint, pressed: jboolean),
             fn = keyboard_update,
@@ -933,7 +937,7 @@ bind_java_type! {
             fn = update_cursor_rect,
         },
         static extern fn audio_capture_status {
-            sig = (instance: jlong) -> JString,
+            sig = (instance: jlong, key: jlong) -> JString,
             name = "audioCaptureStatusNative",
             fn = audio_capture_status,
         },
@@ -1139,15 +1143,15 @@ bind_java_type! {
         },
 
         static extern fn audio_capture_start {
-            sig = (instance: jlong, pid: jint) -> void,
+            sig = (instance: jlong, key: jlong, pid: jint) -> void,
             fn = audio_capture_start,
         },
         static extern fn audio_capture_poll {
-            sig = (instance: jlong) -> byte[],
+            sig = (instance: jlong, key: jlong) -> byte[],
             fn = audio_capture_poll,
         },
         static extern fn audio_capture_stop {
-            sig = (instance: jlong) -> void,
+            sig = (instance: jlong, key: jlong) -> void,
             fn = audio_capture_stop,
         },
 
@@ -2414,6 +2418,25 @@ fn keyboard_input<'local>(
     Ok(())
 }
 
+/// v1.6.20 远程控制：键盘注入专用入口（绕过 owner IME 路由与本地 kb_active
+/// 门；由 seat.keyboard_remote_key 更新 xkb 状态并直接发往当前焦点 surface）。
+fn keyboard_remote_input<'local>(
+    _env: &mut Env<'local>,
+    _class: JClass<'local>,
+    instance: jlong,
+    scancode: jint,
+    action: jint,
+) -> Result<(), BridgeError> {
+    let instance = jptr_to_instance!(instance, "keyboardRemoteInput")?;
+    let action = KeyboardAction::from_i32(action)
+        .ok_or(BridgeError::UnknownKeyboardState(action))?;
+    if scancode <= 0 {
+        return Ok(());
+    }
+    instance.state.seat.keyboard_remote_key(scancode as u32, action);
+    Ok(())
+}
+
 fn keyboard_update<'local>(
     _env: &mut Env<'local>,
     _class: JClass<'local>,
@@ -3050,8 +3073,9 @@ fn audio_capture_status<'local>(
     env: &mut Env<'local>,
     _class: JClass<'local>,
     _instance: jlong,
+    key: jlong,
 ) -> Result<JString<'local>, BridgeError> {
-    let status = crate::audio_capture::get_audio_capture_status();
+    let status = crate::audio_capture::get_audio_capture_status_keyed(key as u64);
     let status: String = status.into();
     env.new_string(status)
         .map_err(|e| BridgeError::JniError(e))
@@ -4110,15 +4134,16 @@ fn audio_capture_start<'local>(
     _env: &mut Env<'local>,
     _class: JClass<'local>,
     _instance: jlong,
+    key: jlong,
     pid: jint,
 ) -> Result<(), BridgeError> {
     // pid==0 = 窗口 PID 解析失败：仍然启动会话（audio_capture.rs 进入
     // mode=waiting——无流无声、绝不录整机，用户裁定 2026-11-30），
-    // 只有负数才是非法入参。
+    // 只有负数才是非法入参。key = 共享窗口 handle（0 保留兼容）。
     if pid < 0 {
         return Err(BridgeError::Null("audio_capture_invalid_pid"));
     }
-    crate::audio_capture::start_audio_capture(pid as u32)
+    crate::audio_capture::start_audio_capture_keyed(key as u64, pid as u32)
         .map_err(|e| {
             eprintln!("[audio] start failed: {}", e);
             BridgeError::AudioCapture(e)
@@ -4130,8 +4155,9 @@ fn audio_capture_poll<'local>(
     env: &mut Env<'local>,
     _class: JClass<'local>,
     _instance: jlong,
+    key: jlong,
 ) -> Result<JPrimitiveArray<'local, i8>, BridgeError> {
-    if let Some(data) = crate::audio_capture::poll_audio_capture() {
+    if let Some(data) = crate::audio_capture::poll_audio_capture_keyed(key as u64) {
         let byte_array = env.byte_array_from_slice(&data)?;
         return Ok(byte_array);
     }
@@ -4143,8 +4169,9 @@ fn audio_capture_stop<'local>(
     _env: &mut Env<'local>,
     _class: JClass<'local>,
     _instance: jlong,
+    key: jlong,
 ) -> Result<(), BridgeError> {
-    crate::audio_capture::stop_audio_capture();
+    crate::audio_capture::stop_audio_capture_keyed(key as u64);
     Ok(())
 }
 

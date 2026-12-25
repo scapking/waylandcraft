@@ -209,6 +209,65 @@ public class X11Interaction {
 	}
 
 	/**
+	 * 读取当前 X 输入焦点窗口（成功返回窗口 id；失败返回 0）。
+	 */
+	private static long currentInputFocus(Pointer display) {
+		if(X11_LIB == null) return 0;
+		try {
+			Pointer[] focusOut = new Pointer[1];
+			com.sun.jna.ptr.IntByReference revertOut = new com.sun.jna.ptr.IntByReference();
+			int status = X11_LIB.XGetInputFocus(display, focusOut, revertOut);
+			if(status == 0 || focusOut[0] == null) return 0;
+			return Pointer.nativeValue(focusOut[0]);
+		} catch(Throwable t) {
+			return 0;
+		}
+	}
+
+	/**
+	 * v1.6.20 远程控制：把按键定向注入目标窗口并在注入后恢复 owner 原来的
+	 * X 输入焦点（不抢焦点、不 raise）。XTest 键事件落在当前 X 焦点窗口，
+	 * 若直接 focus 目标而不恢复，房主本地键盘会被远端绑走。
+	 */
+	public static boolean injectKeyToWindow(String displayName, long xid, long keysym, boolean pressed) {
+		if(X11_LIB == null || XTST_LIB == null || xid == 0 || keysym <= 0) return false;
+		Pointer display = display(displayName);
+		if(display == null) return false;
+		long previousFocus = currentInputFocus(display);
+		try {
+			X11_LIB.XSetInputFocus(display, xid, REVERT_TO_PARENT, CURRENT_TIME);
+			X11_LIB.XSync(display, false);
+			long got = currentInputFocus(display);
+			if(got != xid) {
+				LOGGER.warn("X input focus not on remote-controlled window 0x{} (got 0x{}); key injection skipped",
+					Long.toHexString(xid), Long.toHexString(got));
+				return false;
+			}
+			boolean ok = injectKey(displayName, keysym, pressed);
+			if(previousFocus != 0 && previousFocus != xid) {
+				X11_LIB.XSetInputFocus(display, previousFocus, REVERT_TO_PARENT, CURRENT_TIME);
+				X11_LIB.XSync(display, false);
+			}
+			return ok;
+		} catch(Throwable t) {
+			LOGGER.warn("injectKeyToWindow(0x{}) failed", Long.toHexString(xid), t);
+			// 尽力恢复原焦点
+			if(previousFocus != 0 && previousFocus != xid) {
+				try { X11_LIB.XSetInputFocus(display, previousFocus, REVERT_TO_PARENT, CURRENT_TIME); } catch(Throwable ignored) {}
+			}
+			return false;
+		}
+	}
+
+	/** 纯函数（可单测）：滚动量 → X11 滚轮按键次数（非零至少 1，单次最多 20）。 */
+	static int scrollTicks(double amount) {
+		if(!Double.isFinite(amount) || Math.abs(amount) < 1e-6) return 0;
+		int ticks = (int) Math.round(Math.abs(amount));
+		if(ticks < 1) ticks = 1;
+		return Math.min(ticks, 20);
+	}
+
+	/**
 	 * 注入滚轮事件。
 	 * @param scrollX 水平滚动量（>0 右，<0 左）
 	 * @param scrollY 垂直滚动量（>0 上，<0 下）
@@ -220,9 +279,9 @@ public class X11Interaction {
 		Pointer display = display(displayName);
 		if(display == null) return false;
 		try {
-			// 每 0.5 步一个滚轮滴答，凑整数事件数
-			int verticalTicks = (int) Math.round(Math.abs(scrollY) * 2);
-			int horizontalTicks = (int) Math.round(Math.abs(scrollX) * 2);
+			// GLFW 滚轮一格 = 1.0；按格取整（非零至少 1 格），单包上限 20 防恶意洪泛
+			int verticalTicks = scrollTicks(scrollY);
+			int horizontalTicks = scrollTicks(scrollX);
 			for(int i = 0; i < verticalTicks; i++) {
 				int btn = scrollY > 0 ? BTN_WHEEL_UP : BTN_WHEEL_DOWN;
 				XTST_LIB.XTestFakeButtonEvent(display, btn, 1, 0);

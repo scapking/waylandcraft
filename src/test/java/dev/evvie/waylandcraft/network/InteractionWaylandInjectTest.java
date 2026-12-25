@@ -68,6 +68,9 @@ class InteractionWaylandInjectTest {
 	@Test
 	void repeatTypeParsableAndLegacyIdsStable() {
 		assertEquals(InteractionType.KEY_REPEAT, InteractionType.fromId(6));
+		assertEquals(InteractionType.CONTROL_START, InteractionType.fromId(7));
+		assertEquals(InteractionType.CONTROL_END, InteractionType.fromId(8));
+		assertEquals(InteractionType.RELATIVE_MOVE, InteractionType.fromId(9));
 		// 既有 id 红线：旧包语义不得漂移
 		assertEquals(InteractionType.MOUSE_MOVE, InteractionType.fromId(0));
 		assertEquals(InteractionType.MOUSE_CLICK, InteractionType.fromId(1));

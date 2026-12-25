@@ -236,6 +236,25 @@ public class SharedWindowDisplay {
 		return pivot.add(localX().scale(-w/2)).add(localY().scale(-h/2));
 	}
 	
+	/** 当前观众是否拥有该共享窗口的远程控制权限（INTERACT 及以上）。 */
+	public boolean canInteract() {
+		return permission.hasPermission(WindowPermission.INTERACT);
+	}
+
+	/**
+	 * 图像像素（相对帧 B 图像左上角，含 xoff/yoff 语义）→ 世界坐标。
+	 * 与 intersect 的 px = local.x + xoff 互为逆变换；G 自由光标按真实
+	 * 系统光标射线命中后，也用同一换算把记忆位置投射回屏幕坐标。
+	 */
+	public Vec3 imagePixelToWorld(double px, double py) {
+		double lx = px - xoff;
+		double ly = py - yoff;
+		return origin()
+			.add(localX().scale(lx))
+			.add(localY().scale(ly))
+			.add(normal.scale(0.05));
+	}
+
 	/**
 	 * 获取世界平面
 	 */

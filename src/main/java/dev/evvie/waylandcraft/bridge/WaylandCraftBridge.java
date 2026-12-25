@@ -1017,6 +1017,16 @@ public class WaylandCraftBridge {
 			focusOrder.addLast(toplevel);
 		}
 	}
+
+	/**
+	 * v1.6.20 远程控制：临时聚焦目标窗口用于注入一次按键，不改 Java focusOrder。
+	 * owner tick 随后会按原 focusOrder 恢复其本地焦点，避免远端控制把房主键盘
+	 * 焦点长期抢到被控窗口。
+	 */
+	public void focusSurfaceTransient(@Nullable WLCToplevel toplevel) {
+		long handle = toplevel != null ? toplevel.getHandle() : 0;
+		keyboardFocus(instance, handle);
+	}
 	
 	public void activateKeyboard() {
 		keyboardActivate(instance);
@@ -1062,6 +1072,17 @@ public class WaylandCraftBridge {
 	
 	public void internalKeyUpdate(int scancode, boolean pressed) {
 		keyboardUpdate(instance, scancode, pressed);
+	}
+
+	/** 远程控制按键注入（不依赖本地 kb_active，不经 owner IME；同步 xkb 状态）。 */
+	public void pressRemoteKey(int scancode) {
+		keyboardRemoteInput(instance, scancode, 1);
+	}
+	public void releaseRemoteKey(int scancode) {
+		keyboardRemoteInput(instance, scancode, 0);
+	}
+	public void repeatRemoteKey(int scancode) {
+		keyboardRemoteInput(instance, scancode, 2);
 	}
 	
 	/** v1.4.6：把平台 Caps Lock 真值（glfwGetKey CAPS_LOCK）同步进 seat 的 xkb
@@ -1193,9 +1214,13 @@ public class WaylandCraftBridge {
 		updateCursorRectNative(instance, x, y, w, h);
 	}
 	
-	/** 查询 Rust 侧音频捕获链路状态（JSON 字符串），供 /wl audio status 展示。 */
+	/** 查询 Rust 侧指定共享窗口音频捕获链路状态（JSON 字符串），供 /wl audio status 展示。 */
+	public String audioCaptureStatus(long windowKey) {
+		return audioCaptureStatusNative(instance, windowKey);
+	}
+	/** 兼容旧调用：key=0（单会话/旧测试入口）。 */
 	public String audioCaptureStatus() {
-		return audioCaptureStatusNative(instance);
+		return audioCaptureStatus(0L);
 	}
 	
 	/**
@@ -1675,6 +1700,8 @@ public class WaylandCraftBridge {
 	
 	// Keyboard input. scancode is the raw keycode. action: 0 is released, 1 is pressed, 2 is repeated.
 	private static native void keyboardInput(long instance, int scancode, int action);
+	// Remote-control keyboard injection: bypasses owner kb_active/IME, updates xkb state and injects focused surface.
+	private static native void keyboardRemoteInput(long instance, int scancode, int action);
 	
 	// Update internal key state
 	private static native void keyboardUpdate(long instance, int scancode, boolean pressed);
@@ -1735,8 +1762,8 @@ public class WaylandCraftBridge {
 	// Report focused text-field cursor screen rect (desktop candidate-window anchor)
 	private static native void updateCursorRectNative(long instance, int x, int y, int w, int h);
 	
-	// Query Rust-side audio capture pipeline status (JSON string)
-	private static native String audioCaptureStatusNative(long instance);
+	// Query Rust-side audio capture pipeline status (JSON string, key=shared window handle)
+	private static native String audioCaptureStatusNative(long instance, long key);
 	
 	private static native int[] outputSize(long instance);
 	private static native int[] outputBounds(long instance);
@@ -1810,17 +1837,24 @@ public class WaylandCraftBridge {
 	private static native byte[] winCaptureFrame(long instance);
 	private static native String winCaptureStop(long instance);
 	
-	// 按进程音频捕获 (PipeWire: 共享窗口的声音)
-	private static native void audioCaptureStart(long instance, int pid);
-	private static native byte[] audioCapturePoll(long instance);
-	private static native void audioCaptureStop(long instance);
+	// 按进程音频捕获 (PipeWire: 共享窗口的声音) —— key = 共享窗口 handle，
+	// 每个窗口独立 native 会话；key=0 保留兼容旧入口。
+	private static native void audioCaptureStart(long instance, long key, int pid);
+	private static native byte[] audioCapturePoll(long instance, long key);
+	private static native void audioCaptureStop(long instance, long key);
 	
-	/** 启动音频捕获（捕获指定 PID 进程的 PipeWire 输出） */
-	public void audioCaptureStart(int pid) { audioCaptureStart(this.instance, pid); }
-	/** 获取累积音频: [sampleRate(4), channels(4), pcm...] */
-	public byte[] audioCapturePoll() { return audioCapturePoll(this.instance); }
-	/** 停止音频捕获 */
-	public void audioCaptureStop() { audioCaptureStop(this.instance); }
+	/** 启动指定共享窗口的音频捕获（捕获指定 PID 进程的 PipeWire 输出） */
+	public void audioCaptureStart(long windowKey, int pid) { audioCaptureStart(this.instance, windowKey, pid); }
+	/** 兼容旧入口：key=0 */
+	public void audioCaptureStart(int pid) { audioCaptureStart(0L, pid); }
+	/** 获取指定窗口累积音频: [sampleRate(4), channels(4), pcm...] */
+	public byte[] audioCapturePoll(long windowKey) { return audioCapturePoll(this.instance, windowKey); }
+	/** 兼容旧入口：key=0 */
+	public byte[] audioCapturePoll() { return audioCapturePoll(0L); }
+	/** 停止指定窗口音频捕获 */
+	public void audioCaptureStop(long windowKey) { audioCaptureStop(this.instance, windowKey); }
+	/** 兼容旧入口：key=0 */
+	public void audioCaptureStop() { audioCaptureStop(0L); }
 
 	// ═══ v1.5.3 A3 剪贴板共享（Rust 实现见 native/src/ddm.rs）═══
 	// 与 native bind 表条目逐字对齐（v1.4.7 JNI 污染红线：注册表 name/sig

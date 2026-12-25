@@ -29,6 +29,9 @@ import net.minecraft.world.phys.Vec3;
 public class SharedWindowClientHandler {
 	
 	private static final Logger LOGGER = LoggerFactory.getLogger("waylandcraft-client-handler");
+
+	/** owner 侧：远程控制会话中且应用请求了 pointer lock 的共享窗口（仅客户端线程读写）。 */
+	private static final java.util.Set<Long> remoteLockedPointerHandles = ConcurrentHashMap.newKeySet();
 	
 	// 远程窗口缓存: windowHandle -> WindowInfo
 	private static final Map<Long, WindowInfo> remoteWindows = new ConcurrentHashMap<>();
@@ -346,8 +349,11 @@ public class SharedWindowClientHandler {
 			));
 		}
 		
-		// 更新WaylandCraft的共享窗口显示
+		// 更新WaylandCraft的共享窗口显示；重建后重新对齐当前共享控制绑定
 		updateSharedDisplays();
+		if(instance != null) {
+			instance.onSharedDisplaysRebuilt();
+		}
 		
 		// ⑦ 列表就绪后补放此前因"窗口未知"被暂存的音频包
 		flushPendingAudio();
@@ -446,6 +452,16 @@ public class SharedWindowClientHandler {
 
 		// 更新权限
 		info.setPermission(payload.permission());
+		WaylandCraft instance = WaylandCraft.instance;
+		if(instance != null) {
+			for(SharedWindowDisplay display : instance.sharedDisplays) {
+				if(display.getWindowHandle() == payload.windowHandle()) {
+					display.setPermission(payload.permission());
+				}
+			}
+			// 失去 INTERACT 立即退出该窗口的远程控制并释放按住输入
+			instance.onSharedWindowPermissionChanged(payload.windowHandle(), payload.permission());
+		}
 
 		LOGGER.info("Permission updated for window 0x{}: {}",
 			Long.toHexString(payload.windowHandle()), payload.permission());
@@ -470,6 +486,10 @@ public class SharedWindowClientHandler {
 			if(instance.audioPlaybackManager != null) {
 				instance.audioPlaybackManager.close(windowHandle);
 			}
+			if(instance.sharedKeyboardCapture != null && instance.sharedKeyboardCapture.getWindowHandle() == windowHandle) {
+				instance.disableKeyboardCapture();
+			}
+			instance.onSharedWindowRemoved(windowHandle);
 			instance.sharedDisplays.removeIf(d -> d.getWindowHandle() == windowHandle);
 		}
 		pendingAudio.remove(windowHandle);
@@ -599,6 +619,7 @@ public class SharedWindowClientHandler {
 				display.setGeometrySize(info.geometryWidth(), info.geometryHeight());
 				// 传递发送端 PPB（保证世界尺寸一致）
 				display.setSenderPixelsPerBlock(info.senderPixelsPerBlock());
+				display.setPermission(info.permission());
 				break;
 			}
 		}
@@ -751,6 +772,9 @@ public class SharedWindowClientHandler {
 
 		WindowShareManager.ShareState state = wlc.windowShareManager.getShareState(payload.windowHandle());
 		if(state == null) {
+			if(remoteLockedPointerHandles.remove(payload.windowHandle()) && wlc.keyboardCaptureMode == WaylandCraft.KeyboardCaptureMode.NONE) {
+				wlc.bridge.unlockPointer();
+			}
 			return; // 不是正在共享的窗口（可能已停止）
 		}
 
@@ -783,26 +807,27 @@ public class SharedWindowClientHandler {
 			}
 			case MOUSE_CLICK -> {
 				dev.evvie.waylandcraft.utils.X11Interaction.injectPointerMotion(display, rootX, rootY);
-				dev.evvie.waylandcraft.utils.X11Interaction.injectButton(display, payload.button(), true);
+				if(isValidX11Button(payload.button())) {
+					dev.evvie.waylandcraft.utils.X11Interaction.injectButton(display, payload.button(), true);
+				}
 			}
 			case MOUSE_RELEASE -> {
-				dev.evvie.waylandcraft.utils.X11Interaction.injectButton(display, payload.button(), false);
+				dev.evvie.waylandcraft.utils.X11Interaction.injectPointerMotion(display, rootX, rootY);
+				if(isValidX11Button(payload.button())) {
+					dev.evvie.waylandcraft.utils.X11Interaction.injectButton(display, payload.button(), false);
+				}
 			}
 			case KEY_PRESS, KEY_REPEAT -> {
-				// P1-8（按键越权）：XTest 键事件落在"当前输入焦点窗口"。注入前必须把
-				// 焦点移到被共享窗口（raise + XSetInputFocus + 回读验证），否则 INTERACT
-				// 等于 owner 桌面级键盘注入（焦点在终端时按键直进终端）。验证失败拒绝注入。
+				// P1-8（按键越权）：XTest 键事件落在"当前输入焦点窗口"。注入前把焦点
+				// 移到被共享窗口并回读验证；v1.6.20 起注入后恢复房主原焦点（不再长期
+				// 抢占房主键盘，也不 raise 窗口）。
 				// ⑨ KEY_REPEAT：X11 autorepeat = 重复 down（与 v1.4.x REPEAT 透传语义一致）。
-				if(dev.evvie.waylandcraft.utils.X11Interaction.raiseAndFocusWindow(display, xid)) {
-					int keysym = WaylandCraft.glfwKeyToKeysym(payload.key());
-					dev.evvie.waylandcraft.utils.X11Interaction.injectKey(display, keysym, true);
-				}
+				int keysym = WaylandCraft.glfwKeyToKeysym(payload.key());
+				dev.evvie.waylandcraft.utils.X11Interaction.injectKeyToWindow(display, xid, keysym, true);
 			}
 			case KEY_RELEASE -> {
-				if(dev.evvie.waylandcraft.utils.X11Interaction.raiseAndFocusWindow(display, xid)) {
-					int keysym = WaylandCraft.glfwKeyToKeysym(payload.key());
-					dev.evvie.waylandcraft.utils.X11Interaction.injectKey(display, keysym, false);
-				}
+				int keysym = WaylandCraft.glfwKeyToKeysym(payload.key());
+				dev.evvie.waylandcraft.utils.X11Interaction.injectKeyToWindow(display, xid, keysym, false);
 			}
 			case SCROLL -> {
 				// 编码：低16位 = scrollX*100（符号位保留），高16位 = scrollY*100
@@ -858,31 +883,76 @@ public class SharedWindowClientHandler {
 		}
 
 		switch(payload.interactionType()) {
-			case MOUSE_MOVE -> {
+			case CONTROL_START -> {
+				// 远程控制会话开始：临时聚焦 + 建立指针焦点。只有 J 隐藏锁定模式
+				// （button=1）才激活应用请求的 pointer lock；G 自由鼠标模式保持
+				// 绝对鼠标（与本地 G/J 分流一致）。
+				bridge.focusSurfaceTransient(toplevel);
 				bridge.sendMotionRefocus(surface, sx, sy);
+				boolean wantLock = payload.button() == 1;
+				boolean locked = wantLock && bridge.maybeLockPointer(surface);
+				if(locked) {
+					remoteLockedPointerHandles.add(payload.windowHandle());
+				} else {
+					remoteLockedPointerHandles.remove(payload.windowHandle());
+				}
+				LOGGER.info("[remote] control start window 0x{} wantLock={} locked={}",
+					Long.toHexString(payload.windowHandle()), wantLock, locked);
+			}
+			case CONTROL_END -> {
+				boolean wasLocked = remoteLockedPointerHandles.remove(payload.windowHandle());
+				if(wasLocked && wlc.keyboardCaptureMode == WaylandCraft.KeyboardCaptureMode.NONE) {
+					bridge.unlockPointer();
+				}
+				LOGGER.info("[remote] control end window 0x{} wasLocked={}",
+					Long.toHexString(payload.windowHandle()), wasLocked);
+			}
+			case RELATIVE_MOVE -> {
+				if(remoteLockedPointerHandles.contains(payload.windowHandle())) {
+					double dx = clampRelativeDelta(payload.x());
+					double dy = clampRelativeDelta(payload.y());
+					if(dx != 0.0 || dy != 0.0) {
+						// 每次相对位移前 refocus 防 owner 本地操作/焦点刷新让 pointer focus 漂移
+						bridge.sendMotionRefocus(surface, 0, 0);
+						bridge.sendRelativeMotion(dx, dy);
+					}
+				}
+			}
+			case MOUSE_MOVE -> {
+				if(!remoteLockedPointerHandles.contains(payload.windowHandle())) {
+					bridge.sendMotionRefocus(surface, sx, sy);
+				}
 			}
 			case MOUSE_CLICK -> {
-				bridge.sendMotionRefocus(surface, sx, sy);
-				bridge.sendButton(payload.button(), 1);
+				// wire 上 button = X11 按钮号（1 左 / 2 中 / 3 右…）；Wayland native
+				// pointer_button 要 evdev 码（BTN_LEFT=0x110…），必须先转换。
+				int evdev = x11ButtonToEvdev(payload.button());
+				if(evdev > 0) {
+					bridge.sendMotionRefocus(surface, sx, sy);
+					bridge.sendButton(evdev, 1);
+				}
 			}
 			case MOUSE_RELEASE -> {
-				bridge.sendButton(payload.button(), 0);
+				// 释放同样先 refocus：隐式 grab/焦点漂移后裸 release 可能丢在别的 surface。
+				int evdev = x11ButtonToEvdev(payload.button());
+				if(evdev > 0) {
+					bridge.sendMotionRefocus(surface, sx, sy);
+					bridge.sendButton(evdev, 0);
+				}
 			}
 			case KEY_PRESS -> {
-				bridge.focusSurface(toplevel);
-				int scancode = glfwKeyToScancode(payload.key());
-				bridge.internalKeyUpdate(scancode, true);
-				bridge.pressKey(scancode);
+				// 临时聚焦（不改 Java focusOrder）＋ remote-input 专用注入：
+				// 不依赖房主本地键盘捕获激活、不经房主输入法、不抢房主焦点。
+				bridge.focusSurfaceTransient(toplevel);
+				bridge.pressRemoteKey(glfwKeyToScancode(payload.key()));
 			}
 			case KEY_REPEAT -> {
-				bridge.focusSurface(toplevel);
-				bridge.repeatKey(glfwKeyToScancode(payload.key()));
+				bridge.focusSurfaceTransient(toplevel);
+				bridge.repeatRemoteKey(glfwKeyToScancode(payload.key()));
 			}
 			case KEY_RELEASE -> {
-				bridge.focusSurface(toplevel);
-				int scancode = glfwKeyToScancode(payload.key());
-				bridge.internalKeyUpdate(scancode, false);
-				bridge.releaseKey(scancode);
+				bridge.focusSurfaceTransient(toplevel);
+				bridge.releaseRemoteKey(glfwKeyToScancode(payload.key()));
 			}
 			case SCROLL -> {
 				// 编码：低16位 = scrollX*100，高16位 = scrollY*100；
@@ -898,6 +968,34 @@ public class SharedWindowClientHandler {
 		}
 	}
 	
+	/** 纯函数（可单测）：远程相对位移钳制（非有限/过大值归 0/截断，防垃圾输入）。 */
+	static double clampRelativeDelta(double value) {
+		if(!Double.isFinite(value)) return 0.0;
+		return Math.max(-10_000.0, Math.min(10_000.0, value));
+	}
+
+	/**
+	 * 纯函数（可单测）：wire 上记录的 X11 鼠标按钮号 → Wayland evdev 按键码。
+	 * X11 按钮约定 1=左 2=中 3=右 8=侧键 9=前进；evdev BTN_LEFT=0x110,
+	 * BTN_RIGHT=0x111, BTN_MIDDLE=0x112, BTN_SIDE=0x113, BTN_EXTRA=0x114。
+	 * 非法/未知按钮返回 -1（owner 侧丢弃，不注入垃圾按键码）。
+	 */
+	static int x11ButtonToEvdev(int x11Button) {
+		return switch(x11Button) {
+			case 1 -> 0x110; // left
+			case 2 -> 0x112; // middle
+			case 3 -> 0x111; // right
+			case 8 -> 0x113; // back/side
+			case 9 -> 0x114; // forward/extra
+			default -> -1;
+		};
+	}
+
+	/** 纯函数（可单测）：X11 按钮号合法性（XTest 可接受范围 1..31）。 */
+	static boolean isValidX11Button(int x11Button) {
+		return x11Button >= 1 && x11Button <= 31;
+	}
+
 	/**
 	 * ⑨ 纯函数（可单测）：GLFW keycode → scancode（bridge 键盘链路参数）。
 	 * GLFW 约定无效键返回 -1，但实测部分平台/headless 返回 0——scancode 0 本身
