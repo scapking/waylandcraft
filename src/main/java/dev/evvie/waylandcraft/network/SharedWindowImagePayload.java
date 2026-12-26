@@ -32,6 +32,9 @@ public record SharedWindowImagePayload(long windowHandle, int frameNumber, int x
 	 */
 	static final int MAX_DECODE_BYTES = 4 * 1024 * 1024;
 
+	/** v1.6.21：单包无损帧上限（服务端 relay 上限 1.9MB；超过则走分片 payload）。 */
+	public static final int MAX_SINGLE_FRAME_BYTES = 1_800_000;
+
 	public static final StreamCodec<RegistryFriendlyByteBuf, SharedWindowImagePayload> CODEC = StreamCodec.of(
 		(buf, payload) -> {
 			buf.writeLong(payload.windowHandle);
@@ -91,6 +94,22 @@ public record SharedWindowImagePayload(long windowHandle, int frameNumber, int x
 		}
 	);
 	
+	/** v1.6.21：心跳复用已编码帧，仅更新 captureTs/frameSeq（零重编码）。 */
+	public SharedWindowImagePayload withTiming(long newCaptureTimestampMs, int newFrameSeq) {
+		return new SharedWindowImagePayload(windowHandle, frameNumber, x, y, width, height, imageData,
+			pivotX, pivotY, pivotZ, normalX, normalY, normalZ, downX, downY, downZ,
+			viewScale, geometryWidth, geometryHeight, senderPixelsPerBlock,
+			newCaptureTimestampMs, newFrameSeq);
+	}
+
+	/** v1.6.21：由完整帧元数据构造分片（offset/len 由调用方切片传入）。 */
+	public SharedWindowImageChunkPayload asChunk(int chunkIndex, int chunkCount, int chunkOffset, byte[] chunkData) {
+		return new SharedWindowImageChunkPayload(windowHandle, frameSeq, chunkIndex, chunkCount, chunkOffset,
+			imageData.length, width, height, x, y, chunkData,
+			pivotX, pivotY, pivotZ, normalX, normalY, normalZ, downX, downY, downZ,
+			viewScale, geometryWidth, geometryHeight, senderPixelsPerBlock, captureTimestampMs);
+	}
+
 	@Override
 	public Type<? extends CustomPacketPayload> type() {
 		return TYPE;

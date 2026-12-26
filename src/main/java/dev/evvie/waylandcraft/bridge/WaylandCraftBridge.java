@@ -743,26 +743,9 @@ public class WaylandCraftBridge {
 			}
 		}
 		
-		List<WLCAbstractWindow> allWindows = Stream.of(toplevels, popups).flatMap((l) -> l.stream()).collect(Collectors.toList());
-		
-		// Update all surface buffers
-		for(WLCAbstractWindow window : allWindows) {
-			WLCSurface root = window.getSurfaceTree();
-			for(WLCSurface surface = root; surface != null; surface = surface.getNextChild()) {
-				try {
-					updateSurfaceData(instance, surface);
-					surface.dataErrorWarned = false;
-				} catch (RuntimeException e) {
-					// v1.4.4 Fix D：进 latest.log，每 surface 一次（恢复健康后重置）
-					if(!surface.dataErrorWarned) {
-						surface.dataErrorWarned = true;
-						WaylandCraftCommon.LOGGER.warn("[waylandcraft] updateSurfaceData(surface 0x{}) failed: {}",
-							Long.toHexString(surface.getHandle()), e.toString());
-					}
-				}
-				calculateSubpos(surface);
-			}
-		}
+		// v1.6.21：去掉每帧 Stream/Collectors 列表分配，直接遍历 toplevels/popups
+		for(WLCToplevel window : toplevels) updateWindowSurfaceData(instance, window);
+		for(WLCPopup window : popups) updateWindowSurfaceData(instance, window);
 		
 		for(WLCToplevel toplevel : toplevels) {
 			boolean mapped = toplevel.isMapped();
@@ -788,19 +771,38 @@ public class WaylandCraftBridge {
 		profiler.pop();
 	}
 	
-	private void updateFramebuffers() {
-		List<WLCAbstractWindow> allWindows = Stream.of(toplevels, popups).flatMap((l) -> l.stream()).collect(Collectors.toList());
-		
-		// Render windows
-		for(WLCAbstractWindow window : allWindows) {
-			if(window.framebuffer == null) {
-				window.framebuffer = new WindowFramebuffer(window.getSurfaceTree());
-				framebuffers.add(window.framebuffer);
+	private void updateWindowSurfaceData(long instance, WLCAbstractWindow window) {
+		WLCSurface root = window.getSurfaceTree();
+		for(WLCSurface surface = root; surface != null; surface = surface.getNextChild()) {
+			try {
+				updateSurfaceData(instance, surface);
+				surface.dataErrorWarned = false;
+			} catch (RuntimeException e) {
+				if(!surface.dataErrorWarned) {
+					surface.dataErrorWarned = true;
+					WaylandCraftCommon.LOGGER.warn("[waylandcraft] updateSurfaceData(surface 0x{}) failed: {}",
+						Long.toHexString(surface.getHandle()), e.toString());
+				}
 			}
-			window.framebuffer.render();
+			calculateSubpos(surface);
 		}
-		
-		// Render dnd icon
+	}
+
+	private void renderWindowFramebuffer(WLCAbstractWindow window) {
+		if(window == null || window.getSurfaceTree() == null) return;
+		// 未映射（最小化/无 buffer/关闭中）窗口不合成；映射后首帧再建 framebuffer/全量合成
+		if(!window.isMapped()) return;
+		if(window.framebuffer == null) {
+			window.framebuffer = new WindowFramebuffer(window.getSurfaceTree());
+			framebuffers.add(window.framebuffer);
+		}
+		window.framebuffer.render();
+	}
+
+	private void updateFramebuffers() {
+		// v1.6.21：零临时列表分配 + WindowFramebuffer 内部事件签名跳过无变化合成
+		for(WLCToplevel window : toplevels) renderWindowFramebuffer(window);
+		for(WLCPopup window : popups) renderWindowFramebuffer(window);
 		if(dndIcon != null) {
 			if(dndIcon.framebuffer == null) {
 				dndIcon.framebuffer = new WindowFramebuffer(dndIcon.surface);
@@ -808,19 +810,13 @@ public class WaylandCraftBridge {
 			}
 			dndIcon.framebuffer.render();
 		}
-		
-		// Cleanup unused framebuffers
-		ArrayList<WindowFramebuffer> usedFramebuffers = new ArrayList<WindowFramebuffer>();
-		for(WindowFramebuffer framebuffer : framebuffers) {
-			if(framebuffer.surfaceTree.isAlive()) {
-				usedFramebuffers.add(framebuffer);
-			}
-			else {
+		for(int i = framebuffers.size() - 1; i >= 0; i--) {
+			WindowFramebuffer framebuffer = framebuffers.get(i);
+			if(!framebuffer.surfaceTree.isAlive()) {
 				framebuffer.destroy();
+				framebuffers.remove(i);
 			}
 		}
-		framebuffers.retainAll(usedFramebuffers);
-		
 		WindowFramebuffer.endFrame();
 	}
 	

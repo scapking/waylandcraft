@@ -47,9 +47,12 @@ public class ImageCapture {
 	// 默认缩放比例
 	private static final float DEFAULT_SCALE = 0.5f;
 	
-	// 最大图像尺寸
+	// 旧兼容方法（captureFramebuffer）的上限；新 raw 捕获走 1:1 全分辨率上限
 	private static final int MAX_WIDTH = 1920;
 	private static final int MAX_HEIGHT = 1080;
+	/** v1.6.21：1:1 捕获上限（与 viewer 解码守卫一致；4K/5K 不再被缩到 1080p） */
+	public static final int MAX_CAPTURE_DIMENSION = 8192;
+	public static final long MAX_CAPTURE_PIXELS = 17_700_000L;
 	
 	// PBO双缓冲（按窗口句柄隔离 — 多窗口交替捕获时，若共享同一套 PBO，
 	// 异步阶段 map 到的会是另一个窗口写入的数据，导致画面串扰：
@@ -321,24 +324,21 @@ public class ImageCapture {
 	}
 	
 	private static final class SlotPool {
-		ByteBuffer[] bufs = new ByteBuffer[2];
-		final boolean[] inUse = new boolean[2];
+		ByteBuffer buf;
+		boolean inUse;
 		int width = -1, height = -1;
 	}
+	/** v1.6.21：单槽（渲染线程每窗至多 1 帧在途 encodeBusy；旧双槽白占一份全帧内存） */
 	private static final java.util.Map<Long, SlotPool> slotPools = new java.util.concurrent.ConcurrentHashMap<>();
-	/** ⑧ ByteBuffer 版 diff 基准（bulk copy 更新，零短命大对象） */
+	/** 旧 diff 基准（仅兼容旧 API；主共享管线已改事件驱动，不再做全帧拷贝比对） */
 	private static final java.util.Map<Long, ByteBuffer> lastRawBuffers = new java.util.concurrent.ConcurrentHashMap<>();
 	
 	/**
-	 * ⑧ 异步管线的单次捕获：GPU blit 缩放 + PBO 异步回读进空闲 slot。
-	 *
-	 * 与旧 captureFromFramebufferRaw（同步 glReadPixels 全帧阻塞 + 返回共享 scratch
-	 * "本帧内有效"）的关键区别：
-	 * - 回读走 PBO 管线（含 seed 与 Mesa 失败降级 sync），sync 兜底也只拷贝进 slot，
-	 *   所有权交给调用方直到 release —— 异步编码的数据前提；
-	 * - slot 每窗固定 2 块，稳态零分配（旧 PBO 路径每帧 allocateDirect ~8MB，
-	 *   渲染线程 GC 压力是病灶之一）；
-	 * - 双槽全占 = 编码器未消化 → 返回 null，调用方丢帧，天然不会打爆池。
+	 * v1.6.21 事件驱动捕获：
+	 * - scale==1.0 时直接从源 framebuffer 纹理回读（不建缩放 FBO/不 glBlit，逐像素保真）；
+	 * - 尺寸上限与 viewer 解码守卫对齐（8192 单边 / 17.7M 像素，4K/5K 不再缩到 1080p）；
+	 * - 每窗只保留 1 个 raw slot（编码在途时调用方由 encodeBusy 挡住，不再双份 8-33MB）；
+	 * - PBO 回读保持原双缓冲（一帧延迟）；上层事件驱动用 settle 二次捕获确保最终帧不丢。
 	 * 仅渲染线程调用（GL 上下文约束）。
 	 */
 	@Nullable
@@ -352,47 +352,38 @@ public class ImageCapture {
 		var colorTex = target.getColorTexture();
 		if(colorTex == null || colorTex.isClosed()) return null;
 		
-		int dstW = Math.min(Math.max(1, (int)(srcW * scale)), MAX_WIDTH);
-		int dstH = Math.min(Math.max(1, (int)(srcH * scale)), MAX_HEIGHT);
+		boolean direct = Math.abs(scale - 1.0f) < 1e-4f;
+		int dstW = direct ? srcW : Math.max(1, Math.round(srcW * scale));
+		int dstH = direct ? srcH : Math.max(1, Math.round(srcH * scale));
+		if(!LosslessCodec.dimensionsAllowed(dstW, dstH)) {
+			LOGGER.warn("Raw capture rejected oversized window 0x{}: {}x{}", Long.toHexString(windowHandle), dstW, dstH);
+			return null;
+		}
 		int needed = dstW * dstH * 4;
 		
 		SlotPool pool = slotPools.computeIfAbsent(windowHandle, k -> new SlotPool());
-		int slotIdx;
 		ByteBuffer slotBuf;
 		synchronized(pool) {
-			if(pool.width != dstW || pool.height != dstH || pool.bufs[0] == null
-					|| pool.bufs[1] == null || pool.bufs[0].capacity() < needed) {
-				// 尺寸变化：重建双槽（罕见事件，一次性分配；旧 in-flight 帧经身份校验安全失效）
-				for(int i = 0; i < 2; i++) {
-					pool.bufs[i] = ByteBuffer.allocateDirect(needed);
-				}
-				pool.inUse[0] = false;
-				pool.inUse[1] = false;
+			if(pool.width != dstW || pool.height != dstH || pool.buf == null || pool.buf.capacity() < needed) {
+				// 尺寸变化：重建单槽（旧在途帧经身份校验安全失效）
+				pool.buf = ByteBuffer.allocateDirect(needed);
+				pool.inUse = false;
 				pool.width = dstW;
 				pool.height = dstH;
 			}
-			slotIdx = pool.inUse[0] ? 1 : 0;
-			if(pool.inUse[slotIdx]) {
-				slotIdx = slotIdx == 0 ? 1 : 0;
-				if(pool.inUse[slotIdx]) {
-					return null; // 双槽在途：编码器没消化，调用方丢帧
-				}
+			if(pool.inUse) {
+				return null; // 上一帧仍在编码（调用方 encodeBusy 应已挡住；此兜底防空写）
 			}
-			pool.inUse[slotIdx] = true;
-			slotBuf = pool.bufs[slotIdx];
+			pool.inUse = true;
+			slotBuf = pool.buf;
 		}
 		
 		try {
 			int glTexId = ((com.mojang.blaze3d.opengl.GlTexture) colorTex).glId();
-			
-			// GPU 缩放（与 raw 路径同款按窗缓存 readFbo/scaleFbo）
-			ensureScaleFbo(windowHandle, dstW, dstH);
-			ScaleState scaleState = scaleStates.get(windowHandle);
-			if(scaleState == null) {
-				freeSlot(pool, slotIdx);
-				return null;
+			if(!direct) {
+				ensureScaleFbo(windowHandle, dstW, dstH);
 			}
-			
+			ScaleState scaleState = scaleStates.computeIfAbsent(windowHandle, k -> new ScaleState());
 			if(scaleState.readFbo == 0) {
 				scaleState.readFbo = GL30.glGenFramebuffers();
 			}
@@ -401,31 +392,37 @@ public class ImageCapture {
 			int readStatus = GL30.glCheckFramebufferStatus(GL30.GL_READ_FRAMEBUFFER);
 			if(readStatus != GL30.GL_FRAMEBUFFER_COMPLETE) {
 				LOGGER.error("Raw slot capture: source FBO incomplete: 0x{}", Integer.toHexString(readStatus));
-				freeSlot(pool, slotIdx);
+				freeSlot(pool);
 				return null;
 			}
-			// ensureScaleFbo 重建会把 READ 解绑成 0，blit 前必须重绑（与旧路径同教训）
-			GL30.glBindFramebuffer(GL30.GL_READ_FRAMEBUFFER, scaleState.readFbo);
-			GL30.glBindFramebuffer(GL30.GL_DRAW_FRAMEBUFFER, scaleState.fbo);
-			GL30.glBlitFramebuffer(0, 0, srcW, srcH, 0, 0, dstW, dstH, GL11.GL_COLOR_BUFFER_BIT, GL30.GL_LINEAR);
-			int blitError = GL11.glGetError();
-			if(blitError != GL11.GL_NO_ERROR) {
-				LOGGER.error("Raw slot capture: glBlitFramebuffer error: 0x{}", Integer.toHexString(blitError));
-				freeSlot(pool, slotIdx);
-				return null;
+
+			int readFboId;
+			if(direct) {
+				// 1:1 路径：直接从源纹理 FBO 读 PBO，不经过缩放纹理/双线性 blit
+				readFboId = scaleState.readFbo;
+			} else {
+				GL30.glBindFramebuffer(GL30.GL_READ_FRAMEBUFFER, scaleState.readFbo);
+				GL30.glBindFramebuffer(GL30.GL_DRAW_FRAMEBUFFER, scaleState.fbo);
+				GL30.glBlitFramebuffer(0, 0, srcW, srcH, 0, 0, dstW, dstH, GL11.GL_COLOR_BUFFER_BIT, GL30.GL_LINEAR);
+				int blitError = GL11.glGetError();
+				if(blitError != GL11.GL_NO_ERROR) {
+					LOGGER.error("Raw slot capture: glBlitFramebuffer error: 0x{}", Integer.toHexString(blitError));
+					freeSlot(pool);
+					return null;
+				}
+				readFboId = scaleState.fbo;
 			}
 			
-			// 回读：PBO 路径拷进 slot；sync 兜底（Mesa 降级/seed 帧）拷回共享缓冲后 toTarget 复制
-			if(readPixelsViaPbo(windowHandle, dstW, dstH, slotBuf) == null) {
-				freeSlot(pool, slotIdx);
+			if(readPixelsViaPbo(windowHandle, dstW, dstH, slotBuf, readFboId) == null) {
+				freeSlot(pool);
 				return null;
 			}
 			slotBuf.position(0);
 			slotBuf.limit(needed);
-			return new RawFrame(windowHandle, slotBuf, dstW, dstH, slotIdx);
+			return new RawFrame(windowHandle, slotBuf, dstW, dstH, 0);
 		} catch(Exception e) {
 			LOGGER.error("Failed to capture raw slot frame", e);
-			freeSlot(pool, slotIdx);
+			freeSlot(pool);
 			return null;
 		} finally {
 			GL30.glBindFramebuffer(GL30.GL_READ_FRAMEBUFFER, 0);
@@ -434,21 +431,21 @@ public class ImageCapture {
 		}
 	}
 	
-	/** ⑧ 归还 slot（编码线程调用；与 captureRawFrame 的池锁互斥安全） */
+	/** v1.6.21：归还唯一 slot（编码线程调用；与 captureRawFrame 的池锁互斥安全） */
 	public static void releaseRawFrame(RawFrame f) {
 		if(f == null) return;
 		SlotPool pool = slotPools.get(f.windowHandle);
 		if(pool == null) return;
 		synchronized(pool) {
-			if(pool.bufs[f.slot] == f.buffer) {
-				pool.inUse[f.slot] = false;
+			if(pool.buf == f.buffer) {
+				pool.inUse = false;
 			}
 		}
 	}
 	
-	private static void freeSlot(SlotPool pool, int idx) {
+	private static void freeSlot(SlotPool pool) {
 		synchronized(pool) {
-			pool.inUse[idx] = false;
+			pool.inUse = false;
 		}
 	}
 	
@@ -507,7 +504,8 @@ public class ImageCapture {
 	 */
 	@Nullable
 	private static ByteBuffer readPixelsViaPbo(long windowHandle, int width, int height) {
-		return readPixelsViaPbo(windowHandle, width, height, null);
+		ScaleState scale = scaleStates.get(windowHandle);
+		return readPixelsViaPbo(windowHandle, width, height, null, (scale != null) ? scale.fbo : 0);
 	}
 	
 	/**
@@ -518,12 +516,17 @@ public class ImageCapture {
 	 */
 	@Nullable
 	private static ByteBuffer readPixelsViaPbo(long windowHandle, int width, int height, @Nullable ByteBuffer target) {
+		ScaleState scale = scaleStates.get(windowHandle);
+		return readPixelsViaPbo(windowHandle, width, height, target, (scale != null) ? scale.fbo : 0);
+	}
+
+	private static ByteBuffer readPixelsViaPbo(long windowHandle, int width, int height, @Nullable ByteBuffer target, int readFboId) {
 		int dataSize = width * height * 4;
 		
 		// 永久降级检查：该窗口已连续失败过阈值次数，直接走 sync，不再尝试 PBO
 		Integer failCount = pboFailures.get(windowHandle);
 		if(failCount != null && failCount >= PBO_MAX_CONSECUTIVE_FAILURES) {
-			return toTarget(readPixelsSync(windowHandle, width, height), target);
+			return toTarget(readPixelsSync(windowHandle, width, height, readFboId), target);
 		}
 		
 		PboState state = pboStates.computeIfAbsent(windowHandle, k -> new PboState());
@@ -547,7 +550,7 @@ public class ImageCapture {
 						state.ids[0] + "," + state.ids[1], failures, PBO_MAX_CONSECUTIVE_FAILURES);
 				}
 				state.ids = null;
-				return toTarget(readPixelsSync(windowHandle, width, height), target);
+				return toTarget(readPixelsSync(windowHandle, width, height, readFboId), target);
 			}
 			
 			boolean pboAllocOk = true;
@@ -569,7 +572,7 @@ public class ImageCapture {
 						Long.toHexString(windowHandle), failures);
 				}
 				state.cleanup();
-				return toTarget(readPixelsSync(windowHandle, width, height), target);
+				return toTarget(readPixelsSync(windowHandle, width, height, readFboId), target);
 			}
 			
 			// PBO 初始化成功：清除失败计数（环境可能已恢复）
@@ -586,18 +589,16 @@ public class ImageCapture {
 		// 顺势把内容 DMA 到本帧的 PBO，让下一帧 map 那个 PBO 时拿到刚写的有效数据。
 		if(state.seedStage < 2) {
 			int seedPbo = 1 - state.index;          // 本帧要写入的 PBO（DMA 当前帧进去）
-			ByteBuffer current = readPixelsSync(windowHandle, width, height);
+			ByteBuffer current = readPixelsSync(windowHandle, width, height, readFboId);
 			if(current == null) {
 				GL30.glBindFramebuffer(GL30.GL_READ_FRAMEBUFFER, 0);
 				GL30.glBindFramebuffer(GL30.GL_DRAW_FRAMEBUFFER, 0);
 				return null;
 			}
 			// 把当前帧 DMA 到 seedPbo（驱动驱动填满，后续 map 同一个不会失败）
-			ScaleState scale = scaleStates.get(windowHandle);
-			int scaleFboId = (scale != null) ? scale.fbo : 0;
 			GL15.glBindBuffer(GL21.GL_PIXEL_PACK_BUFFER, state.ids[seedPbo]);
 			GL15.glBufferData(GL21.GL_PIXEL_PACK_BUFFER, dataSize, GL15.GL_STREAM_READ);
-			GL30.glBindFramebuffer(GL30.GL_READ_FRAMEBUFFER, scaleFboId);
+			GL30.glBindFramebuffer(GL30.GL_READ_FRAMEBUFFER, readFboId);
 			GL30.glReadBuffer(GL30.GL_COLOR_ATTACHMENT0);
 			GL11.glReadPixels(0, 0, width, height, GL11.GL_RGBA, GL11.GL_UNSIGNED_BYTE, 0L);
 			GL30.glBindFramebuffer(GL30.GL_READ_FRAMEBUFFER, 0);
@@ -618,10 +619,8 @@ public class ImageCapture {
 		GL15.glBindBuffer(GL21.GL_PIXEL_PACK_BUFFER, state.ids[readIndex]);
 		// 重新分配buffer确保尺寸匹配
 		GL15.glBufferData(GL21.GL_PIXEL_PACK_BUFFER, dataSize, GL15.GL_STREAM_READ);
-		// 从缩放FBO读取到PBO（本窗口的 FBO）
-		ScaleState scale = scaleStates.get(windowHandle);
-		int scaleFboId = (scale != null) ? scale.fbo : 0;
-		GL30.glBindFramebuffer(GL30.GL_READ_FRAMEBUFFER, scaleFboId);
+		// 从目标 FBO读取到PBO（直读源纹理或缩放FBO由调用方决定）
+		GL30.glBindFramebuffer(GL30.GL_READ_FRAMEBUFFER, readFboId);
 		GL30.glReadBuffer(GL30.GL_COLOR_ATTACHMENT0);
 		GL11.glReadPixels(0, 0, width, height, GL11.GL_RGBA, GL11.GL_UNSIGNED_BYTE, 0L);
 		GL30.glBindFramebuffer(GL30.GL_READ_FRAMEBUFFER, 0);
@@ -635,7 +634,7 @@ public class ImageCapture {
 			// 首帧或映射失败 — 回退到同步读取
 			GL15.glBindBuffer(GL21.GL_PIXEL_PACK_BUFFER, 0);
 			LOGGER.debug("PBO map returned null (first frame?), falling back to sync read");
-			return toTarget(readPixelsSync(windowHandle, width, height), target);
+			return toTarget(readPixelsSync(windowHandle, width, height, readFboId), target);
 		}
 		
 		// 复制数据出来（⑧ target 非空=拷进调用方 slot 零分配；null=旧行为每帧新分配）
@@ -677,6 +676,11 @@ public class ImageCapture {
 	 * 3. 读取后把 GL_READ_BUFFER 恢复为 GL_NONE（MC 的常用状态），避免破坏 MC 渲染。
 	 */
 	private static ByteBuffer readPixelsSync(long windowHandle, int width, int height) {
+		ScaleState scale = scaleStates.get(windowHandle);
+		return readPixelsSync(windowHandle, width, height, (scale != null) ? scale.fbo : 0);
+	}
+
+	private static ByteBuffer readPixelsSync(long windowHandle, int width, int height, int readFboId) {
 		int needed = width * height * 4;
 		if(reusableBuffer == null || lastBufferWidth != width || lastBufferHeight != height) {
 			reusableBuffer = ByteBuffer.allocateDirect(needed);
@@ -686,12 +690,9 @@ public class ImageCapture {
 			reusableBuffer.clear();
 		}
 		
-		ScaleState scale = scaleStates.get(windowHandle);
-		int scaleFboId = (scale != null) ? scale.fbo : 0;
-		
 		// 防止残留 PBO 绑定把客户端指针解释成 offset
 		GL15.glBindBuffer(GL21.GL_PIXEL_PACK_BUFFER, 0);
-		GL30.glBindFramebuffer(GL30.GL_READ_FRAMEBUFFER, scaleFboId);
+		GL30.glBindFramebuffer(GL30.GL_READ_FRAMEBUFFER, readFboId);
 		GL30.glReadBuffer(GL30.GL_COLOR_ATTACHMENT0);
 		GL11.glReadPixels(0, 0, width, height, GL11.GL_RGBA, GL11.GL_UNSIGNED_BYTE, reusableBuffer);
 		
@@ -1151,20 +1152,20 @@ public class ImageCapture {
 		}
 		
 		public static CaptureConfig highPerformance() {
-			// scale=1.0：性能靠高帧率 + 低画质体现，不靠缩放（底线）
-			return new CaptureConfig(1.0f, 0.5f, 60, true, 1000, 2, 50, true, "jpeg", 0.03f);
+			// v1.6.21：画质锁定 1:1 无损/无限码率；预设只调帧率上限与缓冲/延迟补偿
+			return new CaptureConfig(1.0f, 1.0f, 60, true, 0, 2, 50, true, "lossless", 0.0f);
 		}
 		
 		public static CaptureConfig highQuality() {
-			return new CaptureConfig(1.0f, 1.0f, 24, true, 0, 5, 0, false, "jpeg", 0.01f);
+			return new CaptureConfig(1.0f, 1.0f, 0, true, 0, 5, 0, false, "lossless", 0.0f);
 		}
 		
 		public static CaptureConfig balanced() {
-			return new CaptureConfig(1.0f, 0.85f, 24, true, 2000, 3, 20, false, "jpeg", 0.02f);
+			return new CaptureConfig(1.0f, 1.0f, 0, true, 0, 3, 20, false, "lossless", 0.0f);
 		}
 		
 		public static CaptureConfig lowLatency() {
-			return new CaptureConfig(1.0f, 0.6f, 60, true, 1500, 1, 0, true, "jpeg", 0.05f);
+			return new CaptureConfig(1.0f, 1.0f, 0, true, 0, 1, 0, true, "lossless", 0.0f);
 		}
 		
 		public String getSummary() {

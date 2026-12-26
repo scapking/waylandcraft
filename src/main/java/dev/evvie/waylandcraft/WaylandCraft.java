@@ -407,6 +407,15 @@ public class WaylandCraft implements ClientModInitializer {
 				return;
 			}
 		}
+		// v1.6.21：共享窗口播放/上传改由每渲染帧推进（旧 END_CLIENT_TICK 仅 20Hz，
+		// 直接把共享画面更新率钉死在 20fps）；纯 viewer（bridge==null）也要跑。
+		if(remoteWindowRenderer != null) {
+			try {
+				remoteWindowRenderer.tick();
+			} catch(Throwable t) {
+				WaylandCraftCommon.LOGGER.debug("[waylandcraft] remoteWindowRenderer.tick failed: {}", t.toString());
+			}
+		}
 		if(bridge == null) {
 			return;
 		}
@@ -767,6 +776,7 @@ public class WaylandCraft implements ClientModInitializer {
 		
 		// 共享窗口优先：hover 共享窗口时绑定到共享窗口（网络转发，与本地 G/J 对齐）。
 		if(hoveredSharedDisplay != null) {
+			if(!SharedWindowClientHandler.isRemoteControlEnabled()) return;
 			SharedWindowDisplay shared = hoveredSharedDisplay;
 			if(!canControlShared(shared)) {
 				notifyNoSharedControl(shared);
@@ -2880,7 +2890,8 @@ public class WaylandCraft implements ClientModInitializer {
 
 	/** 当前观众是否可控制该共享窗口（viewer 本地权限门，避免无权限时吞键/刷包）。 */
 	public boolean canControlShared(@Nullable SharedWindowDisplay display) {
-		return display != null && allowsSharedInteraction(display.getPermission());
+		return SharedWindowClientHandler.isRemoteControlEnabled()
+			&& display != null && allowsSharedInteraction(display.getPermission());
 	}
 
 	/** 纯函数（可单测）：共享 J 归一化虚拟光标移动并钳制在窗口内 [0.002, 0.998]。 */
@@ -2890,7 +2901,7 @@ public class WaylandCraft implements ClientModInitializer {
 	}
 
 	private void notifyNoSharedControl(SharedWindowDisplay display) {
-		if(display == null) return;
+		if(display == null || !SharedWindowClientHandler.isRemoteControlEnabled()) return;
 		long now = System.currentTimeMillis();
 		long handle = display.getWindowHandle();
 		if(handle == lastNoSharedControlHintHandle && now - lastNoSharedControlHintMs < 2500) return;
@@ -3711,12 +3722,12 @@ public class WaylandCraft implements ClientModInitializer {
 		/* All of the following code will only be executed when there aren't any active pointer grabs */
 		
 		if(hoveredSharedDisplay != null) {
-			// 共享窗口 hover：拦截拾取，鼠标移动转发（节流，避免每帧发包）；
-			// v1.6.20：仅有观看权限时不发任何交互包（本地权限门）。
-			this.overridePickBlock = true;
-			if(bridge != null) this.cursorShape = controlCursor();
+			// 共享窗口 hover：远程控制接线开启时才拦截拾取/转发；v1.6.21 默认关闭。
+			boolean remote = SharedWindowClientHandler.isRemoteControlEnabled();
+			this.overridePickBlock = remote;
+			if(bridge != null) this.cursorShape = remote ? controlCursor() : null;
 			
-			if(canControlShared(hoveredSharedDisplay)) {
+			if(remote && canControlShared(hoveredSharedDisplay)) {
 				long now = System.currentTimeMillis();
 				long handle = hoveredSharedDisplay.getWindowHandle();
 				if(handle != lastSharedMouseHandle
@@ -3982,6 +3993,7 @@ public class WaylandCraft implements ClientModInitializer {
 		// 共享窗口点击：转发到发送端注入真实窗口（X11 XTest；wayland 注入待接入）。
 		// 手机端 viewer-only（bridge==null）本地窗口不可交互，共享窗口是唯一交互对象。
 		if(hoveredSharedDisplay != null && canStartInteracting()) {
+			if(!SharedWindowClientHandler.isRemoteControlEnabled()) return false;
 			if(!canControlShared(hoveredSharedDisplay)) {
 				if(action == GLFW.GLFW_PRESS) notifyNoSharedControl(hoveredSharedDisplay);
 				return true;
@@ -4283,6 +4295,7 @@ public class WaylandCraft implements ClientModInitializer {
 		
 		// 共享窗口滚轮：转发到发送端（无修饰键时滚动内容；修饰键组合暂不支持共享窗口变换）
 		if(hoveredSharedDisplay != null) {
+			if(!SharedWindowClientHandler.isRemoteControlEnabled()) return false;
 			if(!canControlShared(hoveredSharedDisplay)) return true;
 			boolean ctrl = InputConstants.isKeyDown(Minecraft.getInstance().getWindow(), GLFW.GLFW_KEY_LEFT_CONTROL);
 			boolean alt = InputConstants.isKeyDown(Minecraft.getInstance().getWindow(), GLFW.GLFW_KEY_LEFT_ALT);
@@ -4463,7 +4476,8 @@ public class WaylandCraft implements ClientModInitializer {
 		// （本地窗口 hover 时 onKeyPress 不拦截 G，由 KeyMapping 走同样入口）。
 		if(key == GLFW.GLFW_KEY_G && action == GLFW.GLFW_PRESS
 				&& keyboardCaptureMode == KeyboardCaptureMode.NONE
-				&& hoveredSharedDisplay != null) {
+				&& hoveredSharedDisplay != null
+				&& SharedWindowClientHandler.isRemoteControlEnabled()) {
 			enableKeyboardCapture(false);
 			gSharedBindPressHeld = true;
 			return true;
@@ -4473,6 +4487,9 @@ public class WaylandCraft implements ClientModInitializer {
 		// 都是绑定窗口的普通按键（不再用作取消绑定；统一由 ESC 退出：J 1 次 / G 3 次）。
 		if(key == GLFW.GLFW_KEY_J) {
 			if(keyboardCaptureMode == KeyboardCaptureMode.NONE) {
+				if(hoveredSharedDisplay != null && !SharedWindowClientHandler.isRemoteControlEnabled()) {
+					return false; // 远程控制关闭：不吞 J，交还游戏原版
+				}
 				if(action == GLFW.GLFW_PRESS) {
 					if(bridge == null && hoveredSharedDisplay == null) {
 						Minecraft.getInstance().getChatListener().handleSystemMessage(Component.literal("WaylandCraft: 没有可捕获的窗口（对准一个窗口再按 J）"), false);
@@ -4567,6 +4584,7 @@ public class WaylandCraft implements ClientModInitializer {
 			// 未捕获：hover 共享窗口时按键直接转发（对准窗口即操作窗口，无需先绑定）；
 			// 仅观看权限不发包并在按下时提示（本地权限门）。
 			if(hoveredSharedDisplay != null) {
+				if(!SharedWindowClientHandler.isRemoteControlEnabled()) return false;
 				if(!canControlShared(hoveredSharedDisplay)) {
 					if(action == GLFW.GLFW_PRESS) notifyNoSharedControl(hoveredSharedDisplay);
 					return true;

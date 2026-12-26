@@ -29,7 +29,8 @@ import dev.evvie.waylandcraft.utils.WcLogging;
  * 设置语义（sharePlayoutDelayMs，单值同时门控两轨）：
  * - -1 = AUTO：按本类自适应深度（14000..32000ms，初始 14000）；
  * -  0 = 低延迟旧行为（单槽覆盖/直接排队），完全不变；
- * - >0 = 手动档（毫秒，CLI 校验到 32000），本类不参与。
+ * - >0 = 手动档（毫秒，CLI 校验到 300000 = 5 分钟；用户接受高延迟换 1:1/流畅），
+ *   本类不参与。
  *
  * 线程模型：
  * - 共享时钟 observeTransit/transitMs：netty→主线程（音频）与主线程（视频）并发调用，
@@ -49,7 +50,7 @@ public final class SharePlayoutController {
 	static final long AUTO_MIN_MS = 14_000;
 	static final long AUTO_MAX_MS = 32_000;
 	/** 手动档上限（CLI 校验与此一致） */
-	public static final long MANUAL_MAX_MS = 32_000;
+	public static final long MANUAL_MAX_MS = 300_000;
 	
 	/** 升档：每步 +2s，需连续 RAISE_STREAK 个拥塞采样；升后 HOLD 期内禁止再动 */
 	static final long RAISE_STEP_MS = 2_000;

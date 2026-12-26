@@ -130,6 +130,43 @@ class PayloadCodecCompatTest {
 	}
 
 	@Test
+	@DisplayName("v1.6.21 chunk codec round-trip 保留全元数据；非法形状抛 SkipPacketDecoderException")
+	void chunkCodecRoundTripAndReject() {
+		byte[] chunk = new byte[SharedWindowImageChunkPayload.MAX_CHUNK_BYTES];
+		for(int i = 0; i < chunk.length; i++) chunk[i] = (byte)(i * 31);
+		var payload = new SharedWindowImageChunkPayload(0x777L, 12, 1, 3,
+			SharedWindowImageChunkPayload.MAX_CHUNK_BYTES, SharedWindowImageChunkPayload.MAX_CHUNK_BYTES * 3,
+			3840, 2160, 5, 6, chunk,
+			1.1, 2.2, 3.3, 0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 1.25, 4000, 2000, 720, 999L);
+		var out = buf();
+		SharedWindowImageChunkPayload.CODEC.encode(out, payload);
+		var decoded = SharedWindowImageChunkPayload.CODEC.decode(out);
+		assertEquals(payload.windowHandle(), decoded.windowHandle());
+		assertEquals(payload.frameSeq(), decoded.frameSeq());
+		assertEquals(payload.chunkIndex(), decoded.chunkIndex());
+		assertEquals(payload.chunkCount(), decoded.chunkCount());
+		assertEquals(payload.chunkOffset(), decoded.chunkOffset());
+		assertEquals(payload.totalBytes(), decoded.totalBytes());
+		assertEquals(payload.width(), decoded.width());
+		assertEquals(payload.height(), decoded.height());
+		assertEquals(payload.x(), decoded.x());
+		assertEquals(payload.y(), decoded.y());
+		assertEquals(payload.pivotX(), decoded.pivotX(), 0.0);
+		assertEquals(payload.normalZ(), decoded.normalZ(), 0.0);
+		assertEquals(payload.geometryWidth(), decoded.geometryWidth());
+		assertEquals(payload.senderPixelsPerBlock(), decoded.senderPixelsPerBlock());
+		assertEquals(payload.captureTimestampMs(), decoded.captureTimestampMs());
+		assertArrayEquals(payload.chunkData(), decoded.chunkData());
+
+		// 非法 chunkIndex >= chunkCount 必须解码期拒绝
+		var bad = buf();
+		bad.writeLong(1L); bad.writeVarInt(1); bad.writeVarInt(5); bad.writeVarInt(2);
+		bad.writeVarInt(0); bad.writeVarInt(10); bad.writeVarInt(1); bad.writeVarInt(1);
+		bad.writeVarInt(0); bad.writeVarInt(0); bad.writeVarInt(1); bad.writeByte(0);
+		assertThrows(SkipPacketDecoderException.class, () -> SharedWindowImageChunkPayload.CODEC.decode(bad));
+	}
+
+	@Test
 	@DisplayName("P2-3: audio decode 超过 1MB 声明长度抛 SkipPacketDecoderException")
 	void audioCodecRejectsOversizedPcmLength() {
 		var out = buf();

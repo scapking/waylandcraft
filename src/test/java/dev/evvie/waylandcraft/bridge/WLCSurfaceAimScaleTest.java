@@ -52,6 +52,36 @@ class WLCSurfaceAimScaleTest {
 	}
 
 	@Test
+	@DisplayName("v1.6.21 事件版本：真实字段变化才递增，重复同值刷新不递增（防静态窗口每帧重合成）")
+	void contentRevisionBumpsOnlyOnChange() {
+		WLCSurface s = new WLCSurface(7L);
+		long r0 = s.contentRevision();
+		s.setBufferScale(1);
+		assertEquals(r0, s.contentRevision(), "同值 scale 不递增");
+		s.setBufferScale(2);
+		long r1 = s.contentRevision();
+		assertEquals(r0 + 1, r1, "scale 变化递增");
+		s.setBufferScale(2);
+		assertEquals(r1, s.contentRevision(), "重复同值不递增");
+
+		s.setViewportSrc(0, 0, 640, 480);
+		long r2 = s.contentRevision();
+		assertEquals(r1 + 1, r2, "src 设置改宽高/状态，递增");
+		s.setViewportSrc(0, 0, 640, 480);
+		s.setViewportDst(640, 480);
+		assertEquals(r2, s.contentRevision(), "viewporter 同值周期刷新不递增（native 每帧重发）");
+		s.setViewportDst(800, 600);
+		assertEquals(r2 + 1, s.contentRevision(), "dst 尺寸真变化才递增");
+		s.setViewportDst(800, 600);
+		assertEquals(r2 + 1, s.contentRevision());
+
+		s.addSurfaceDamage(0, 0, 1, 1);
+		assertEquals(r2 + 2, s.contentRevision(), "damage 变化递增");
+		s.clearDamage();
+		assertEquals(r2 + 2, s.contentRevision(), "clearDamage 仅清表不额外改内容");
+	}
+
+	@Test
 	@DisplayName("logicalWidth/Height = width/inputScale（命中边界口径）")
 	void logicalSizes() {
 		WLCSurface s = new WLCSurface(6L);

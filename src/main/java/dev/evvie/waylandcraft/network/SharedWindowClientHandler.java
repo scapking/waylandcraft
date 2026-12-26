@@ -30,8 +30,54 @@ public class SharedWindowClientHandler {
 	
 	private static final Logger LOGGER = LoggerFactory.getLogger("waylandcraft-client-handler");
 
+	/**
+	 * v1.6.21：远程控制暂时关闭接线（用户裁定：暂不连接但保留并继续扩展实现）。
+	 * 置 false 时：观众端不发送任何交互/控制包、不进入共享 G/J 绑定、不吞键鼠；
+	 * owner 端也不处理入站交互包；协议类型/注入/指针锁/相对位移代码原样保留，
+	 * 后续改 true 即可重新启用。
+	 */
+	public static final boolean REMOTE_CONTROL_ENABLED = false;
+
+	public static boolean isRemoteControlEnabled() {
+		return REMOTE_CONTROL_ENABLED;
+	}
+
 	/** owner 侧：远程控制会话中且应用请求了 pointer lock 的共享窗口（仅客户端线程读写）。 */
 	private static final java.util.Set<Long> remoteLockedPointerHandles = ConcurrentHashMap.newKeySet();
+
+	// v1.6.21：无损大帧分片重组（按 windowHandle/frameSeq；全局总字节上限防恶意服务端 OOM）
+	private static final int MAX_PARTIAL_FRAMES = 16;
+	private static final long MAX_PARTIAL_BYTES = 128L * 1024 * 1024;
+	private static final Map<Long, PartialImage> partialImages = new ConcurrentHashMap<>();
+	private static final Object partialLock = new Object();
+	private static long partialBytes = 0;
+	private static final class PartialImage {
+		final int frameSeq, chunkCount, totalBytes;
+		final byte[] data;
+		final boolean[] received;
+		final long createdMs = System.currentTimeMillis();
+		int receivedCount = 0;
+		PartialImage(int frameSeq, int chunkCount, int totalBytes) {
+			this.frameSeq = frameSeq;
+			this.chunkCount = chunkCount;
+			this.totalBytes = totalBytes;
+			this.data = new byte[totalBytes];
+			this.received = new boolean[chunkCount];
+		}
+	}
+	private static void clearPartialImages() {
+		synchronized(partialLock) {
+			partialImages.clear();
+			partialBytes = 0;
+		}
+	}
+	private static void clearPartialImage(long handle) {
+		synchronized(partialLock) {
+			PartialImage removed = partialImages.remove(handle);
+			if(removed != null) partialBytes -= removed.totalBytes;
+			if(partialBytes < 0) partialBytes = 0;
+		}
+	}
 	
 	// 远程窗口缓存: windowHandle -> WindowInfo
 	private static final Map<Long, WindowInfo> remoteWindows = new ConcurrentHashMap<>();
@@ -221,6 +267,13 @@ public class SharedWindowClientHandler {
 				handleWindowImageUpdate(payload);
 			});
 		});
+
+		// v1.6.21：无损大帧分片接收与重组
+		ClientPlayNetworking.registerGlobalReceiver(SharedWindowImageChunkPayload.TYPE, (payload, ctx) -> {
+			ctx.client().execute(() -> {
+				handleWindowImageChunk(payload);
+			});
+		});
 		
 		// 处理共享窗口音频（OpenAL 流式播放；netty 线程收到 → enqueue 内部转主线程）
 		ClientPlayNetworking.registerGlobalReceiver(SharedWindowAudioPayload.TYPE, (payload, ctx) -> {
@@ -284,6 +337,7 @@ public class SharedWindowClientHandler {
 					wlc.remoteWindowRenderer.clearState();
 				}
 				pendingAudio.clear(); // ⑦ 断线清空暂存音频
+				clearPartialImages();
 				remoteWindows.clear();
 				dev.evvie.waylandcraft.utils.ShutdownTrace.stage(21, "暂存音频/远程窗口表已清，纹理+OpenAL 释放已投递渲染线程");
 				client.execute(() -> {
@@ -328,6 +382,7 @@ public class SharedWindowClientHandler {
 					}
 				}
 				if(!stillListed) {
+					clearPartialImage(handle);
 					instance.remoteWindowRenderer.destroyTexture(handle);
 					instance.remoteWindowRenderer.removeWindow(handle); // ⑦ 丢 playout 流与缓冲
 					pendingAudio.remove(handle);
@@ -377,6 +432,64 @@ public class SharedWindowClientHandler {
 		updateSharedDisplay(info);
 	}
 	
+	/**
+	 * v1.6.21：大无损帧分片重组（客户端线程执行）。同一窗口只保留一个在途
+	 * frameSeq；收齐后转换为正常 SharedWindowImagePayload 走原更新路径。
+	 */
+	private static void handleWindowImageChunk(SharedWindowImageChunkPayload p) {
+		if(!remoteWindows.containsKey(p.windowHandle())) return;
+		int len = p.chunkData() == null ? 0 : p.chunkData().length;
+		if(p.width() < 1 || p.width() > 8192 || p.height() < 1 || p.height() > 8192
+				|| !SharedWindowImageChunkPayload.isChunkShapeValid(p.chunkIndex(), p.chunkCount(), p.chunkOffset(),
+				p.totalBytes(), len, len)) {
+			return;
+		}
+		byte[] assembled = null;
+		synchronized(partialLock) {
+			PartialImage part = partialImages.get(p.windowHandle());
+			if(part == null || part.frameSeq != p.frameSeq() || part.chunkCount != p.chunkCount()
+					|| part.totalBytes != p.totalBytes()) {
+				if(part != null) {
+					partialImages.remove(p.windowHandle());
+					partialBytes -= part.totalBytes;
+				}
+				if(partialImages.size() >= MAX_PARTIAL_FRAMES || partialBytes + p.totalBytes() > MAX_PARTIAL_BYTES) {
+					// 淘汰最旧/全部超额条目，保证有界
+					var it = partialImages.entrySet().iterator();
+					while(it.hasNext() && (partialImages.size() >= MAX_PARTIAL_FRAMES
+							|| partialBytes + p.totalBytes() > MAX_PARTIAL_BYTES)) {
+						var e = it.next();
+						partialBytes -= e.getValue().totalBytes;
+						it.remove();
+					}
+				}
+				if(partialImages.size() >= MAX_PARTIAL_FRAMES || partialBytes + p.totalBytes() > MAX_PARTIAL_BYTES) {
+					return;
+				}
+				part = new PartialImage(p.frameSeq(), p.chunkCount(), p.totalBytes());
+				partialImages.put(p.windowHandle(), part);
+				partialBytes += part.totalBytes;
+			}
+			int idx = p.chunkIndex();
+			if(idx < 0 || idx >= part.chunkCount) return;
+			if(!part.received[idx]) {
+				if(p.chunkOffset() + len > part.data.length) return;
+				System.arraycopy(p.chunkData(), 0, part.data, p.chunkOffset(), len);
+				part.received[idx] = true;
+				part.receivedCount++;
+			}
+			if(part.receivedCount == part.chunkCount) {
+				partialImages.remove(p.windowHandle(), part);
+				partialBytes -= part.totalBytes;
+				if(partialBytes < 0) partialBytes = 0;
+				assembled = part.data;
+			}
+		}
+		if(assembled != null) {
+			handleWindowImageUpdate(p.toImagePayload(assembled));
+		}
+	}
+
 	/**
 	 * 处理窗口图像更新
 	 */
@@ -477,6 +590,7 @@ public class SharedWindowClientHandler {
 	 */
 	private static void dismantleWindow(long windowHandle) {
 		remoteWindows.remove(windowHandle);
+		clearPartialImage(windowHandle);
 		WaylandCraft instance = WaylandCraft.instance;
 		if(instance != null) {
 			if(instance.remoteWindowRenderer != null) {
@@ -725,6 +839,7 @@ public class SharedWindowClientHandler {
 	 */
 	public static void sendInteraction(long windowHandle, SharedWindowInteractionPayload.InteractionType type,
 			double x, double y, int button, int key) {
+		if(!REMOTE_CONTROL_ENABLED) return; // v1.6.21 远程控制未接线
 		UUID senderUUID = Minecraft.getInstance().player != null ? Minecraft.getInstance().player.getUUID() : null;
 		SharedWindowInteractionPayload payload = new SharedWindowInteractionPayload(
 			windowHandle, type, x, y, button, key, senderUUID
@@ -765,6 +880,7 @@ public class SharedWindowClientHandler {
 	 * framebuffer 偏移修正），来源是远端玩家不可信，注入前必须钳位（P1-8）。
 	 */
 	private static void handleInteraction(SharedWindowInteractionPayload payload) {
+		if(!REMOTE_CONTROL_ENABLED) return; // v1.6.21 远程控制未接线
 		WaylandCraft wlc = WaylandCraft.instance;
 		if(wlc == null || wlc.windowShareManager == null) {
 			return;

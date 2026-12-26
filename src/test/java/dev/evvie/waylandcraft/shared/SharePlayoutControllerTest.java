@@ -42,6 +42,8 @@ class SharePlayoutControllerTest {
 	void corruptNegativeFallsBackToAutoStart() {
 		// 设置文件被外部改成非法 -5：保守回 14s（绝不回 0 造成卡顿回归）
 		assertEquals(14_000, SharePlayoutController.resolveDelayMs(-5));
+		assertEquals(240_000, SharePlayoutController.resolveDelayMs(240_000), "手动档可到 4 分钟以上（用户接受高延迟换 1:1）");
+		assertEquals(300_000, SharePlayoutController.resolveDelayMs(300_000), "手动档上限 5 分钟");
 	}
 	
 	// ===== 共享 playout 时钟 =====

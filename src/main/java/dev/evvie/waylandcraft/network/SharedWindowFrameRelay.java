@@ -55,6 +55,35 @@ public class SharedWindowFrameRelay {
 
 	/** 按 windowHandle 缓存每个窗口的最新帧；put 覆盖旧帧 = 丢中间帧 */
 	private final Map<Long, SharedWindowImagePayload> latestFrames = new ConcurrentHashMap<>();
+	/** v1.6.21：按 windowHandle 缓存最新无损大帧分片组（整帧转发；新帧/单包帧互斥替换） */
+	private final Map<Long, ChunkFrame> latestChunkFrames = new ConcurrentHashMap<>();
+	/** 准入/替换/分片累计串行化（netty 线程可能多连接并发；仅包级临界区，不阻塞转发） */
+	private final Object acceptLock = new Object();
+	private static final long CHUNK_FRAME_STALE_MS = 120_000;
+
+	/** 一个待转发大帧的分片集合（完整覆盖后才进入转发；新帧到达整体替换）。 */
+	private static final class ChunkFrame {
+		final long frameSeq;
+		final int chunkCount;
+		final int totalBytes;
+		final long createdMs = System.currentTimeMillis();
+		final SharedWindowImageChunkPayload[] chunks;
+		long bufferedBytes;
+		ChunkFrame(long frameSeq, int chunkCount, int totalBytes) {
+			this.frameSeq = frameSeq;
+			this.chunkCount = chunkCount;
+			this.totalBytes = totalBytes;
+			this.chunks = new SharedWindowImageChunkPayload[chunkCount];
+		}
+		boolean complete() {
+			long sum = 0;
+			for(SharedWindowImageChunkPayload p : chunks) {
+				if(p == null) return false;
+				sum += p.chunkData().length;
+			}
+			return sum == totalBytes;
+		}
+	}
 
 	/** MC CustomPacketPayload 约 2MB 包大小上限保护：超过该字节数入口即丢 */
 	static final int MAX_FRAME_BYTES = 1_900_000;
@@ -80,7 +109,10 @@ public class SharedWindowFrameRelay {
 	/** P1-3：线程池被拒的一次性 WARN 标志（每次重建复位） */
 	private final AtomicBoolean shutdownWarned = new AtomicBoolean(false);
 
-	/** 只在服务端线程读写 */
+	/** v1.6.21：事件驱动转发——receiver 入缓存即 signal 服务端线程立即 drain（不再等 2 tick/20fps 批） */
+	private volatile MinecraftServer serverRef;
+	private final AtomicBoolean pendingSignal = new AtomicBoolean(false);
+	/** 保留 tick 仅作兜底（serverRef 尚未建立/不完整分片过期清理） */
 	private int tickCounter = 0;
 
 	/** P1-2：慢观察者追踪（转发线程读写） */
@@ -113,6 +145,17 @@ public class SharedWindowFrameRelay {
 		return width >= 1 && width <= MAX_FRAME_DIM
 			&& height >= 1 && height <= MAX_FRAME_DIM
 			&& dataLength >= 0 && dataLength <= MAX_FRAME_BYTES;
+	}
+
+	/**
+	 * v1.6.21 纯函数：分片入口元数据校验（尺寸/分片形状/总字节/单片长度）。
+	 */
+	static boolean isChunkAcceptable(SharedWindowImageChunkPayload p, int chunkLength) {
+		if(p == null || p.chunkData() == null || chunkLength != p.chunkData().length) return false;
+		if(p.width() < 1 || p.width() > MAX_FRAME_DIM || p.height() < 1 || p.height() > MAX_FRAME_DIM) return false;
+		if(p.totalBytes() < 1 || p.totalBytes() > SharedWindowImageChunkPayload.MAX_TOTAL_BYTES) return false;
+		return SharedWindowImageChunkPayload.isChunkShapeValid(p.chunkIndex(), p.chunkCount(), p.chunkOffset(),
+			p.totalBytes(), chunkLength, chunkLength);
 	}
 
 	/** 只在服务端线程读写 */
@@ -151,10 +194,34 @@ public class SharedWindowFrameRelay {
 	 * 新会话首个 tick 自动重建——断线重进世界不再永久黑屏。
 	 */
 	public void register() {
+		ServerLifecycleEvents.SERVER_STARTING.register(server -> serverRef = server);
 		ServerTickEvents.END_SERVER_TICK.register(this::onServerTick);
-		ServerLifecycleEvents.SERVER_STOPPING.register(server -> shutdownExecutors());
+		ServerLifecycleEvents.SERVER_STOPPING.register(server -> {
+			serverRef = null;
+			pendingSignal.set(false);
+			shutdownExecutors();
+		});
 		// P2-5：会话完全停止后清缓存与统计，不跨会话残留
 		ServerLifecycleEvents.SERVER_STOPPED.register(server -> clear());
+	}
+
+	/** v1.6.21：入缓存后立即调度一次服务端 drain（coalesce 同批到达；不等 50ms tick）。 */
+	private void signalDrain() {
+		MinecraftServer server = serverRef;
+		if(server == null) return;
+		if(pendingSignal.compareAndSet(false, true)) {
+			try {
+				server.execute(this::drainFromSignal);
+			} catch(Throwable t) {
+				pendingSignal.set(false);
+			}
+		}
+	}
+
+	private void drainFromSignal() {
+		pendingSignal.set(false);
+		MinecraftServer server = serverRef;
+		if(server != null) drainNow(server);
 	}
 
 	/**
@@ -179,22 +246,74 @@ public class SharedWindowFrameRelay {
 			}
 			return false;
 		}
-		// 任务A-3：全局内存守卫（视频侧）——所有窗口最新帧缓存字节总和上限。
-		// 替换语义：现有总缓存 − 该窗口旧帧 + 新帧 ≤ 上限；超限拒收新帧（旧帧
-		// 保留 = 该窗口画面原地停留一拍），宁可不更新也不挤占其他窗口的缓冲预算。
-		// 弱一致：并发 accept 的求和基线可能略旧，守卫是背压上界而非精确配额。
-		SharedWindowImagePayload prev = latestFrames.get(payload.windowHandle());
-		long prevLen = prev == null ? 0 : prev.imageData().length;
-		if (!RelayMemoryGuard.videoAcceptAllowed(RelayMemoryGuard.totalBufferedBytes(), prevLen, dataLength)) {
-			droppedMemoryGuard.incrementAndGet();
-			if (ServerWarnThrottle.allow("frame-memory-guard:" + payload.windowHandle(), 5000)) {
-				WaylandCraftCommon.LOGGER.warn("[SERVER] frame dropped by global memory guard: handle=0x{} bytes={} buffered={}/{}",
-					Long.toHexString(payload.windowHandle()), dataLength,
-					RelayMemoryGuard.totalBufferedBytes(), RelayMemoryGuard.GLOBAL_BUFFER_BYTES_LIMIT);
+		synchronized(acceptLock) {
+			SharedWindowImagePayload prev = latestFrames.get(payload.windowHandle());
+			ChunkFrame oldChunks = latestChunkFrames.get(payload.windowHandle());
+			long prevLen = (prev == null ? 0 : prev.imageData().length) + (oldChunks == null ? 0 : oldChunks.bufferedBytes);
+			if (!RelayMemoryGuard.videoAcceptAllowed(RelayMemoryGuard.totalBufferedBytes(), prevLen, dataLength)) {
+				droppedMemoryGuard.incrementAndGet();
+				if (ServerWarnThrottle.allow("frame-memory-guard:" + payload.windowHandle(), 5000)) {
+					WaylandCraftCommon.LOGGER.warn("[SERVER] frame dropped by global memory guard: handle=0x{} bytes={} buffered={}/{}",
+						Long.toHexString(payload.windowHandle()), dataLength,
+						RelayMemoryGuard.totalBufferedBytes(), RelayMemoryGuard.GLOBAL_BUFFER_BYTES_LIMIT);
+				}
+				return false;
+			}
+			// 同一窗口最新表示互斥：单包帧替换掉未完成分片组
+			if (oldChunks != null) latestChunkFrames.remove(payload.windowHandle());
+			latestFrames.put(payload.windowHandle(), payload);
+		}
+		signalDrain();
+		return true;
+	}
+
+	/**
+	 * v1.6.21：接收发送端无损大帧分片。按窗口累计同一 frameSeq；新 frameSeq 或
+	 * 单包帧到达会替换旧组；总字节受全局内存守卫约束。
+	 */
+	public boolean acceptChunk(SharedWindowImageChunkPayload payload) {
+		int chunkLen = payload.chunkData() == null ? 0 : payload.chunkData().length;
+		if(!isChunkAcceptable(payload, chunkLen)) {
+			droppedBadDimensions.incrementAndGet();
+			if(ServerWarnThrottle.allow("chunk-reject:" + payload.windowHandle(), 5000)) {
+				WaylandCraftCommon.LOGGER.warn("[SERVER] image chunk rejected at intake: handle=0x{} idx={}/{} total={} len={}",
+					Long.toHexString(payload.windowHandle()), payload.chunkIndex(), payload.chunkCount(), payload.totalBytes(), chunkLen);
 			}
 			return false;
 		}
-		latestFrames.put(payload.windowHandle(), payload);
+		synchronized(acceptLock) {
+			SharedWindowImagePayload image = latestFrames.get(payload.windowHandle());
+			ChunkFrame existing = latestChunkFrames.get(payload.windowHandle());
+			boolean sameFrame = existing != null && existing.frameSeq == payload.frameSeq()
+				&& existing.chunkCount == payload.chunkCount() && existing.totalBytes == payload.totalBytes();
+			int idx = payload.chunkIndex();
+			long oldSlotLen = sameFrame && existing.chunks[idx] != null ? existing.chunks[idx].chunkData().length : 0;
+			long newWindowBytes = sameFrame ? existing.bufferedBytes - oldSlotLen + chunkLen : chunkLen;
+			long prevWindowBytes = (image == null ? 0 : image.imageData().length)
+				+ (existing != null ? existing.bufferedBytes : 0);
+			if(!RelayMemoryGuard.videoAcceptAllowed(RelayMemoryGuard.totalBufferedBytes(), prevWindowBytes, newWindowBytes)) {
+				droppedMemoryGuard.incrementAndGet();
+				if(ServerWarnThrottle.allow("chunk-memory-guard:" + payload.windowHandle(), 5000)) {
+					WaylandCraftCommon.LOGGER.warn("[SERVER] chunk dropped by global memory guard: handle=0x{} bytes={} buffered={}/{}",
+						Long.toHexString(payload.windowHandle()), chunkLen,
+						RelayMemoryGuard.totalBufferedBytes(), RelayMemoryGuard.GLOBAL_BUFFER_BYTES_LIMIT);
+				}
+				return false;
+			}
+			ChunkFrame target;
+			if(sameFrame) {
+				target = existing;
+			} else {
+				if(image != null) latestFrames.remove(payload.windowHandle());
+				if(existing != null) latestChunkFrames.remove(payload.windowHandle());
+				target = new ChunkFrame(payload.frameSeq(), payload.chunkCount(), payload.totalBytes());
+				latestChunkFrames.put(payload.windowHandle(), target);
+				newWindowBytes = chunkLen;
+			}
+			target.chunks[idx] = payload;
+			target.bufferedBytes = newWindowBytes;
+		}
+		signalDrain();
 		return true;
 	}
 
@@ -204,33 +323,51 @@ public class SharedWindowFrameRelay {
 		for (SharedWindowImagePayload p : latestFrames.values()) {
 			total += p.imageData().length;
 		}
+		for (ChunkFrame f : latestChunkFrames.values()) {
+			total += f.bufferedBytes;
+		}
 		return total;
 	}
 
 	/** 窗口注销时立即清掉缓存帧（防旧帧泄露给下一个复用 handle 的窗口） */
 	public void onWindowRemoved(long windowHandle) {
-		latestFrames.remove(windowHandle);
+		synchronized(acceptLock) {
+			latestFrames.remove(windowHandle);
+			latestChunkFrames.remove(windowHandle);
+		}
 	}
 
 	/**
 	 * Server thread 回调：只做轻量收集 + 分片提交，绝不 send。
 	 */
 	private void onServerTick(MinecraftServer server) {
-		tickCounter++;
-		if (tickCounter < RELAY_INTERVAL_TICKS) return;
-		tickCounter = 0;
-		if (latestFrames.isEmpty()) return;
+		serverRef = server;
+		// 事件驱动路径：正常已由 signalDrain 即时处理；tick 仅兜底（如 serverRef 刚建立）。
+		if(!pendingSignal.get() && (!latestFrames.isEmpty() || !latestChunkFrames.isEmpty())) {
+			if(pendingSignal.compareAndSet(false, true)) drainFromSignal();
+			return;
+		}
+		// 不完整分片过期清理（无新帧到达也要回收，防 64MB 缓存滞留）
+		long now = System.currentTimeMillis();
+		synchronized(acceptLock) {
+			Iterator<Map.Entry<Long, ChunkFrame>> it = latestChunkFrames.entrySet().iterator();
+			while(it.hasNext()) {
+				Map.Entry<Long, ChunkFrame> e = it.next();
+				ChunkFrame cf = e.getValue();
+				if(!cf.complete() && now - cf.createdMs > CHUNK_FRAME_STALE_MS) it.remove();
+			}
+		}
+	}
 
-		// P1-3：新会话（或首次）惰性创建转发线程池
+	/** 服务端线程：收集待转发（整帧/完整分片组）+ 玩家快照并分片提交（零 send）。 */
+	private void drainNow(MinecraftServer server) {
+		if(latestFrames.isEmpty() && latestChunkFrames.isEmpty()) return;
 		if (!executorsReady()) ensureExecutors();
 		ExecutorService[] executors = relayExecutors;
 		if (executors == null) return;
 
-		// 主线程读取玩家列表并快照（主线程自身不会并发修改，安全；转发线程用快照避免 CME）
 		List<ServerPlayer> players = new ArrayList<>(server.getPlayerList().getPlayers());
 
-		// P1-1：本轮 canSend 过滤（服务端线程执行，结果缓存本轮复用）。
-		// 能力≠权限：不因此撤销 VIEW 授权，只是对没注册接收器的连接不发送、计数观测。
 		Map<UUID, Boolean> capabilityCache = new HashMap<>();
 		List<ServerPlayer> capable = RelaySinks.selectCapable(
 			players,
@@ -239,29 +376,61 @@ public class SharedWindowFrameRelay {
 			player -> ServerPlayNetworking.canSend(player, SharedWindowImagePayload.TYPE));
 		long incapable = players.size() - capable.size();
 		if (incapable > 0) droppedNoCapability.addAndGet(incapable);
+		List<ServerPlayer> chunkCapable = null;
+		if(!latestChunkFrames.isEmpty()) {
+			chunkCapable = RelaySinks.selectCapable(
+				players,
+				ServerPlayer::getUUID,
+				new HashMap<>(),
+				player -> ServerPlayNetworking.canSend(player, SharedWindowImageChunkPayload.TYPE));
+		}
 
-		// P1-2：清掉已下线玩家的慢观察者 episode，防 map 泄漏
 		Map<UUID, ServerPlayer> online = new HashMap<>();
 		for (ServerPlayer player : players) online.put(player.getUUID(), player);
 		slowTracker.retainOnly(online.keySet());
-		// 任务A-2：分级状态同步清理（订阅登记由 SharedWindowServerHandler tick 清理）
 		ViewerLoadController.retainOnly(online.keySet());
 
-		// 收集待转发帧（迭代器逐个 remove，不用 clear()：并发 put 的新帧不会被误删）
 		List<SharedWindowImagePayload> frames = new ArrayList<>();
-		Iterator<Map.Entry<Long, SharedWindowImagePayload>> it = latestFrames.entrySet().iterator();
-		while (it.hasNext()) {
-			Map.Entry<Long, SharedWindowImagePayload> frameEntry = it.next();
-			it.remove();
-			frames.add(frameEntry.getValue());
+		List<ChunkFrame> chunkFrames = new ArrayList<>();
+		List<Long> chunkHandles = new ArrayList<>();
+		long nowCollect = System.currentTimeMillis();
+		synchronized(acceptLock) {
+			Iterator<Map.Entry<Long, SharedWindowImagePayload>> it = latestFrames.entrySet().iterator();
+			while (it.hasNext()) {
+				Map.Entry<Long, SharedWindowImagePayload> frameEntry = it.next();
+				it.remove();
+				frames.add(frameEntry.getValue());
+			}
+			Iterator<Map.Entry<Long, ChunkFrame>> cit = latestChunkFrames.entrySet().iterator();
+			while (cit.hasNext()) {
+				Map.Entry<Long, ChunkFrame> ce = cit.next();
+				ChunkFrame cf = ce.getValue();
+				if(cf.complete()) {
+					cit.remove();
+					chunkFrames.add(cf);
+					chunkHandles.add(ce.getKey());
+				} else if(nowCollect - cf.createdMs > CHUNK_FRAME_STALE_MS) {
+					cit.remove();
+				}
+			}
 		}
-		if (frames.isEmpty()) return;
+		if (frames.isEmpty() && chunkFrames.isEmpty()) return;
 
-		// 按窗口 hash 分片提交：同窗口同一线程（帧序不丢），异窗口并行。
 		for (SharedWindowImagePayload payload : frames) {
 			int shard = (int) (payload.windowHandle() & 0x7fffffff) % RELAY_THREADS;
 			try {
 				executors[shard].execute(() -> relayFrame(server, capable, payload));
+			} catch (RejectedExecutionException e) {
+				handleRejected();
+			}
+		}
+		final List<ServerPlayer> chunkTargets = chunkCapable == null ? List.of() : chunkCapable;
+		for(int i = 0; i < chunkFrames.size(); i++) {
+			final long handle = chunkHandles.get(i);
+			final ChunkFrame cf = chunkFrames.get(i);
+			int shard = (int) (handle & 0x7fffffff) % RELAY_THREADS;
+			try {
+				executors[shard].execute(() -> relayChunkFrame(server, chunkTargets, handle, cf));
 			} catch (RejectedExecutionException e) {
 				handleRejected();
 			}
@@ -365,6 +534,71 @@ public class SharedWindowFrameRelay {
 		}
 	}
 
+	/** v1.6.21：转发完整大帧的所有分片（同窗口同分片线程内顺序发送；整帧替换语义不变）。 */
+	private void relayChunkFrame(MinecraftServer server, List<ServerPlayer> capable, long windowHandle, ChunkFrame frame) {
+		SharedWindowManager manager = WaylandCraftCommon.instance.sharedWindowManager;
+		SharedWindowEntry entry = manager.getWindow(windowHandle);
+		if(entry == null) return;
+		UUID senderUUID = entry.getOwnerUUID();
+		int forwarded = 0;
+		long now = System.currentTimeMillis();
+		boolean overLimit = RelayMemoryGuard.isOverLimit();
+		for (ServerPlayer player : capable) {
+			UUID uuid = player.getUUID();
+			if (uuid.equals(senderUUID)) continue;
+			if (!manager.effectivePermission(entry, uuid, now).hasPermission(WindowPermission.VIEW)) continue;
+			if (!RelaySinks.isChannelWritable(player)) {
+				skippedUnwritable.incrementAndGet();
+				boolean slowEvent = slowTracker.observeUnwritable(uuid, now);
+				ViewerLoadController.observeUnwritable(uuid, now, slowEvent);
+				if (slowEvent) {
+					slowViewerEvents.incrementAndGet();
+					WaylandCraftCommon.LOGGER.info("[SERVER] slow viewer {} on window 0x{}: unwritable >1s, frames being skipped",
+						uuid, Long.toHexString(windowHandle));
+				}
+				continue;
+			}
+			slowTracker.observeWritable(uuid);
+			ViewerLoadController.observeWritable(uuid, now);
+			if (!ViewerSubscriptions.isDelivered(uuid, windowHandle)) {
+				skippedNotSubscribed.incrementAndGet();
+				continue;
+			}
+			if (!ViewerLoadController.trySendVideo(uuid, now)) {
+				skippedLoadLevel.incrementAndGet();
+				continue;
+			}
+			if (overLimit && ViewerLoadController.levelOf(uuid) > ViewerLoadController.LEVEL_NORMAL) {
+				skippedOverLimit.incrementAndGet();
+				continue;
+			}
+			for(SharedWindowImageChunkPayload chunk : frame.chunks) {
+				ServerPlayNetworking.send(player, chunk);
+			}
+			forwarded++;
+		}
+		totalFrames.incrementAndGet();
+		totalBytes.addAndGet(frame.totalBytes);
+		totalSends.addAndGet(forwarded);
+		synchronized (statsLock) {
+			statsFrames++;
+			statsBytes += frame.totalBytes;
+			statsReceivers += forwarded;
+			long nowMs = System.currentTimeMillis();
+			if (nowMs - statsWindowStartMs >= 1000) {
+				if (statsFrames > 0 && dev.evvie.waylandcraft.utils.WcLogging.verbose()) {
+					WaylandCraftCommon.LOGGER.info("[SERVER] relay stats ({}ms): {} frames, {} KB/s, {} sends, skip_unwritable={} slow_viewers={}",
+						nowMs - statsWindowStartMs, statsFrames, String.format("%.1f", statsBytes / 1024.0), statsReceivers,
+						skippedUnwritable.get(), slowViewerEvents.get());
+				}
+				statsWindowStartMs = nowMs;
+				statsFrames = 0; statsBytes = 0; statsReceivers = 0;
+			}
+		}
+		WaylandCraftCommon.LOGGER.debug("[SERVER] forwarded chunked image from {} to {} players ({} chunks, {} bytes)",
+			senderUUID, forwarded, frame.chunkCount, frame.totalBytes);
+	}
+
 	/** ⑥ 1 秒聚合转发统计 */
 	private final Object statsLock = new Object();
 	private long statsWindowStartMs = System.currentTimeMillis();
@@ -389,7 +623,10 @@ public class SharedWindowFrameRelay {
 
 	/** P2-5：SERVER_STOPPED 清缓存与统计，防止跨会话残留 */
 	public void clear() {
-		latestFrames.clear();
+		synchronized(acceptLock) {
+			latestFrames.clear();
+			latestChunkFrames.clear();
+		}
 		slowTracker.clear();
 		tickCounter = 0;
 		totalFrames.set(0);

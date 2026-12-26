@@ -66,16 +66,16 @@ public class RemoteWindowRenderer {
 	
 	private final Map<Long, TextureEntry> textureCache = new ConcurrentHashMap<>();
 	
-	private static final int MAX_CACHED_TEXTURES = 50;
+	private static final int MAX_CACHED_TEXTURES = 24; // v1.6.21：观众最多 16 条交付流，24 留余量且硬淘汰防内存膨胀
 	private static final int CLEANUP_INTERVAL = 600;
-	private int tickCounter = 0;
+	private long lastCleanupMs = System.currentTimeMillis();
 	
 	// === ⑦ playout 缓冲状态 ===
 	/** 每窗口一个压缩帧环形队列 + playout 时钟估计。锁：synchronized(stream) */
 	private final Map<Long, BufferedStream> streamsByWindow = new ConcurrentHashMap<>();
 	/** 每窗口解码结果队列（容量 DECODED_QUEUE_CAPACITY，满则丢最旧） */
 	private final Map<Long, ArrayDeque<DecodedFrame>> decodedByWindow = new ConcurrentHashMap<>();
-	private static final int DECODED_QUEUE_CAPACITY = 3;
+	private static final int DECODED_QUEUE_CAPACITY = 2; // v1.6.21：解码结果只留 2 帧，playout 压缩队列已负责缓冲
 	/**
 	 * P2#14（v1.6.2）：decoded 队列的**字节**预算。旧实现只按条数封顶（3×N 窗），
 	 * 无字节账：64 条流 × 3 × 单帧上限 ~71MB ≈ 理论 13.6GB int[] 驻留。现在入队
@@ -120,7 +120,7 @@ public class RemoteWindowRenderer {
 	 * 每窗只保留最近上传的一帧源数据（ARGB int[]），用于 /wl brightness
 	 * 变更后立即按新亮度重传；超限时清掉其他窗口源缓存，绝不无限增长内存。
 	 */
-	private static final long MAX_RETAINED_SOURCE_BYTES = 64L * 1024L * 1024L;
+	private static final long MAX_RETAINED_SOURCE_BYTES = 32L * 1024L * 1024L;
 	private long retainedSourceBytes = 0L;
 	/** stream 上限告警节流（10s 一条，避免丢帧风暴刷屏） */
 	private volatile long lastStreamCapWarnMs = 0;
@@ -153,9 +153,8 @@ public class RemoteWindowRenderer {
 	public RemoteWindowRenderer() {
 		LOGGER.info("RemoteWindowRenderer initialized (playout buffer)");
 		// 客户端 tick 运行在渲染/GL 线程：在这里推进解码调度并上传
-		if(TICK_HOOK_REGISTERED.compareAndSet(false, true)) {
-			ClientTickEvents.END_CLIENT_TICK.register(mc -> tick());
-		}
+		// v1.6.21：不再挂 20Hz ClientTickEvents——WaylandCraft.update() 每渲染帧调 tick()，
+		// 解除上传 20Hz 上限（playout/像素预算语义不变）。
 	}
 	
 	/**
@@ -303,30 +302,41 @@ public class RemoteWindowRenderer {
 	private void decodeWindow(BufferedStream stream, CompressedFrame job) {
 		long decodeStartMs = System.currentTimeMillis();
 		try {
-			int[] argbPixels;
+			byte[] rgbaPixels;
 			int decodedW, decodedH;
-			try {
-				BufferedImage bufferedImage = ImageIO.read(new ByteArrayInputStream(job.jpegData));
-				if(bufferedImage == null) {
-					LOGGER.warn("ImageIO.read returned null ({} bytes)", job.jpegData.length);
+			boolean wcl = LosslessCodec.isLossless(job.jpegData);
+			if(wcl) {
+				LosslessCodec.Decoded decoded = LosslessCodec.decode(job.jpegData);
+				if(decoded == null) {
+					LOGGER.warn("Reject corrupt WCL1 lossless frame ({} bytes)", job.jpegData.length);
 					return;
 				}
-				decodedW = bufferedImage.getWidth();
-				decodedH = bufferedImage.getHeight();
-				// P1-7：恶意 JPEG 头可声称 40000×40000（1KB 文件 → 解出 16 亿像素）。
-				// 在分配 int[]/纹理前拒绝超限尺寸（getRGB 与 createTexture 都不做尺寸校验）。
-				if(!decodedDimensionsAllowed(decodedW, decodedH)) {
-					LOGGER.warn("Reject decoded frame {}x{} (over pixel cap) from window stream", decodedW, decodedH);
+				decodedW = decoded.width();
+				decodedH = decoded.height();
+				rgbaPixels = decoded.rgba();
+			} else {
+				// 兼容旧发送端/旧协议：JPEG/PNG 走 ImageIO，再转 RGBA byte[]（新管线只认一种布局）
+				try {
+					BufferedImage bufferedImage = ImageIO.read(new ByteArrayInputStream(job.jpegData));
+					if(bufferedImage == null) {
+						LOGGER.warn("ImageIO.read returned null ({} bytes)", job.jpegData.length);
+						return;
+					}
+					decodedW = bufferedImage.getWidth();
+					decodedH = bufferedImage.getHeight();
+					if(!decodedDimensionsAllowed(decodedW, decodedH)) {
+						LOGGER.warn("Reject decoded frame {}x{} (over pixel cap) from window stream", decodedW, decodedH);
+						return;
+					}
+					int[] argb = bufferedImage.getRGB(0, 0, decodedW, decodedH, null, 0, decodedW);
+					rgbaPixels = argbToRgbaBytes(argb);
+				} catch(Exception e) {
+					LOGGER.error("Failed to decode legacy image ({} bytes) on worker thread", job.jpegData.length, e);
 					return;
 				}
-				// 批量获取所有像素（1次调用）
-				argbPixels = bufferedImage.getRGB(0, 0, decodedW, decodedH, null, 0, decodedW);
-			} catch(Exception e) {
-				LOGGER.error("Failed to decode JPEG ({} bytes) on worker thread", job.jpegData.length, e);
-				return;
 			}
 			
-			offerDecoded(stream, new DecodedFrame(stream.windowHandle, job.x, job.y, decodedW, decodedH, argbPixels, job.captureTimestampMs, job.frameSeq));
+			offerDecoded(stream, new DecodedFrame(stream.windowHandle, job.x, job.y, decodedW, decodedH, rgbaPixels, job.captureTimestampMs, job.frameSeq));
 		} finally {
 			// ⑧ 解码卡死观测（>1.5s 一帧）：viewer 机器解码跟不上 → 自适应加深信号
 			long decodeMs = System.currentTimeMillis() - decodeStartMs;
@@ -354,7 +364,7 @@ public class RemoteWindowRenderer {
 
 	/** 解码帧的堆内字节（int[] 像素主体；对象头/元数据忽略不计）。 */
 	private static long decodedFrameBytes(DecodedFrame f) {
-		return (long) f.argbPixels.length * 4L;
+		return f.rgbaPixels == null ? 0L : (long) f.rgbaPixels.length;
 	}
 
 	/**
@@ -550,13 +560,13 @@ public class RemoteWindowRenderer {
 			// NativeImage 内存布局：每像素 4 字节，通道字节序 = A,B,G,R（pixel offset 0 = A 字节）
 			// 必须用 memPutByte 逐字节写入 — putInt 会按 JVM LE 字节序把 int 写为 [R,G,B,A],
 			// 索引 0 是 A 而不是 R，等于把通道对调，渲染出来全花。逐字节写 A,B,G,R 才行。
-			writeArgbPixelsToNative(ptr, frame.argbPixels, brightness);
+			writeRgbaPixelsToNative(ptr, frame.rgbaPixels, brightness);
 			
 			// 上传到 GPU（不重建纹理对象，不重新 register）
 			entry.texture.upload();
 			entry.lastUpdate = System.currentTimeMillis();
 			entry.appliedBrightness = brightness;
-			retainSource(entry, frame.argbPixels);
+			retainSource(entry, frame.rgbaPixels);
 			
 		} catch(Exception e) {
 			LOGGER.error("Failed to update texture in-place for window 0x{}", Long.toHexString(windowHandle), e);
@@ -565,9 +575,9 @@ public class RemoteWindowRenderer {
 			entry = createTexture(windowHandle, decodedW, decodedH);
 			if(entry != null) {
 				try {
-					writePixelsAndUpload(entry, frame.argbPixels, brightness);
+					writePixelsAndUpload(entry, frame.rgbaPixels, brightness);
 					entry.appliedBrightness = brightness;
-					retainSource(entry, frame.argbPixels);
+					retainSource(entry, frame.rgbaPixels);
 				} catch(Exception e2) {
 					LOGGER.error("Fallback also failed", e2);
 				}
@@ -613,14 +623,14 @@ public class RemoteWindowRenderer {
 	/**
 	 * 写入像素并上传（用于首次创建和回退）
 	 */
-	private void writePixelsAndUpload(TextureEntry entry, int[] argbPixels, double brightness) {
+	private void writePixelsAndUpload(TextureEntry entry, byte[] rgbaPixels, double brightness) {
 		NativeImage nativeImage = entry.texture.getPixels();
 		if(nativeImage == null) return;
 		
 		long ptr = nativeImage.getPointer();
 		if(ptr == 0L) return;
 		
-		writeArgbPixelsToNative(ptr, argbPixels, brightness);
+		writeRgbaPixelsToNative(ptr, rgbaPixels, brightness);
 		entry.texture.upload();
 	}
 	
@@ -639,53 +649,58 @@ public class RemoteWindowRenderer {
 	 * 调用方，flushPendingUploads 由 tick 串行驱动），无需同步。
 	 * OOM（窗口极大时 scratch 分配失败）自动回退逐像素旧路径。
 	 */
-	private static int[] bulkConvScratch;
-	private static java.nio.ByteBuffer bulkConvBuf;
-	private static java.nio.IntBuffer bulkConvView;
-	
-	/** ⑧ 纯函数（可单测）：ARGB → NativeImage int 布局（字节 [R,G,B,A]） */
+	/** v1.6.21：RGBA 字节 → NativeImage[RGBA] 直接内存布局（默认亮度=单次 bulk put，零转换） */
+	private static byte[] bulkRgbaScratch;
+
+	/** 纯函数：旧 ARGB int → NativeImage int 布局（保留给兼容单测/旧路径数学参考）。 */
 	static int argbToNativeInt(int argb) {
 		return (argb & 0xFF00FF00) | ((argb & 0xFF) << 16) | ((argb >>> 16) & 0xFF);
 	}
-	
-	private static void writeArgbPixelsToNative(long ptr, int[] argbPixels, double brightness) {
-		int n = argbPixels.length;
-		int[] lut = WindowBrightness.brightnessLut(brightness);
-		boolean identity = brightness == WindowBrightness.DEFAULT;
+
+	/** 纯函数：旧 int[] ARGB（ImageIO 旧发送端）→ RGBA byte[]。 */
+	static byte[] argbToRgbaBytes(int[] argb) {
+		if(argb == null) return new byte[0];
+		byte[] out = new byte[argb.length * 4];
+		for(int i = 0; i < argb.length; i++) {
+			int v = argb[i];
+			int p = i * 4;
+			out[p] = (byte)(v >>> 16);
+			out[p + 1] = (byte)(v >>> 8);
+			out[p + 2] = (byte)v;
+			out[p + 3] = (byte)(v >>> 24);
+		}
+		return out;
+	}
+
+	private static void writeRgbaPixelsToNative(long ptr, byte[] rgbaPixels, double brightness) {
+		if(rgbaPixels == null || rgbaPixels.length == 0) return;
+		int n = rgbaPixels.length;
 		try {
-			if(bulkConvScratch == null || bulkConvScratch.length < n) {
-				bulkConvScratch = new int[n];
+			if(brightness == WindowBrightness.DEFAULT) {
+				// 1:1 默认：RGBA 与 NativeImage.Format.RGBA 内存逐字节相同，直接 bulk put
+				MemoryUtil.memByteBuffer(ptr, n).put(rgbaPixels);
+				return;
 			}
-			int[] conv = bulkConvScratch;
-			if(identity) {
-				for(int i = 0; i < n; i++) {
-					conv[i] = argbToNativeInt(argbPixels[i]);
-				}
+			int[] lut = WindowBrightness.brightnessLut(brightness);
+			byte[] out = bulkRgbaScratch;
+			if(out == null || out.length < n) {
+				out = new byte[n];
+				bulkRgbaScratch = out;
 			}
-			else {
-				for(int i = 0; i < n; i++) {
-					int argb = argbPixels[i];
-					int a = argb & 0xFF000000;
-					int r = lut[(argb >>> 16) & 0xFF];
-					int g = lut[(argb >>> 8) & 0xFF];
-					int b = lut[argb & 0xFF];
-					conv[i] = argbToNativeInt(a | (r << 16) | (g << 8) | b);
-				}
+			for(int i = 0; i < n; i += 4) {
+				out[i] = (byte)lut[rgbaPixels[i] & 0xFF];
+				out[i + 1] = (byte)lut[rgbaPixels[i + 1] & 0xFF];
+				out[i + 2] = (byte)lut[rgbaPixels[i + 2] & 0xFF];
+				out[i + 3] = rgbaPixels[i + 3];
 			}
-			if(bulkConvBuf == null || bulkConvBuf.capacity() < n * 4) {
-				if(bulkConvBuf != null) MemoryUtil.memFree(bulkConvBuf);
-				bulkConvBuf = MemoryUtil.memAlloc(n * 4 + 4096);
-				bulkConvView = bulkConvBuf.asIntBuffer();
+			MemoryUtil.memByteBuffer(ptr, n).put(out, 0, n);
+		} catch(Throwable t) {
+			// 极端 OOM 回退逐字节（保持可显示）
+			bulkRgbaScratch = null;
+			long off = ptr;
+			for(int i = 0; i < n; i++) {
+				MemoryUtil.memPutByte(off++, rgbaPixels[i]);
 			}
-			bulkConvView.put(0, conv, 0, n);
-			MemoryUtil.memCopy(MemoryUtil.memAddress(bulkConvBuf), ptr, (long)n * 4);
-		} catch(OutOfMemoryError e) {
-			// 极端大帧：释放 scratch 回退逐像素（慢但可用的旧行为），下帧再试 bulk
-			if(bulkConvBuf != null) MemoryUtil.memFree(bulkConvBuf);
-			bulkConvBuf = null;
-			bulkConvView = null;
-			bulkConvScratch = null;
-			writeArgbPixelsToNativeScalar(ptr, argbPixels, lut);
 		}
 	}
 	
@@ -709,14 +724,18 @@ public class RemoteWindowRenderer {
 	 * 重写 NativeImage 并 upload。无源帧（超大帧未保留/已淘汰）时等下一帧
 	 * 到达自动按新亮度上传。
 	 */
+	private volatile double lastBrightnessSeen = Double.NaN;
+
 	private void refreshBrightnessIfNeeded() {
 		if(textureCache.isEmpty()) return;
 		double current = WindowBrightness.current();
+		if(Double.compare(current, lastBrightnessSeen) == 0) return;
+		lastBrightnessSeen = current;
 		for(TextureEntry entry : textureCache.values()) {
 			if(Double.compare(entry.appliedBrightness, current) == 0) continue;
 			try {
-				if(entry.sourceArgb != null) {
-					uploadSourceArgb(entry, entry.sourceArgb, current);
+				if(entry.sourceRgba != null) {
+					uploadSourceRgba(entry, entry.sourceRgba, current);
 					entry.appliedBrightness = current;
 				} else {
 					// 未保留源帧：标记为已尝试，下一帧 applyDecodedFrame
@@ -730,12 +749,12 @@ public class RemoteWindowRenderer {
 		}
 	}
 
-	private static boolean uploadSourceArgb(TextureEntry entry, int[] argb, double brightness) {
+	private static boolean uploadSourceRgba(TextureEntry entry, byte[] rgba, double brightness) {
 		NativeImage nativeImage = entry.texture.getPixels();
 		if(nativeImage == null || nativeImage.isClosed()) return false;
 		long ptr = nativeImage.getPointer();
 		if(ptr == 0L) return false;
-		writeArgbPixelsToNative(ptr, argb, brightness);
+		writeRgbaPixelsToNative(ptr, rgba, brightness);
 		entry.texture.upload();
 		entry.lastUpdate = System.currentTimeMillis();
 		return true;
@@ -746,26 +765,26 @@ public class RemoteWindowRenderer {
 	 * {@link #MAX_RETAINED_SOURCE_BYTES}）：超限时清掉其它窗口源缓存；单帧
 	 * 本身超限则不保留（下次该窗帧到达即用新亮度，仅静态画面延迟生效）。
 	 */
-	private void retainSource(TextureEntry entry, int[] argb) {
+	private void retainSource(TextureEntry entry, byte[] rgba) {
 		releaseSource(entry);
-		long bytes = argb != null ? (long) argb.length * 4L : 0L;
+		long bytes = rgba != null ? (long) rgba.length : 0L;
 		if(bytes <= 0L || bytes > MAX_RETAINED_SOURCE_BYTES) return;
 		if(retainedSourceBytes + bytes > MAX_RETAINED_SOURCE_BYTES) {
 			for(TextureEntry other : textureCache.values()) {
 				if(other == entry) continue;
-				if(other.sourceArgb != null) releaseSource(other);
+				if(other.sourceRgba != null) releaseSource(other);
 				if(retainedSourceBytes + bytes <= MAX_RETAINED_SOURCE_BYTES) break;
 			}
 		}
 		if(retainedSourceBytes + bytes > MAX_RETAINED_SOURCE_BYTES) return;
-		entry.sourceArgb = argb;
+		entry.sourceRgba = rgba;
 		retainedSourceBytes += bytes;
 	}
 
 	private void releaseSource(TextureEntry entry) {
-		if(entry.sourceArgb != null) {
-			retainedSourceBytes -= (long) entry.sourceArgb.length * 4L;
-			entry.sourceArgb = null;
+		if(entry.sourceRgba != null) {
+			retainedSourceBytes -= (long) entry.sourceRgba.length;
+			entry.sourceRgba = null;
 		}
 		if(retainedSourceBytes < 0L) retainedSourceBytes = 0L;
 	}
@@ -773,8 +792,8 @@ public class RemoteWindowRenderer {
 	@Nullable
 	private TextureEntry createTexture(long windowHandle, int width, int height) {
 		try {
-			if(textureCache.size() >= MAX_CACHED_TEXTURES) {
-				cleanupOldTextures();
+			while(textureCache.size() >= MAX_CACHED_TEXTURES) {
+				evictOldestTexture();
 			}
 			
 			NativeImage image = new NativeImage(width, height, false);
@@ -795,6 +814,30 @@ public class RemoteWindowRenderer {
 		}
 	}
 	
+	/** v1.6.21：纹理缓存硬上限——按 lastUpdate 淘汰最旧，避免 50+ 活跃窗口无界增长。 */
+	private void evictOldestTexture() {
+		long victim = -1;
+		long oldest = Long.MAX_VALUE;
+		for(Map.Entry<Long, TextureEntry> e : textureCache.entrySet()) {
+			long t = e.getValue().lastUpdate;
+			if(t < oldest) {
+				oldest = t;
+				victim = e.getKey();
+			}
+		}
+		if(victim < 0) return;
+		dropDecodedAccounting(victim);
+		TextureEntry entry = textureCache.remove(victim);
+		if(entry != null) {
+			releaseSource(entry);
+			try {
+				Minecraft.getInstance().getTextureManager().release(entry.location);
+			} catch(Throwable ignored) {}
+			LOGGER.debug("Evicted oldest remote texture 0x{} ({}x{}) to enforce cap {}",
+				Long.toHexString(victim), entry.width, entry.height, MAX_CACHED_TEXTURES);
+		}
+	}
+
 	public void destroyTexture(long windowHandle) {
 		// 只清纹理侧状态：playout 流与在途解码跨纹理重建保留（尺寸变化是合法事件，
 		// 缓冲/时钟估计不应因此清零）。窗口真正注销走 removeWindow()。
@@ -862,10 +905,12 @@ public class RemoteWindowRenderer {
 	
 	private void cleanupOldTextures() {
 		long now = System.currentTimeMillis();
-		long threshold = 30000;
+		// v1.6.21：事件驱动后心跳间隔 30s（静态共享帧），清理阈值必须明显大于
+		// 心跳+延迟，避免正常静态窗口纹理/流在两次心跳间被误回收。
+		long threshold = 180_000;
 		
 		// 同步清理无流量的陈旧流（发送端停发/注销未走 removeWindow 的兜底）
-		long streamThreshold = 60000;
+		long streamThreshold = 300_000;
 		for(Map.Entry<Long, BufferedStream> e : new ArrayList<>(streamsByWindow.entrySet())) {
 			BufferedStream stream = e.getValue();
 			long lastActivity;
@@ -895,7 +940,7 @@ public class RemoteWindowRenderer {
 		// v1.6.4 任务2：/wl brightness 变更后，用保留的上一帧源像素立即按新亮度重传
 		// （否则静态共享窗口要等下一帧到达才变亮/变暗）。
 		refreshBrightnessIfNeeded();
-		for(BufferedStream stream : new ArrayList<>(streamsByWindow.values())) {
+		for(BufferedStream stream : streamsByWindow.values()) {
 			if(stream.decodeInFlight) continue;
 			pumpStreamDecode(stream, now);
 		}
@@ -907,9 +952,8 @@ public class RemoteWindowRenderer {
 			samplePlayoutMetrics(now);
 		}
 		
-		tickCounter++;
-		if(tickCounter >= CLEANUP_INTERVAL) {
-			tickCounter = 0;
+		if(now - lastCleanupMs >= 30_000) {
+			lastCleanupMs = now;
 			cleanupOldTextures();
 		}
 	}
@@ -963,6 +1007,8 @@ public class RemoteWindowRenderer {
 		decodedByWindow.clear();
 		totalBufferedBytes.set(0);
 		totalDecodedBytes.set(0); // P2#14：decoded 字节账随流全清
+		bulkRgbaScratch = null;
+		lastBrightnessSeen = Double.NaN;
 		SharePlayoutController.forgetAllWindows(); // 断线重连：所有窗口共享时钟清零重新收敛
 		shutdownExecutor();
 	}
@@ -1038,16 +1084,17 @@ public class RemoteWindowRenderer {
 		final long windowHandle;
 		final int x, y;
 		final int width, height;
-		final int[] argbPixels;
+		/** v1.6.21：top-down RGBA 字节（与 NativeImage 内存布局一致，上传零转换零 scratch） */
+		final byte[] rgbaPixels;
 		final long captureTimestampMs;
 		final int frameSeq;
-		DecodedFrame(long windowHandle, int x, int y, int width, int height, int[] argbPixels, long captureTimestampMs, int frameSeq) {
+		DecodedFrame(long windowHandle, int x, int y, int width, int height, byte[] rgbaPixels, long captureTimestampMs, int frameSeq) {
 			this.windowHandle = windowHandle;
 			this.x = x;
 			this.y = y;
 			this.width = width;
 			this.height = height;
-			this.argbPixels = argbPixels;
+			this.rgbaPixels = rgbaPixels;
 			this.captureTimestampMs = captureTimestampMs;
 			this.frameSeq = frameSeq;
 		}
@@ -1061,8 +1108,8 @@ public class RemoteWindowRenderer {
 		volatile long lastUpdate;
 		/** v1.6.4 任务2：上帧上传时实际使用的窗口亮度（用于 /wl brightness 变更检测）。 */
 		double appliedBrightness = WindowBrightness.DEFAULT;
-		/** 最近一帧源像素（ARGB int[]），用于亮度变更即时重传。 */
-		int[] sourceArgb;
+		/** 最近一帧源像素（RGBA byte[]），用于亮度变更即时重传。 */
+		byte[] sourceRgba;
 		
 		TextureEntry(DynamicTexture texture, Identifier location, int width, int height) {
 			this.texture = texture;

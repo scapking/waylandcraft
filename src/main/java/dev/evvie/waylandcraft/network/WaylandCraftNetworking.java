@@ -47,6 +47,8 @@ public class WaylandCraftNetworking {
 		PayloadTypeRegistry.clientboundPlay().register(SharedWindowUpdatePayload.TYPE, SharedWindowUpdatePayload.CODEC);
 		PayloadTypeRegistry.clientboundPlay().register(SharedWindowImagePayload.TYPE, SharedWindowImagePayload.CODEC);
 		PayloadTypeRegistry.serverboundPlay().register(SharedWindowImagePayload.TYPE, SharedWindowImagePayload.CODEC);
+		PayloadTypeRegistry.clientboundPlay().register(SharedWindowImageChunkPayload.TYPE, SharedWindowImageChunkPayload.CODEC);
+		PayloadTypeRegistry.serverboundPlay().register(SharedWindowImageChunkPayload.TYPE, SharedWindowImageChunkPayload.CODEC);
 		PayloadTypeRegistry.serverboundPlay().register(SharedWindowInteractionPayload.TYPE, SharedWindowInteractionPayload.CODEC);
 		PayloadTypeRegistry.clientboundPlay().register(SharedWindowInteractionPayload.TYPE, SharedWindowInteractionPayload.CODEC);
 		PayloadTypeRegistry.clientboundPlay().register(SharedWindowPermissionPayload.TYPE, SharedWindowPermissionPayload.CODEC);
@@ -143,6 +145,22 @@ public class WaylandCraftNetworking {
 
 			// 校验通过：只把最新帧存入缓存（按 windowHandle 覆盖旧帧 = 丢中间帧）
 			frameRelay.acceptFrame(payload);
+		});
+
+		// v1.6.21：无损大帧分片接收（与整帧同一 owner 校验 + relay 缓存，按窗口整组转发）
+		ServerPlayNetworking.registerGlobalReceiver(SharedWindowImageChunkPayload.TYPE, (payload, ctx) -> {
+			ServerPlayer sender = ctx.player();
+			UUID senderUUID = sender.getUUID();
+			SharedWindowManager manager = WaylandCraftCommon.instance.sharedWindowManager;
+			SharedWindowEntry entry = manager.getWindow(payload.windowHandle());
+			if(entry == null || !entry.getOwnerUUID().equals(senderUUID)) {
+				if(ServerWarnThrottle.allow("chunk-reject-owner:" + senderUUID, 5000)) {
+					WaylandCraftCommon.LOGGER.warn("[SERVER] image chunk rejected: handle=0x{} ownerMatch={}",
+						Long.toHexString(payload.windowHandle()), entry != null && entry.getOwnerUUID().equals(senderUUID));
+				}
+				return;
+			}
+			frameRelay.acceptChunk(payload);
 		});
 
 		// tick 转发注册与 receiver 注册在同一初始化流程

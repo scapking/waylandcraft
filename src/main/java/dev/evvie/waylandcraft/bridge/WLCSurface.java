@@ -66,6 +66,13 @@ public class WLCSurface {
 	public int ySubpos = 0;
 	
 	private ArrayList<SurfaceDamage> damage = new ArrayList<>();
+
+	/**
+	 * v1.6.21 事件驱动渲染版本：任何会改变窗口合成结果的事件（buffer attach/
+	 * viewport/scale/damage/树更新）都递增此值；WindowFramebuffer 据此跳过
+	 * 无变化的整窗重合成，WindowShareManager 据此只捕获真正变化的内容。
+	 */
+	private long contentRevision = 1;
 	
 	protected WLCSurface(long handle) {
 		this.handle = handle;
@@ -86,12 +93,14 @@ public class WLCSurface {
 	}
 	
 	protected void destroy() {
+		contentRevision++;
 		if(buffer != null) buffer.release();
 	}
 	
 	// Attach a shared memory buffer
 	// The surface width and height are reset to the given buffer dimensions.
 	protected void attachShmBuffer(long ptr, int width, int height, int format, int stride) {
+		contentRevision++;
 		if(this.buffer != null) {
 			this.buffer.release();
 		}
@@ -103,6 +112,7 @@ public class WLCSurface {
 	// Attach a single pixel buffer
 	// The surface width and height are reset to 1.
 	protected void attachSinglePixelBuffer(byte r, byte g, byte b, byte a) {
+		contentRevision++;
 		if(this.buffer != null) {
 			this.buffer.release();
 		}
@@ -115,6 +125,7 @@ public class WLCSurface {
 	// The surface width and height are reset to the given buffer dimensions.
 	// Returns false if no DmabufTexture by that handle was found.
 	protected boolean attachDmabuf(long handle) {
+		contentRevision++;
 		if(this.buffer != null) {
 			this.buffer.release();
 		}
@@ -133,6 +144,7 @@ public class WLCSurface {
 	// Create and attach a new DmabufTexture
 	// MUST only be used when attachDmabuf returns false for this handle!
 	protected void attachNewDmabuf(long handle, long eglImage, int width, int height) {
+		contentRevision++;
 		DmabufTexture dmabuf = new DmabufTexture(handle, eglImage, width, height);
 		WaylandCraft.instance.bridge.addDmabuf(dmabuf);
 		
@@ -142,6 +154,7 @@ public class WLCSurface {
 	}
 	
 	protected void removeBuffer() {
+		contentRevision++;
 		if(buffer != null) buffer.release();
 		this.buffer = null;
 		this.width = this.height = 0;
@@ -150,21 +163,34 @@ public class WLCSurface {
 	// Set wl_surface.set_buffer_scale (physical px per logical px)
 	// JNI callback (bind_java_type: set_buffer_scale). 缺陷 3（v1.5.5）。
 	protected void setBufferScale(int scale) {
-		this.bufferScale = Math.max(1, scale);
+		int next = Math.max(1, scale);
+		if(next != this.bufferScale) {
+			contentRevision++;
+			this.bufferScale = next;
+		}
 	}
 
 	// Set viewport source dimensions
 	// Crops the surface to the specified rectangle.
 	protected void setViewportSrc(double x, double y, double width, double height) {
-		this.sourceView = new ViewportSource(x, y, width, height);
+		ViewportSource next = new ViewportSource(x, y, width, height);
+		int nextW = (int) width;
+		int nextH = (int) height;
+		if(!next.equals(this.sourceView) || !this.viewportApplied || nextW != this.width || nextH != this.height) {
+			contentRevision++;
+		}
+		this.sourceView = next;
 		this.viewportApplied = true;
-		this.width = (int) width;
-		this.height = (int) height;
+		this.width = nextW;
+		this.height = nextH;
 	}
 	
 	// Set viewport destination dimensions
 	// Overrides this surfaces width & height values.
 	protected void setViewportDst(int width, int height) {
+		if(!this.viewportApplied || this.width != width || this.height != height) {
+			contentRevision++;
+		}
 		this.viewportApplied = true;
 		this.width = width;
 		this.height = height;
@@ -175,6 +201,7 @@ public class WLCSurface {
 	}
 	
 	protected void addSurfaceDamage(int x, int y, int width, int height) {
+		contentRevision++;
 		this.damage.add(new SurfaceDamage(x, y, width, height));
 	}
 	
@@ -203,6 +230,16 @@ public class WLCSurface {
 		return damage;
 	}
 	
+	/** v1.6.21：合成/共享事件版本（任何内容/布局/格式变更递增）。 */
+	public long contentRevision() {
+		return contentRevision;
+	}
+
+	/** 测试接缝：模拟 native 更新直接置入字段后标记变化。 */
+	public void markContentChangedForTest() {
+		contentRevision++;
+	}
+
 	public int width() {
 		return width;
 	}

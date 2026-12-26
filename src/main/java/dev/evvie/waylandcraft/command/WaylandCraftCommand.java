@@ -721,7 +721,7 @@ public class WaylandCraftCommand {
 			"§b共享§r  share start/stop/info <窗|all> · share grant/revoke/acl <窗> <玩家> · share default · permission ...",
 			"§b设置§r  settings list [all] · settings set <键> <值> · escpress [2-20] · ime info · status",
 			"§b桌面§r  G 自由鼠标/点击换窗 · J 隐藏锁定 · ESC退出(G 3次/J 1次) · select <窗|none> [核心窗] · Super/Alt+滚轮 总览§r",
-			"§b远控§r  对准共享窗 G/J 远控（房主 /wl share grant <窗> <你> INTERACT）：G 自由鼠标 · J 隐藏锁定 · ESC G3/J1§r",
+			"§b远控§r  远程控制暂时关闭（实现保留）；共享无损 1:1 画质/色彩 · 事件驱动只发变化 · 延迟可调§r",
 			"§8示例§r  /wl autolaunch chrome zcode · /wl layout init · /wl layout cube · /wl resize terminal 800 600",
 			"§8说明§r  <窗> = 0x短句柄 / 4位实例别名 / 应用别名；/wl help all 查看全部命令与示例§r"
 		);
@@ -753,7 +753,8 @@ public class WaylandCraftCommand {
 			" §e/wl target <窗> bind|core§7 · 别名 §e/wl bind <窗>§7/§e/wl core <窗>§7 — 切键盘鼠标绑定/核心窗口§r",
 			" §eG 绑定§7 — 真实光标自由移动可离开窗口；点击其它窗口 → 该窗口与绑定窗换位并成为新绑定/核心；G 键作为普通按键输入窗口；连续 3 次 ESC 退出（G/J 键均不再取消绑定）§r",
 			" §eJ 绑定§7 — 隐藏并锁定鼠标在绑定窗口内（游戏模式）；J 键作为普通按键输入窗口；单次 ESC 立即退出§r",
-			" §e共享窗口远程控制§7 — 对准共享窗口按 G/J（需房主 §e/wl share grant <窗> <你> INTERACT§7；默认仅 VIEW）：G 真实光标可离开窗口、点击其它共享窗口切换控制；J 隐藏锁定在窗口内；键盘/鼠标/滚轮/拖拽/长按/组合键/指针锁游戏与本地同链路；ESC 退出 G 3 次 / J 1 次§r",
+			" §e共享窗口远程控制（v1.6.21 暂时关闭未接线）§7 — 实现/G-J/指针锁/协议全部保留待后续重新启用；本期共享为纯观看：WCL1 无损 1:1 像素/色彩（含 alpha）、事件驱动只捕获真实变化、大帧分片传输、无 JPEG/无缩放/无整帧轮询占用§r",
+			" §e共享延迟§7 — §e/wl settings set sharePlayoutDelayMs <毫秒|auto>§7：默认 auto（14–32s 自适应）；可手动到 300000ms（5 分钟），1:1 画质换延迟/流畅§r",
 			" §e/wl select [绑定窗|none] [核心窗|none]§7 — 一次指定绑定/核心（两个、一个或 none；select <窗> 同时指定两者；select 清空）§r",
 			" §eSuper/Win + 滚轮§7（或点按 Super / §eAlt+滚轮§7）— GNOME 风格窗口总览：实时内容大卡片+缩略条，左右循环切换，Enter/点击打开，Esc 取消；宿主 GNOME 抢占 Super 时用 Alt+滚轮§r",
 			" §e/wl childlayout [above|left|right|auto]§7 — 兼容设置（新子窗现默认直接替换主窗槽位、旧窗有序后移保持可见）§r",
@@ -764,7 +765,7 @@ public class WaylandCraftCommand {
 			" §e/wl layout on|off|toggle|status§7 — 开关/查看布局（半径按全部圈层真实窗口尺寸自动适配）§r",
 			" §e/wl layout list|add <窗>|remove <窗>|core <窗>§7 — 查看/手动指定布局窗口与核心窗口§r",
 			"§b▍共享与权限§r",
-			" §e/wl share start/stop/quality/preset/config/reset/info/resolution/stats <窗|all> [...]§7 — 窗口共享管理§r",
+			" §e/wl share start/stop/info/resolution/stats <窗|all> [...]§7 — 窗口共享管理（画质已锁定 WCL1 无损 1:1，scale/quality 兼容参数不再降质）§r",
 			" §e/wl share grant <窗> <玩家> [VIEW|INTERACT|CONTROL] [时长]§7（默认 VIEW；远程控制需 INTERACT）· §e/wl share revoke <窗> <玩家>§7 · §e/wl share acl [窗]§7 · §e/wl share default ask|allow|deny§r",
 			" §e/wl permission list|default|allow|deny|remove§7 — 共享权限管理（op ≥2）§r",
 			"§b▍坐标与设置§r",
@@ -1814,8 +1815,8 @@ public class WaylandCraftCommand {
 							return 0;
 						}
 					}
-					if(ms < -1 || ms > 32000) {
-						source.sendError(Component.literal("§c✘ sharePlayoutDelayMs 范围 -1..32000；-1/auto=按负载自适应 14–32s，0=低延迟旧行为，>0=手动毫秒§r"));
+					if(ms < -1 || ms > 300_000) {
+						source.sendError(Component.literal("§c✘ sharePlayoutDelayMs 范围 -1..300000；-1/auto=按负载自适应 14–32s，0=低延迟旧行为，>0=手动毫秒（可到 5 分钟）§r"));
 						return 0;
 					}
 					wlc.settingsManager.setIntSetting(WaylandCraftSettings.SHARE_PLAYOUT_DELAY_MS, ms);
@@ -3942,7 +3943,7 @@ public class WaylandCraftCommand {
 			source.sendFeedback(Component.literal(" §7Buffer: §e" + config.frameBuffer + " frames§r"));
 			source.sendFeedback(Component.literal(" §7Latency Comp: §e" + config.latencyComp + "ms§r"));
 			source.sendFeedback(Component.literal(" §7Prediction: §e" + config.prediction + "§r"));
-			source.sendFeedback(Component.literal(" §7Compression: §e" + config.compression + "§r"));
+			source.sendFeedback(Component.literal(" §7Compression: §e" + config.compression + " §8(实际固定 WCL1 无损 1:1)§r"));
 			source.sendFeedback(Component.literal(" §7Diff Threshold: §e" + String.format("%.3f", config.diffThreshold) + "§r"));
 		} else {
 			source.sendFeedback(Component.literal(" §7Using global config§r"));

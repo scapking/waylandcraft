@@ -17,8 +17,10 @@ import dev.evvie.waylandcraft.WaylandCraftCommon;
 import dev.evvie.waylandcraft.bridge.WLCToplevel;
 import dev.evvie.waylandcraft.network.SharedWindowClientHandler;
 import dev.evvie.waylandcraft.network.SharedWindowImagePayload;
+import dev.evvie.waylandcraft.network.SharedWindowImageChunkPayload;
 // B1：帧发送改走 SharedWindowClientHandler.sendIfConnected 统一收口，裸 ClientPlayNetworking 不再使用
 import dev.evvie.waylandcraft.render.SharedWindowDisplay;
+import dev.evvie.waylandcraft.render.WindowFramebuffer;
 import dev.evvie.waylandcraft.utils.WcLogging;
 import net.fabricmc.fabric.api.client.networking.v1.ClientPlayConnectionEvents;
 import net.minecraft.client.Minecraft;
@@ -68,8 +70,9 @@ public class WindowShareManager {
 	private boolean lastFrameOverLimit = false;
 	
 	// === 心跳帧 ===
-	// 无内容变化时，最多间隔这么久强制发一帧，保证接收端纹理持续刷新
-	private static final long HEARTBEAT_INTERVAL_MS = 2000;
+	// v1.6.21：事件驱动——无内容变化不发帧；仅长间隔用已编码帧（不重捕获/重编码）
+	// 兜底新加入观众能拿到静态窗口首帧。
+	private static final long HEARTBEAT_INTERVAL_MS = 30_000;
 	
 	// === JPEG 大小保护 / 编码耗时 ===
 	// 整帧 capture+encode（含降级重编码）超过 20ms 时 LOGGER.debug 输出，用于诊断发送端是否吃紧
@@ -84,7 +87,9 @@ public class WindowShareManager {
 		// maxBitrate=40000（40Mbps 宽松天花板）：它是画质自适应环的负载信号——
 		// 正常单窗/局域网永远用不满（≈不限速），仅多窗高画质并发时触发
 		// "降 fps → 降 quality"的自动降载（默认最高、按负载自动降低/提高）。
-		this.captureConfig = new ImageCapture.CaptureConfig(1.0f, 0.95f, 0, true, 40000, 3, 0, false, "jpeg", 0.02f);
+		// v1.6.21：默认无损一比一（scale 锁 1.0、不再做 JPEG 质量降级；无限码率，事件驱动
+		// 只发真实变化帧；延迟由 playout 缓冲吸收）。
+		this.captureConfig = new ImageCapture.CaptureConfig(1.0f, 1.0f, 0, true, 0, 3, 0, false, "lossless", 0.0f);
 		this.frameRateController = new FrameRateController();
 		this.diffUpdateManager = new DiffUpdateManager();
 		
@@ -276,7 +281,7 @@ public class WindowShareManager {
 	}
 	
 	public void update() {
-		if(clientMod == null || !sharingEnabled) return;
+		if(clientMod == null || !sharingEnabled || shareStates.isEmpty()) return;
 		
 		// 重置每秒码率计数器
 		long now = System.currentTimeMillis();
@@ -342,70 +347,75 @@ public class WindowShareManager {
 		}
 
 		ImageCapture.CaptureConfig effectiveConfig = state.getEffectiveConfig(captureConfig);
-		
-		// 帧率限制（maxFps<=0 无限制；带宽不足时按 adaptiveFpsFactor 动态下调）
-		int effectiveFps = effectiveConfig.maxFps <= 0 ? 0
-			: Math.max(1, Math.round(effectiveConfig.maxFps * adaptiveFpsFactor));
-		if(!frameRateController.shouldUpdate(state.windowHandle, effectiveFps)) {
-			return;
-		}
-		
-		// ⑧ 每窗口至多一帧编码在途（编码跟不上时自然丢新帧，不堆队列不压渲染线程）
-		if(state.encodeBusy) {
-			state.encodeDroppedFrames++;
-			return;
-		}
-		
-		// 获取本地窗口
 		WLCToplevel toplevel = getLocalWindow(state.windowHandle);
 		if(toplevel == null || !toplevel.isMapped() || toplevel.framebuffer == null) {
 			return;
 		}
-		
-		// scale 锁死为配置值（不再动态缩放 —— 远程跟本地渲染一致是底线）
-		float effectiveScale = effectiveConfig.scale;
-		
-		// === ⑧ 一次捕获：GPU 缩放 blit + PBO 异步回读进窗口 slot（bottom-up RGBA） ===
-		// slot 归还编码任务释放；双槽交替保证读到的始终是最新完成帧。
-		ImageCapture.RawFrame raw = ImageCapture.captureRawFrame(state.windowHandle, toplevel.framebuffer, effectiveScale);
-		if(raw == null) {
+		WindowFramebuffer fb = toplevel.framebuffer;
+
+		// === v1.6.21 事件驱动门：只有内容版本/窗口变换/配置变化才捕获； ===
+		// 编码仍在 Asynchronous executor，渲染线程零 encode/零整帧拷贝。
+		long version = fb.getRenderVersion();
+		long metaKey = waylandMetaKey(state, toplevel, fb, effectiveConfig);
+		long configKey = captureConfigKey(effectiveConfig);
+		boolean sameFrame = state.frameCount > 0
+			&& state.lastCapturedFramebuffer == fb
+			&& state.lastCapturedVersion == version
+			&& state.lastCapturedMetaKey == metaKey
+			&& state.lastCapturedConfigKey == configKey;
+		boolean settle = sameFrame && state.settlePending;
+		long nowMs = System.currentTimeMillis();
+		if(sameFrame && !settle) {
+			state.skippedFrames++;
+			if(nowMs - state.lastFrameSentTime <= HEARTBEAT_INTERVAL_MS) return;
+			// 心跳：复用上帧已编码 payload（不重捕获/不重编码），让后加入观众拿到静态画面
+			SharedWindowImagePayload cached = state.lastEncodedPayload;
+			if(cached != null) {
+				SharedWindowImagePayload hb = cached.withTiming(nowMs, (int) state.frameCount);
+				if(SharedWindowClientHandler.sendIfConnected(hb, "shared-window heartbeat")) {
+					state.lastEncodedPayload = hb;
+					state.lastFrameSentTime = nowMs;
+				}
+			}
 			return;
 		}
-		
-		// === 像素差异检测（⑧ 直接比对 slot 数据，不再第二次回读） ===
-		if(effectiveConfig.diffUpdate) {
-			if(!ImageCapture.hasSignificantChange(state.windowHandle, raw.buffer, effectiveConfig.diffThreshold)) {
-				// 无显著变化，跳过本帧
-				state.skippedFrames++;
-				// 心跳帧：长时间无变化时也强制发一帧，避免接收端纹理一直不刷新
-				// （也兜底 diff 基准帧因某种原因失效导致的永久静默）
-				long nowMs = System.currentTimeMillis();
-				if(nowMs - state.lastFrameSentTime <= HEARTBEAT_INTERVAL_MS) {
-					ImageCapture.releaseRawFrame(raw);
-					return;
-				}
-				state.skippedFrames = 0;
-			}
+
+		// 帧率限制（仅对显式 maxFps>0 生效；默认 0 = 事件驱动不限制）
+		int effectiveFps = effectiveConfig.maxFps <= 0 ? 0
+			: Math.max(1, Math.round(effectiveConfig.maxFps * adaptiveFpsFactor));
+		if(effectiveFps > 0 && !frameRateController.shouldUpdate(state.windowHandle, effectiveFps)) {
+			return;
 		}
-		
-		// === ⑧ meta 快照：MC/display/settings 状态只允许渲染线程读 ===
+		if(state.encodeBusy) {
+			state.encodeDroppedFrames++;
+			return;
+		}
+
+		// === 1:1 捕获：scale 强制 1.0（禁止缩略/JPEG 降级）；PBO 回读只进单槽 ===
+		ImageCapture.RawFrame raw = ImageCapture.captureRawFrame(state.windowHandle, fb, 1.0f);
+		if(raw == null) return;
+
+		// 记录本次捕获请求版本；PBO 双缓冲稳态返回上一请求帧内容，
+		// settlePending 让下一帧（即使内容不变）再捕获一次，确保最终画面精确落地。
+		state.lastCapturedFramebuffer = fb;
+		state.lastCapturedVersion = version;
+		state.lastCapturedMetaKey = metaKey;
+		state.lastCapturedConfigKey = configKey;
+		state.settlePending = !settle;
+
+		// === meta 快照（仅事件触发时构建，不再每帧分配） ===
 		EncodeJob job = new EncodeJob();
 		job.state = state;
 		job.raw = raw;
 		job.config = effectiveConfig;
-		job.captureTs = System.currentTimeMillis();
+		job.captureTs = nowMs;
 		job.frameSeq = (int) state.frameCount;
-		// 使用 framebuffer 原始尺寸（非缩放），接收端根据这个尺寸计算世界大小。
-		// 注意：必须是 framebuffer 尺寸（含 xoff/yoff 偏移的完整缓冲），
-		// 而不是 geometry 尺寸 —— 否则接收端四边形尺寸与纹理内容对不上，窗口会偏移/缩小。
-		job.originalW = toplevel.framebuffer.getWidth();
-		job.originalH = toplevel.framebuffer.getHeight();
-		// xoff/yoff 随帧传递，接收端用于 bufOffset 对齐（与本地 WindowDisplay.render 一致）
-		job.xOff = toplevel.framebuffer.getXOff();
-		job.yOff = toplevel.framebuffer.getYOff();
+		job.originalW = fb.getWidth();
+		job.originalH = fb.getHeight();
+		job.xOff = fb.getXOff();
+		job.yOff = fb.getYOff();
 		job.geometryWidth = toplevel.geometry.width();
 		job.geometryHeight = toplevel.geometry.height();
-		// 从本地WindowDisplay获取窗口变换
 		if(clientMod != null) {
 			for(var display : clientMod.displays) {
 				if(display.window.getHandle() == state.windowHandle) {
@@ -415,19 +425,12 @@ public class WindowShareManager {
 					job.pivotX = pivot.x; job.pivotY = pivot.y; job.pivotZ = pivot.z;
 					job.normalX = normal.x; job.normalY = normal.y; job.normalZ = normal.z;
 					job.downX = d.x; job.downY = d.y; job.downZ = d.z;
-					// 视觉缩放倍数必须同步，否则接收端尺寸与本地不一致
 					job.viewScale = display.viewScale;
 					break;
 				}
 			}
 		}
-		// 发送端自己的 pixelsPerBlock：接收端用它渲染，保证世界尺寸与本地一致
-		// （接收端可能使用不同的 PPB 设置或 native 不可用导致 settings==null）
-		if(WaylandCraft.instance != null && WaylandCraft.instance.settings != null) {
-			job.senderPixelsPerBlock = WaylandCraft.instance.settings.getPixelsPerBlock();
-		} else {
-			job.senderPixelsPerBlock = 500;
-		}
+		job.senderPixelsPerBlock = senderPixelsPerBlock();
 		
 		state.encodeBusy = true;
 		try {
@@ -437,6 +440,66 @@ public class WindowShareManager {
 			ImageCapture.releaseRawFrame(raw);
 			job.raw = null;
 		}
+	}
+
+	/** 事件驱动版本签名辅助：窗口变换/尺寸/偏移/几何/PPB/scale（任意变化需重捕获）。 */
+	private long waylandMetaKey(ShareState state, WLCToplevel toplevel, WindowFramebuffer fb,
+			ImageCapture.CaptureConfig config) {
+		long h = 1469598103934665603L;
+		double px = 0, py = 0, pz = 0;
+		double nx = 0, ny = 0, nz = 1;
+		double dx = 0, dy = -1, dz = 0;
+		double viewScale = 1.0;
+		if(clientMod != null) {
+			for(var display : clientMod.displays) {
+				if(display.window.getHandle() == state.windowHandle) {
+					Vec3 pivot = display.pivot;
+					Vec3 normal = display.normal();
+					Vec3 d = display.down();
+					px = pivot.x; py = pivot.y; pz = pivot.z;
+					nx = normal.x; ny = normal.y; nz = normal.z;
+					dx = d.x; dy = d.y; dz = d.z;
+					viewScale = display.viewScale;
+					break;
+				}
+			}
+		}
+		h = mixLong(h, fb.getXOff());
+		h = mixLong(h, fb.getYOff());
+		h = mixLong(h, fb.getWidth());
+		h = mixLong(h, fb.getHeight());
+		if(toplevel.geometry != null) {
+			h = mixLong(h, toplevel.geometry.x());
+			h = mixLong(h, toplevel.geometry.y());
+			h = mixLong(h, toplevel.geometry.width());
+			h = mixLong(h, toplevel.geometry.height());
+		}
+		h = mixLong(h, Double.doubleToLongBits(px));
+		h = mixLong(h, Double.doubleToLongBits(py));
+		h = mixLong(h, Double.doubleToLongBits(pz));
+		h = mixLong(h, Double.doubleToLongBits(nx));
+		h = mixLong(h, Double.doubleToLongBits(ny));
+		h = mixLong(h, Double.doubleToLongBits(nz));
+		h = mixLong(h, Double.doubleToLongBits(dx));
+		h = mixLong(h, Double.doubleToLongBits(dy));
+		h = mixLong(h, Double.doubleToLongBits(dz));
+		h = mixLong(h, Double.doubleToLongBits(viewScale));
+		h = mixLong(h, senderPixelsPerBlock());
+		h = mixLong(h, Float.floatToIntBits(config.scale));
+		return h;
+	}
+
+	private static long captureConfigKey(ImageCapture.CaptureConfig config) {
+		if(config == null) return 0L;
+		long h = 1469598103934665603L;
+		h = mixLong(h, Float.floatToIntBits(config.scale));
+		h = mixLong(h, config.diffUpdate ? 1 : 0);
+		return h;
+	}
+
+	private static long mixLong(long h, long v) {
+		h ^= v;
+		return h * 1099511628211L;
 	}
 	
 	/** 惰性创建编码线程池（daemon；断线不销毁——任务自校验 shareStates） */
@@ -492,15 +555,13 @@ public class WindowShareManager {
 		long frameStart = System.nanoTime();
 		try {
 			ImageCapture.CaptureConfig config = job.config;
-			float quality = effectiveQuality(config); // ⑨ 自适应画质（编码线程读 volatile 快照）
 			byte[] imageData;
 			int w, h;
 			if(job.x11) {
-				// X11 抓帧（XGetImage/X 往返同样挪出渲染线程；无 GL 依赖，连接独立）
 				dev.evvie.waylandcraft.utils.X11Capture.Frame frame =
 					dev.evvie.waylandcraft.utils.X11Capture.captureRgba(job.x11Display, job.x11Xid);
 				if(frame == null) {
-					completeEncode(job, null, 0, false); // 窗口最小化/销毁/抓取失败：跳过本帧
+					completeEncode(job, null, 0, false);
 					return;
 				}
 				int srcW = frame.width();
@@ -509,67 +570,30 @@ public class WindowShareManager {
 					completeEncode(job, null, 0, false);
 					return;
 				}
-				float scale = config.scale;
-				int targetW = Math.max(1, Math.round(srcW * scale));
-				int targetH = Math.max(1, Math.round(srcH * scale));
 				java.nio.ByteBuffer rgba = frame.rgba();
-				if(targetW != srcW || targetH != srcH) {
-					rgba = scaleRgbaNearest(rgba, srcW, srcH, targetW, targetH);
-				}
-				// 刷新几何信息（窗口移动/缩放后交互坐标要跟着更新；字段 volatile，主线程只读展示）
 				job.state.x11Width = srcW;
 				job.state.x11Height = srcH;
 				job.state.x11RootX = frame.rootX();
 				job.state.x11RootY = frame.rootY();
 				job.x11SrcW = srcW; job.x11SrcH = srcH;
-				job.x11TargetW = targetW; job.x11TargetH = targetH;
+				job.x11TargetW = srcW; job.x11TargetH = srcH;
 				job.x11Buffer = rgba;
-				imageData = ImageCapture.compressToJpegDirect(rgba, targetW, targetH, quality, false, false);
-				w = targetW; h = targetH;
+				// v1.6.21：1:1 无损（不缩放/不 JPEG）
+				imageData = LosslessCodec.encode(rgba, srcW, srcH, false);
+				w = srcW; h = srcH;
 			}
 			else {
-				imageData = ImageCapture.compressToJpegDirect(job.raw.buffer, job.raw.width, job.raw.height, quality, true, false);
+				// v1.6.21：WCL1 无损（Paeth+Deflate），保留 alpha/全色深，逐字节 1:1
+				imageData = LosslessCodec.encode(job.raw.buffer, job.raw.width, job.raw.height, true);
 				w = job.raw.width; h = job.raw.height;
 			}
-			
-			int degradeRounds = 0;
-			boolean sizeDropped = false;
-			if(imageData == null) {
-				sizeDropped = true; // 编码失败：与旧路径"返回 null 丢帧"同义
-			}
-			else if(config.maxJpegBytes > 0) {
-				while(imageData.length > config.maxJpegBytes && degradeRounds < config.maxDegradeRounds) {
-					long beforeSize = imageData.length;
-					float nextQuality = nextLadderValue(config.jpegQualityLadder, quality);
-					if(nextQuality < 0) {
-						break; // quality 已到阶梯底，无可降 → 直接走最终超限判定（丢帧）
-					}
-					quality = nextQuality;
-					byte[] reencoded = job.x11
-						? ImageCapture.compressToJpegDirect(job.x11Buffer, w, h, quality, false, true)
-						: ImageCapture.compressToJpegDirect(job.raw.buffer, w, h, quality, true, true);
-					if(reencoded == null) {
-						imageData = null;
-						break;
-					}
-					degradeRounds++;
-					LOGGER.warn("Window 0x{} JPEG over size limit ({} bytes): {} -> {} bytes, degrade round {}: quality={} scale frozen (async encode)",
-						Long.toHexString(job.state.windowHandle), config.maxJpegBytes,
-						beforeSize, reencoded.length, degradeRounds, String.format("%.2f", quality));
-					imageData = reencoded;
-				}
-				if(imageData != null && imageData.length > config.maxJpegBytes) {
-					sizeDropped = true; // quality 到底仍超限 → 丢帧（丢帧允许，尺寸绝不降）
-				}
-			}
-			
 			long frameNanos = System.nanoTime() - frameStart;
 			if(WcLogging.verbose() && frameNanos > ENCODE_WARN_THRESHOLD_NANOS) {
-				LOGGER.debug("Window 0x{} async encode took {} ms ({} bytes, {} degrade round(s))",
+				LOGGER.debug("Window 0x{} async lossless encode took {} ms ({} bytes)",
 					Long.toHexString(job.state.windowHandle), String.format("%.1f", frameNanos / 1_000_000.0),
-					imageData == null ? 0 : imageData.length, degradeRounds);
+					imageData == null ? 0 : imageData.length);
 			}
-			completeEncode(job, imageData, degradeRounds, sizeDropped);
+			completeEncode(job, imageData, 0, false);
 		} finally {
 			if(job.raw != null) {
 				ImageCapture.releaseRawFrame(job.raw);
@@ -590,35 +614,24 @@ public class WindowShareManager {
 	}
 	
 	/**
-	 * ⑧ 渲染线程收尾：码率闸/自适应评估/diff 封装/payload 组包/发送/统计——
-	 * 全部与旧路径同线程同所有权（计数器不加锁的既有约定保持不变）。
+	 * 渲染线程收尾：码率闸/自适应评估/无损帧封装/发送/统计。
+	 * v1.6.21：无损 data 超过单包安全上限时分成多个 chunk payload 发送；
+	 * 单包则正常发送并缓存一份供 30s 心跳复用（不重编码）。
 	 */
 	private void finishEncodedFrame(EncodeJob job) {
 		ShareState state = job.state;
 		state.encodeBusy = false;
-		// 停共享/切世界竞态：窗口已不在共享表则结果作废（slot 已在编码线程释放）
 		if(clientMod == null || !sharingEnabled || !shareStates.containsKey(state.windowHandle)) {
 			return;
 		}
 		byte[] imageData = job.result;
-		if(imageData == null || job.sizeDropped) {
-			if(job.sizeDropped) {
-				state.sizeDroppedFrames++;
-				LOGGER.error("Window 0x{} JPEG still over size limit after {} degrade round(s), DROPPING frame (quality floor reached, scale preserved)",
-					Long.toHexString(state.windowHandle), job.degradeRounds);
-			}
-			return;
-		}
-		if(job.degradeRounds > 0) {
-			state.degradedFrames++;
-		}
+		if(imageData == null) return;
 		ImageCapture.CaptureConfig config = job.config;
 		
-		// === 码率限速 ===
+		// === 码率限速（默认 maxBitrate=0 不限；用户显式设置时保留） ===
 		if(config.maxBitrate > 0) {
-			long maxBytesPerSecond = (long)config.maxBitrate * 1000 / 8; // kbps → bytes/sec
+			long maxBytesPerSecond = (long)config.maxBitrate * 1000 / 8;
 			if(bytesSentThisSecond + imageData.length > maxBytesPerSecond) {
-				// 超过码率限制，跳过本帧
 				state.rateLimitedFrames++;
 				lastFrameOverLimit = true;
 				adaptiveOverLimitCount++;
@@ -628,7 +641,7 @@ public class WindowShareManager {
 			lastFrameOverLimit = false;
 		}
 		
-		// === 自适应质量评估 ===
+		// 自适应质量评估保留（lossless 下 quality 不生效，但保持统计/接口兼容）
 		adaptiveEvalCounter++;
 		adaptiveFrameBytes += imageData.length;
 		if(adaptiveEvalCounter >= ADAPTIVE_EVAL_INTERVAL) {
@@ -637,19 +650,14 @@ public class WindowShareManager {
 			adaptiveFrameBytes = 0;
 		}
 		
-		// 处理差分更新（当前已禁用，JPEG压缩数据diff无意义）。
-		// ⑧ X11 路径保持旧行为不经 diff 封装（旧 updateSharedWindowX11 直接发 imageData）
 		byte[] processedData = job.x11 ? imageData : diffUpdateManager.processFrame(state.windowHandle, imageData);
 		if(processedData == null) return;
 		
 		long now = System.currentTimeMillis();
 		SharedWindowImagePayload imagePayload = job.x11
-			// X11 无本地 display：默认变换（原点、正对、竖直）。
-			// 接收端用原始窗口尺寸（srcW/srcH）算世界四边形大小，图像是缩放后的
-			// （targetW/targetH），纹理拉伸到原始尺寸。
 			? new SharedWindowImagePayload(
 				state.windowHandle, 0, 0, 0,
-				job.x11TargetW, job.x11TargetH,
+				job.x11SrcW, job.x11SrcH,
 				processedData,
 				0, 0, 0,
 				0, 0, 1,
@@ -667,21 +675,45 @@ public class WindowShareManager {
 				job.viewScale, job.geometryWidth, job.geometryHeight,
 				job.senderPixelsPerBlock,
 				job.captureTs, job.frameSeq);
-		// B1（v1.5.3, issue8）：编码完成回渲染线程收尾与断线竞态——connection 可能已
-		// 为 null 而 shareStates 还没被 DISCONNECT→handleDisconnect 清掉（本方法入口的
-		// containsKey 判定在清理前先后来后不可控；编码在途 50–200ms，窗口真实存在）。
-		// 裸 send 对空连接抛 IllegalStateException 崩渲染帧；改走统一收口：守卫+丢弃
-		// 留痕（首个 WARN+计数），本帧作废直接返回（统计不计未发出的帧）。
-		if(!SharedWindowClientHandler.sendIfConnected(imagePayload, "shared-window frame")) return;
 
-		// 更新统计
+		boolean sent;
+		if(processedData.length <= SharedWindowImagePayload.MAX_SINGLE_FRAME_BYTES) {
+			sent = SharedWindowClientHandler.sendIfConnected(imagePayload, "shared-window frame");
+			state.lastEncodedPayload = sent ? imagePayload : state.lastEncodedPayload;
+		} else {
+			sent = sendChunkedFrame(imagePayload);
+			state.lastEncodedPayload = null; // 大帧不额外保留一份压缩缓冲
+		}
+		if(!sent) return;
+
 		bytesSentThisSecond += processedData.length;
 		state.lastUpdateTime = now;
 		state.lastFrameSentTime = now;
 		state.frameCount++;
 		state.totalBytes += processedData.length;
 		state.currentFps = frameRateController.getCurrentFps(state.windowHandle);
-		state.currentBitrate = bytesSentThisSecond * 8 / 1000; // kbps
+		state.currentBitrate = bytesSentThisSecond * 8 / 1000;
+	}
+
+	/** v1.6.21：大无损帧按 <=1.5MB 分片发送（每片独立 CustomPacketPayload）。 */
+	private static boolean sendChunkedFrame(SharedWindowImagePayload payload) {
+		byte[] data = payload.imageData();
+		int total = data.length;
+		int chunkCount = (total + SharedWindowImageChunkPayload.MAX_CHUNK_BYTES - 1) / SharedWindowImageChunkPayload.MAX_CHUNK_BYTES;
+		if(chunkCount <= 0 || chunkCount > SharedWindowImageChunkPayload.MAX_CHUNKS) {
+			LOGGER.error("Lossless frame too large to chunk: window=0x{} bytes={} chunks={}",
+				Long.toHexString(payload.windowHandle()), total, chunkCount);
+			return false;
+		}
+		for(int i = 0; i < chunkCount; i++) {
+			int off = i * SharedWindowImageChunkPayload.MAX_CHUNK_BYTES;
+			int len = Math.min(SharedWindowImageChunkPayload.MAX_CHUNK_BYTES, total - off);
+			byte[] chunk = new byte[len];
+			System.arraycopy(data, off, chunk, 0, len);
+			SharedWindowImageChunkPayload cp = payload.asChunk(i, chunkCount, off, chunk);
+			if(!SharedWindowClientHandler.sendIfConnected(cp, "shared-window frame chunk")) return false;
+		}
+		return true;
 	}
 	
 	/**
@@ -700,9 +732,9 @@ public class WindowShareManager {
 	private void updateSharedWindowX11(ShareState state) {
 		ImageCapture.CaptureConfig effectiveConfig = state.getEffectiveConfig(captureConfig);
 
-		// 帧率限制（maxFps<=0 无限制；带宽不足时按 adaptiveFpsFactor 动态下调）
-		int effectiveFps = effectiveConfig.maxFps <= 0 ? 0
-			: Math.max(1, Math.round(effectiveConfig.maxFps * adaptiveFpsFactor));
+		// X11 无 Wayland damage 事件源；默认限 10fps 防 XGetImage 每渲染帧空转
+		int configuredFps = effectiveConfig.maxFps <= 0 ? 10 : effectiveConfig.maxFps;
+		int effectiveFps = Math.max(1, Math.round(configuredFps * adaptiveFpsFactor));
 		if(!frameRateController.shouldUpdate(state.windowHandle, effectiveFps)) {
 			return;
 		}
@@ -1163,6 +1195,14 @@ public class WindowShareManager {
 		public long lastUpdateTime = 0;
 		public long lastFrameSentTime = 0;   // 最近一次实际发送帧的时间（心跳帧用）
 		public long frameCount = 0;
+		// v1.6.21 事件驱动捕获状态（仅渲染线程读写）
+		WindowFramebuffer lastCapturedFramebuffer;
+		long lastCapturedVersion = -1;
+		long lastCapturedMetaKey = Long.MIN_VALUE;
+		long lastCapturedConfigKey = Long.MIN_VALUE;
+		boolean settlePending = false;
+		/** 最近一次单包已发送 payload（30s 心跳复用；不分片大帧为 null 省内存） */
+		volatile SharedWindowImagePayload lastEncodedPayload;
 		public long totalBytes = 0;
 		public long skippedFrames = 0;      // diff检测跳过的帧数
 		/** ⑧ v1.4.8：编码在途帧占位时丢弃的新帧数（编码跟不上的自然背压计数，诊断用） */

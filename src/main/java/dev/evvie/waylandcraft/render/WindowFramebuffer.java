@@ -93,6 +93,10 @@ public class WindowFramebuffer {
 	private int height = 0;
 	private int xoff;
 	private int yoff;
+
+	// v1.6.21 事件驱动：签名未变的窗口跳过整窗重合成（省 GPU 两遍 pass + 顶点缓冲）
+	private long lastRenderedSignature = Long.MIN_VALUE;
+	private long renderVersion = 0;
 	
 	public WindowFramebuffer(WLCSurface surfaceTree) {
 		this.surfaceTree = surfaceTree;
@@ -156,9 +160,52 @@ public class WindowFramebuffer {
 		return "wayland-framebuffer-" + this.hashCode() + "-" + surfaceTree.hashCode();
 	}
 	
+	/**
+	 * v1.6.21：当前帧合成输入签名（任何变化都须使签名改变，否则静态窗口会冻结）。
+	 * 包含：每个 surface 的对象身份/内容版本/子坐标/尺寸/buffer 身份 + 输出偏移尺寸 +
+	 * 亮度/deband/Iris/光影补偿/debugDamage。
+	 */
+	private long computeRenderSignature() {
+		long h = 1125899906842597L;
+		h = 31 * h + Double.doubleToLongBits(WindowBrightness.current());
+		h = 31 * h + (WindowDeband.current() ? 1 : 0);
+		h = 31 * h + (IrisCompat.shaderPackActive() ? 1 : 0);
+		h = 31 * h + (debugDamage ? 1 : 0);
+		float[] compat = ShaderCompatPolicy.current();
+		for(float f : compat) h = 31 * h + Float.floatToIntBits(f);
+		h = 31 * h + width;
+		h = 31 * h + height;
+		h = 31 * h + xoff;
+		h = 31 * h + yoff;
+		int count = 0;
+		for(WLCSurface s = surfaceTree; s != null; s = s.getNextChild()) {
+			count++;
+			h = 31 * h + System.identityHashCode(s);
+			h = 31 * h + s.contentRevision();
+			h = 31 * h + s.xSubpos;
+			h = 31 * h + s.ySubpos;
+			h = 31 * h + s.width();
+			h = 31 * h + s.height();
+			BufferTexture b = s.getBuffer();
+			h = 31 * h + (b == null ? 0 : System.identityHashCode(b));
+		}
+		h = 31 * h + count;
+		return h;
+	}
+
 	public void render() {
+		// 快路径：先按 surface 引用/版本/子坐标/配置签名判断；静态窗口连 updateTarget
+		// 的 surface 树扫描都省掉（v1.6.21 最大本地空闲/多窗降耗点）。
+		long signature = computeRenderSignature();
+		if(target != null && tempTarget != null && texture != null && signature == lastRenderedSignature) {
+			return;
+		}
 		updateTarget();
-		if(target == null || tempTarget == null) return;
+		if(target == null || tempTarget == null || texture == null) return;
+		signature = computeRenderSignature();
+		if(signature == lastRenderedSignature) {
+			return; // 目标重建但输入未变（如尺寸归一）无需重复合成
+		}
 		
 		PoseStack poseStack = new PoseStack();
 		poseStack.translate(-1.0, -1.0, 0.0);
@@ -192,6 +239,7 @@ public class WindowFramebuffer {
 		GpuBufferSlice alphaUniforms = uniformStorage.writeUniform(new WindowInfoUniform(poseStack.last().pose(), true, compat, deband));
 		GpuBufferSlice opaqueUniforms = uniformStorage.writeUniform(new WindowInfoUniform(poseStack.last().pose(), false, compat, deband));
 		
+		boolean pass1ok = false;
 		try {
 			try(RenderPass pass = RenderSystem.getDevice().createCommandEncoder().createRenderPass(() -> "window framebuffer", tempTarget.getColorTextureView(), OptionalInt.of(0x00000000))) {
 				pass.setPipeline(WINDOW_PIPELINE);
@@ -203,10 +251,11 @@ public class WindowFramebuffer {
 					pass.drawIndexed(0, 0, element.indexCount, 1);
 				}
 			}
+			pass1ok = true;
 		}
 		catch(Throwable t) {
 			// 防御：Iris（光影）若拦截自定义离屏管线，降级跳过本帧合成而不是崩游戏。
-			// 离屏内容缺失时窗口会显示为空面板，但游戏本身不会崩溃。
+			// 离屏内容缺失时窗口会显示为空面板，但游戏本身不会崩溃；签名不推进，下帧重试。
 			if(WaylandCraftCommon.LOGGER.isWarnEnabled()) {
 				WaylandCraftCommon.LOGGER.warn("Window framebuffer composite skipped (shader conflict?): {}", t.toString());
 			}
@@ -216,13 +265,22 @@ public class WindowFramebuffer {
 				element.vertexBuffer.close();
 			}
 		}
+		if(!pass1ok) return;
 		
 		if(debugDamage) drawDebugDamage(opaqueUniforms);
 		
-		try(RenderPass pass = RenderSystem.getDevice().createCommandEncoder().createRenderPass(() -> "window framebuffer unpremultiply", target.getColorTextureView(), OptionalInt.empty())) {
-			pass.setPipeline(UNPREMULTIPLY_PIPELINE);
-			pass.bindTexture("Sampler0", tempTarget.getColorTextureView(), RenderSystem.getSamplerCache().getClampToEdge(FilterMode.NEAREST));
-			pass.draw(0, 3);
+		try {
+			try(RenderPass pass = RenderSystem.getDevice().createCommandEncoder().createRenderPass(() -> "window framebuffer unpremultiply", target.getColorTextureView(), OptionalInt.empty())) {
+				pass.setPipeline(UNPREMULTIPLY_PIPELINE);
+				pass.bindTexture("Sampler0", tempTarget.getColorTextureView(), RenderSystem.getSamplerCache().getClampToEdge(FilterMode.NEAREST));
+				pass.draw(0, 3);
+			}
+			lastRenderedSignature = signature;
+			renderVersion++;
+		} catch(Throwable t) {
+			if(WaylandCraftCommon.LOGGER.isWarnEnabled()) {
+				WaylandCraftCommon.LOGGER.warn("Window framebuffer unpremultiply failed (will retry): {}", t.toString());
+			}
 		}
 	}
 	
@@ -326,6 +384,7 @@ public class WindowFramebuffer {
 	}
 	
 	public void destroy() {
+		lastRenderedSignature = Long.MIN_VALUE;
 		if(target != null) target.destroyBuffers();
 		if(tempTarget != null) tempTarget.destroyBuffers();
 		if(texture != null) unregisterTexture();
@@ -339,6 +398,11 @@ public class WindowFramebuffer {
 	
 	public int getHeight() {
 		return height;
+	}
+
+	/** v1.6.21：每次实际完成合成递增（事件驱动共享捕获用）。 */
+	public long getRenderVersion() {
+		return renderVersion;
 	}
 	
 	public int getXOff() {

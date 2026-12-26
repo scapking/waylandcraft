@@ -86,6 +86,21 @@ class RemoteWindowRendererUploadTest {
 	}
 	
 	@Test
+	void legacyArgbToRgbaChannelOrder() {
+		byte[] rgba = RemoteWindowRenderer.argbToRgbaBytes(new int[]{0xAABBCCDD, 0xFF010203});
+		assertEquals(8, rgba.length);
+		// 0xAARRGGBB → [R,G,B,A]
+		assertEquals((byte)0xBB, rgba[0]);
+		assertEquals((byte)0xCC, rgba[1]);
+		assertEquals((byte)0xDD, rgba[2]);
+		assertEquals((byte)0xAA, rgba[3]);
+		assertEquals((byte)0x01, rgba[4]);
+		assertEquals((byte)0x02, rgba[5]);
+		assertEquals((byte)0x03, rgba[6]);
+		assertEquals((byte)0xFF, rgba[7]);
+	}
+
+	@Test
 	void transformIsNotIdentityOnOpaquePixels() {
 		// 防"干脆不转"回归：R≠B 的像素变换后通道必须交换
 		assertNotEquals(0xFFFF0000, RemoteWindowRenderer.argbToNativeInt(0xFFFF0000) & 0x00FFFFFF);
